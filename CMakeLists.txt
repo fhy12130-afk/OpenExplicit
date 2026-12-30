@@ -22,7 +22,7 @@ if(OPENEXPLICIT_ENABLE_CUDA)
     endif()
 endif()
 
-add_library(fhy_cpu src/cpu/explicit_hex8_cpu.cpp)
+add_library(fhy_cpu src/cpu/explicit_hex8_cpu.cpp src/cpu/structural_cpu.cpp)
 target_include_directories(fhy_cpu PUBLIC src)
 
 if(OPENEXPLICIT_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
@@ -32,7 +32,7 @@ if(OPENEXPLICIT_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     add_executable(cuda_check check.cu)
     add_test(NAME cuda_smoke COMMAND cuda_check)
 
-    add_library(fhy_gpu src/gpu/explicit_hex8_gpu.cu)
+    add_library(fhy_gpu src/gpu/explicit_hex8_gpu.cu src/gpu/structural_gpu.cu)
     target_include_directories(fhy_gpu PUBLIC src)
     target_compile_definitions(fhy_gpu PUBLIC FHY_HAS_CUDA=1)
     if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
@@ -44,7 +44,8 @@ endif()
 
 add_executable(openexplicit apps/fhy_gpufem_bench.cpp)
 add_executable(fhy_gpufem_bench apps/fhy_gpufem_bench.cpp)
-set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete)
+set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
+              test_m3b_beam_cbis test_m3c_contact_controls)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})

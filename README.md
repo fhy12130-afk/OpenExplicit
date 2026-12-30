@@ -5,7 +5,7 @@
 **不受特定商业计算软件束缚的开源显式有限元内核**<br/>
 **只要手头有算力——无论是消费级显卡还是普通 CPU——都能直接完成高保真非线性结构计算**
 
-[English](README.en.md) · [演进路线图](ROADMAP.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+[English](README.en.md) · [演进路线图](ROADMAP.md) · [M3b/M3c 结构求解器与验证](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)

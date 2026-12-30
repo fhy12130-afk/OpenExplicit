@@ -1,0 +1,154 @@
+#pragma once
+#include "structural_model.hpp"
+
+namespace fhy {
+namespace structural_detail {
+
+// Hash inputs that determine the evolution. Targets, probes, assembly mode
+// and cold-start files may change. Never hash vector internals or bool padding.
+template<class T>
+std::uint64_t fingerprint(const StructuralModel<T>& m) {
+    checkpoint_detail::Hash h;
+    auto add = [&](auto x) { h.add(&x,sizeof(x)); };
+    auto field = [&](const auto& a) { add(std::uint64_t(a.size())); h.add(a); };
+    add(checkpoint_detail::topology(m.solid));
+    add(checkpoint_detail::setup(m.solid,m.cfg));
+    add(m.cfg.material);
+    add(m.dt2ms); add(m.cbis); add(m.ncoup);
+    field(m.beam_x); field(m.beam_bc); field(m.solid_bc);
+    field(m.beam_load); field(m.beam_torque);
+    for (const auto& b : m.beams) {
+        add(b.a); add(b.b); add(b.orient);
+        const auto& p = b.mat;
+        add(p.E); add(p.nu); add(p.rho); add(p.sigy);
+        add(p.etan); add(p.beta); add(p.fs_fail); add(p.D);
+    }
+    const std::vector<PrescribedMotion>* const motion_sets[] = {&m.beam_motion,&m.solid_motion};
+    for (auto set : motion_sets) {
+        add(std::uint64_t(set->size()));
+        for (const auto& bc : *set) {
+            add(bc.node); add(bc.axis); field(bc.displacement);
+        }
+    }
+    field(m.damping_global); field(m.load_body_y);
+    add(m.contact);
+    if (m.contact) {
+        const auto& p = m.plate;
+        add(p.center); add(p.half); add(p.mass); add(p.Izz);
+        add(p.free_rz); add(p.sofscl); add(p.mu); add(p.vdc); add(p.nx); add(p.nz);
+        field(m.plate_uy); field(m.plate_vy);
+    }
+    return h.value;
+}
+
+template<class T>
+void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
+    const auto ns = m.solid.X0.size(), nb = m.beam_x.size();
+    const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
+    s.solid_u.resize(ns); s.solid_v.resize(ns); s.solid_force.resize(ns);
+    s.contact_force.resize(m.contact ? ns : 0);
+    s.beam_u.resize(nb); s.beam_v.resize(nb); s.beam_omega.resize(nb);
+    s.beam_force.resize(nb); s.beam_moment.resize(nb);
+    s.solid_state.resize(es); s.solid_alive.resize(es,1); s.solid_scale.resize(es,1);
+    s.beam_state.resize(eb); s.beam_alive.resize(eb,1); s.beam_scale.resize(eb,1);
+}
+
+template<class T>
+void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::size_t friction) {
+    const auto ns = m.solid.X0.size(), nb = m.beam_x.size();
+    const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
+    if (s.setup_hash != fingerprint(m) || s.solid_u.size()!=ns || s.solid_v.size()!=ns ||
+        s.solid_force.size()!=ns || s.contact_force.size()!=(m.contact ? ns : 0) ||
+        s.beam_u.size()!=nb || s.beam_v.size()!=nb || s.beam_omega.size()!=nb ||
+        s.beam_force.size()!=nb || s.beam_moment.size()!=nb || s.solid_state.size()!=es ||
+        s.solid_alive.size()!=es || s.solid_scale.size()!=es || s.beam_state.size()!=eb ||
+        s.beam_alive.size()!=eb || s.beam_scale.size()!=eb || s.contact.friction.size()!=friction)
+        throw std::runtime_error("Structural restart model or state size mismatch");
+    const auto nrev = m.contact ? (1ULL+m.plate.nx)*(1ULL+m.plate.nz) : 0;
+    if (s.contact.reverse_host.size()!=nrev) throw std::runtime_error("Invalid contact history size");
+    for (int e : s.contact.reverse_host)
+        if (e < -1 || e >= int(es)) throw std::runtime_error("Invalid reverse contact host");
+    const auto& c = s.step;
+    if (!(c.step >= 1 && c.step <= 2147483647. && std::floor(c.step)==c.step &&
+          c.time > 0 && c.dt > 0 && c.stable_dt > 0 && c.kick > 0 &&
+          std::isfinite(c.time) && std::isfinite(c.dt) && std::isfinite(c.stable_dt)))
+        throw std::runtime_error("Invalid structural restart clock");
+    const std::vector<unsigned char>* const flag_sets[] = {&s.solid_alive,&s.beam_alive};
+    for (const auto* flags : flag_sets)
+        for (auto a : *flags) if (a > 1) throw std::runtime_error("Invalid deletion flag");
+    const std::vector<double>* const scale_sets[] = {&s.solid_scale,&s.beam_scale};
+    for (const auto* scales : scale_sets)
+        for (double a : *scales)
+            if (!(a >= 1 && std::isfinite(a))) throw std::runtime_error("Invalid mass ratio");
+}
+
+// Native, little-endian POD records. Length prefixes are checked against
+// model-derived extents before reading any field, never used for allocation.
+template<class S, class IO>
+void payload(S& s, IO io) {
+    auto field = [&](auto& v) {
+        using U = typename std::decay_t<decltype(v)>::value_type;
+        static_assert(std::is_trivially_copyable<U>::value,"Checkpoint field must be POD");
+        std::uint64_t size = v.size()*sizeof(U);
+        io(&size,sizeof(size));
+        if (size != v.size()*sizeof(U)) throw std::runtime_error("Invalid checkpoint field size");
+        if (size) io(v.data(),size);
+    };
+    io(&s.step,sizeof(s.step));
+    field(s.solid_u); field(s.solid_v); field(s.solid_force); field(s.contact_force);
+    field(s.beam_u); field(s.beam_v); field(s.beam_omega); field(s.beam_force); field(s.beam_moment);
+    field(s.solid_state); field(s.beam_state); field(s.solid_alive); field(s.beam_alive);
+    field(s.solid_scale); field(s.beam_scale);
+    io(&s.contact.plate,sizeof(s.contact.plate)); field(s.contact.friction);
+    field(s.contact.reverse_host);
+}
+
+} // namespace structural_detail
+
+template<class T>
+void save_structural_checkpoint(const std::string& path, const StructuralState<T>& state) {
+    std::ofstream out(path,std::ios::binary);
+    checkpoint_detail::Hash h;
+    auto write = [&](const void* p, std::size_t bytes) {
+        h.add(p,bytes);
+        out.write(static_cast<const char*>(p),std::streamsize(bytes));
+    };
+    const std::uint64_t header[] = {1,sizeof(T),state.setup_hash};
+    write("FHYSTR01",8); write(header,sizeof(header));
+    structural_detail::payload(state,write);
+    out.write(reinterpret_cast<const char*>(&h.value),sizeof(h.value));
+    out.close();
+    if (!out) throw std::runtime_error("Cannot write structural checkpoint " + path);
+}
+
+template<class T>
+StructuralState<T> load_structural_checkpoint(const std::string& path, const StructuralModel<T>& m) {
+    std::ifstream in(path,std::ios::binary);
+    checkpoint_detail::Hash h;
+    auto read = [&](void* p, std::size_t bytes) {
+        if (!in.read(static_cast<char*>(p),std::streamsize(bytes)))
+            throw std::runtime_error("Cannot read structural checkpoint " + path);
+        h.add(p,bytes);
+    };
+    char magic[8];
+    std::uint64_t header[3];
+    read(magic,8); read(header,sizeof(header));
+    if (std::memcmp(magic,"FHYSTR01",8) || header[0]!=1 || header[1]!=sizeof(T) ||
+        header[2]!=structural_detail::fingerprint(m))
+        throw std::runtime_error("Incompatible structural checkpoint");
+    StructuralState<T> s;
+    s.setup_hash = header[2];
+    structural_detail::resize_state(s,m);
+    if (m.contact)
+        make_contact(m.solid,m.plate,m.cfg.material==MaterialModel::KCConcrete).init(s.contact);
+    const auto count = s.contact.friction.size();
+    structural_detail::payload(s,read);
+    std::uint64_t footer;
+    if (!in.read(reinterpret_cast<char*>(&footer),sizeof(footer)) || footer!=h.value ||
+        in.peek()!=std::char_traits<char>::eof() || in.bad())
+        throw std::runtime_error("Invalid structural checkpoint checksum or length");
+    structural_detail::check_state(s,m,count);
+    return s;
+}
+
+} // namespace fhy

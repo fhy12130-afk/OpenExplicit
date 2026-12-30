@@ -5,7 +5,7 @@
 **Vendor-independent, zero-dependency open-source explicit finite element kernel**<br/>
 **Run verified nonlinear structural simulations on whatever compute you have — whether a consumer GPU or any standard CPU**
 
-[简体中文](README.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.md) · [Roadmap](ROADMAP.md) · [M3b/M3c solver and validation](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)

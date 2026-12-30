@@ -27,8 +27,9 @@ struct KCParams {
     FHY_HD double speed(double Ku) const { return sqrt((Ku + 4*shear(Ku)/3)/rho); }
 
     void validate() const {
-        for (double v : {rho,nu,fc,ft,a0,a1,a2,a0y,a1y,a2y,a0f,a1f,a2f,
-                         b1,b2,b3,omega,wc,post_stretch})
+        const double vals[] = {rho,nu,fc,ft,a0,a1,a2,a0y,a1y,a2y,a0f,a1f,a2f,
+                               b1,b2,b3,omega,wc,post_stretch};
+        for (double v : vals)
             if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite K&C parameter");
         if (!(rho > 0 && nu > -1 && nu < .5 && fc > 0 && ft > 0 && ft <= fc/3 &&
               a0 > 0 && a0y >= 0 && a0f >= 0 && a1 > 0 && a1y > 0 && a1f > 0 &&
@@ -169,12 +170,13 @@ struct Trial {
         // The upper endpoint projects onto the hydrostatic axis. Keep the
         // bracket even when the pressure derivative crosses a surface kink.
         hi.residual = fmin(0.,hi.residual);
+        const double rtol = 1.e-7*(q0 + k.ft) + 1.e-7;
         for (int i = 0; i < 18; ++i) {
             const double width = hi.dg-lo.dg;
             const double t = lo.residual/(lo.residual-hi.residual);
             const double dg = lo.dg + width*(((t > .05 && t < .95) || i == 0) ? t : .5);
             const auto r = evaluate(dg);
-            if (fabs(r.residual) <= 1.e-7) return r;
+            if (fabs(r.residual) <= rtol) return r;
             if (r.residual > 0) lo = r;
             else hi = r;
         }
@@ -190,17 +192,20 @@ FHY_HD inline void correct(const KCParams& k, KCState<T>& s, double* dev,
     const double q = sqrt(1.5*norm2(dev));
     const double c3 = q > 1.e-3 ? clamp_unit(13.5*determinant(dev)/(q*q*q)) : -1.;
     const double ct = cos(acos(c3)/3.);
-    const double stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
     double lam = s.lam, p = trial.p, scale = 1.;
+    double stretch = 1.;
+    if (lam > k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
     const double eta = damage(k,lam,stretch).eta;
     const double cut = cutoff(k,lam,eta);
     if (p < cut && q <= 1.e-6) {
+        if (lam <= k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
         lam += k.b3*(cut-p)/trial.Ku;
         p = cutoff(k,lam,damage(k,lam,stretch).eta);
         scale = 0;
     } else {
         const double over = q - surface(k,p,lam,eta,ct);
         if (over > 0) {
+            if (lam <= k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
             const Trial t{k,p,q,trial.Ku,k.shear(trial.Ku),lam,stretch,ct};
             const auto r = t.solve(over);
             scale = fmax(0.,q-3*t.G*r.dg)/q;
@@ -234,7 +239,7 @@ FHY_HD inline CenterJacobian center(const Vec<T>* x) {
 // F = J J0^-1 = sum_a x_a (x) grad0_a. Cardano's largest eigenvalue of
 // C = F^T F gives the maximum logarithmic principal strain.
 template<class T>
-FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref) {
+FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref, double min_trace = 0.) {
     const auto j0 = center(ref), j = center(x);
     const auto vw = cross(j0.v,j0.w);
     const double inv = 1./dot(j0.u,vw);
@@ -242,7 +247,9 @@ FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref) {
     const auto a = j.u*u.x + j.v*v.x + j.w*w.x;
     const auto b = j.u*u.y + j.v*v.y + j.w*w.y;
     const auto c = j.u*u.z + j.v*v.z + j.w*w.z;
-    const double tr3 = (dot(a,a)+dot(b,b)+dot(c,c))/3;
+    const double tr = dot(a,a)+dot(b,b)+dot(c,c);
+    if (tr < min_trace) return 0.;
+    const double tr3 = tr/3;
     const double d[6] = {dot(a,a)-tr3,dot(b,b)-tr3,dot(c,c)-tr3,dot(a,b),dot(b,c),dot(c,a)};
     const double r = sqrt(norm2(d)/6.);
     const double angle = r > 0 ? acos(clamp_unit(determinant(d)/(2*r*r*r)))/3. : 0.;
@@ -252,7 +259,13 @@ FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref) {
 template<class T>
 FHY_HD inline bool erodes(const Vec<T>* x, const Vec<T>* ref, double volume,
                           double V0, double voleps, double mxeps) {
-    return volume <= 0 || log(volume/V0) >= voleps || principal_strain(x,ref) >= mxeps;
+    if (volume <= 0) return true;
+    // Strict Taylor lower bounds on exp(voleps) and exp(2*mxeps) for positive thresholds.
+    const double v_lb = voleps > 0 ? (1. + voleps*(1. + .5*voleps)) : 0.;
+    if (volume >= V0*v_lb && log(volume/V0) >= voleps) return true;
+    const double s = 2.*mxeps;
+    const double c_lb = s > 0 ? (1. + s*(1. + s*(.5 + s/6.))) : 0.;
+    return principal_strain(x,ref,c_lb) >= mxeps;
 }
 
 } // namespace kc_detail
