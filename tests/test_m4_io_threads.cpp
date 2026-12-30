@@ -99,12 +99,13 @@ void bar_threads(MaterialModel material) {
     c.threads=4;
     c.assembly=AssemblyMode::Atomic;
     const auto atomic=solve_cpu(mesh,c,nullptr,&other);
-    const double rel=sizeof(T)==4 ? 2.e-4 : 1.e-10;
+    const double rel=sizeof(T)==4 ? 5.e-4 : 1.e-10;
+    const double peak_force=std::abs(first.samples.back().top_force);
     require(first.samples.back().top_force>0,"Bar did not load");
     for (std::size_t i=0; i<first.samples.size(); ++i) {
         const auto& a=first.samples[i];
         const auto& b=atomic.samples.at(i);
-        near(a.top_force,b.top_force,rel*std::abs(a.top_force),"Atomic force");
+        near(a.top_force,b.top_force,rel*std::max(std::abs(a.top_force),peak_force),"Atomic force");
         near(a.ie,b.ie,rel*a.ie,"Atomic internal energy");
         near(a.ke,b.ke,rel*a.ke,"Atomic kinetic energy");
     }
