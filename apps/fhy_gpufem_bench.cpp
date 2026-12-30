@@ -1,4 +1,4 @@
-#include "common/checkpoint.hpp"
+#include "common/dynain_io.hpp"
 #include "cpu/explicit_hex8_cpu.hpp"
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
@@ -26,8 +26,10 @@ constexpr char usage_body[] = R"( [options]
   --backend cpu|gpu            Default cpu
   --prec fp32|fp64             Default fp64
   --assembly gather|atomic     Default gather
-  --material elastic|j2        Default elastic
+  --material elastic|j2|kc     Default elastic, kc uses K&C 40.43 MPa concrete
   --sigy S --etan ET --beta B  J2 yield (2e7 Pa), tangent (3e9 Pa), isotropic fraction (0.5)
+  --voleps V --mxeps M         K&C erosion limits, log volume (1.50) and principal strain (0.80)
+  --no-erosion 0|1             Disable K&C erosion (default 0)
   --profile monotonic|cyclic   Default monotonic
   --delta M --ramp S           Stroke (0.001 m) and loading duration (0.020 s)
   --steps N                    Cumulative target cycle, or use --tend when N=0 (default)
@@ -40,6 +42,8 @@ constexpr char usage_body[] = R"( [options]
   --sample-every N             Default 100 with --csv, otherwise 0 (final only)
   --load-ckpt PATH             Resume with matching mesh, precision and physical inputs
   --save-ckpt PATH             Save final state including the next kick's resistance
+  --load-dynain PATH           Import K&C stress/history at t=0 or overlay on --load-ckpt
+  --save-dynain PATH           Export K&C *INITIAL_STRESS_SOLID with one-based element IDs
   --csv PATH                   Sample history, always including the final step
   --json PATH                  Run parameters, final state and timing summary
 )";
@@ -48,7 +52,7 @@ struct Options {
     Grid grid;
     SolverConfig config;
     std::string mesh = "s", backend = "cpu", precision = "fp64";
-    std::string csv, json, load_ckpt, save_ckpt;
+    std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
 };
 
 bool same_path(const std::string& a, const std::string& b) {
@@ -101,6 +105,11 @@ Options parse(int argc, char** argv) {
         else if (key == "--assembly" && value == "atomic") c.assembly = AssemblyMode::Atomic;
         else if (key == "--material" && value == "elastic") c.material = MaterialModel::Elastic;
         else if (key == "--material" && value == "j2") c.material = MaterialModel::J2Plastic;
+        else if (key == "--material" && value == "kc") c.material = MaterialModel::KCConcrete;
+        else if (key == "--voleps") c.voleps = real();
+        else if (key == "--mxeps") c.mxeps = real();
+        else if (key == "--no-erosion" && (value == "0" || value == "1"))
+            c.enable_erosion = value == "0";
         else if (key == "--profile" && value == "monotonic") c.profile = LoadProfile::Monotonic;
         else if (key == "--profile" && value == "cyclic") c.profile = LoadProfile::Cyclic;
         else if (key == "--sigy") c.sigy = real();
@@ -125,6 +134,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--json") o.json = value;
         else if (key == "--load-ckpt") o.load_ckpt = value;
         else if (key == "--save-ckpt") o.save_ckpt = value;
+        else if (key == "--load-dynain") o.load_dynain = value;
+        else if (key == "--save-dynain") o.save_dynain = value;
         else throw invalid();
     }
     if (o.mesh == "custom") {
@@ -141,6 +152,14 @@ Options parse(int argc, char** argv) {
     for (const auto& path : {o.load_ckpt, o.save_ckpt})
         if (same_path(path, o.csv) || same_path(path, o.json))
             throw std::invalid_argument("Checkpoint paths must differ from CSV and JSON paths");
+    for (const auto& path : {o.load_dynain, o.save_dynain}) {
+        if (path.empty()) continue;
+        if (c.material != MaterialModel::KCConcrete)
+            throw std::invalid_argument("dynain requires --material kc");
+        if (same_path(path, o.csv) || same_path(path, o.json) ||
+            same_path(path, o.load_ckpt) || same_path(path, o.save_ckpt))
+            throw std::invalid_argument("dynain paths must differ from CSV, JSON and checkpoint paths");
+    }
     if (!sampling_set && !o.csv.empty()) c.sample_every = 100;
     c.validate();
 #ifndef FHY_HAS_CUDA
@@ -160,13 +179,16 @@ Result run(const Options& o) {
         if (initial.step.finished(o.config))
             throw std::invalid_argument("Restart requires a later --steps or --tend target");
     }
+    if (!o.load_dynain.empty()) apply_dynain_solid_state(initial,mesh,o.config,o.load_dynain);
     auto solve = solve_cpu<Real>;
 #ifdef FHY_HAS_CUDA
     if (o.backend == "gpu") solve = solve_gpu<Real>;
 #endif
-    auto result = solve(mesh, o.config, o.load_ckpt.empty() ? nullptr : &initial,
-                        o.save_ckpt.empty() ? nullptr : &final);
+    const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
+    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty();
+    auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr);
     if (!o.save_ckpt.empty()) save_checkpoint(o.save_ckpt, final);
+    if (!o.save_dynain.empty()) write_dynain_solid_state(o.save_dynain,final,mesh,o.config);
     result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return result;
 }
@@ -235,7 +257,8 @@ void report(const Options& o, const Result& r) {
     const auto& c = o.config;
     const auto& s = r.samples.back();
     const auto assembly = c.assembly == AssemblyMode::Gather ? "gather" : "atomic";
-    const auto material = c.material == MaterialModel::Elastic ? "elastic" : "j2";
+    const auto material = c.material == MaterialModel::Elastic ? "elastic" :
+                          c.material == MaterialModel::J2Plastic ? "j2" : "kc";
     const auto profile = c.profile == LoadProfile::Monotonic ? "monotonic" : "cyclic";
     const auto zones = static_cast<long long>(g.nx) * g.ny * g.nz;
     const double ns = r.loop_seconds * 1e9 / (static_cast<double>(zones) * r.executed_steps);
@@ -266,9 +289,15 @@ void report(const Options& o, const Result& r) {
         << ", \"nz\": " << g.nz << ", \"zones\": " << zones
         << ",\n  \"backend\": \"" << o.backend << "\", \"prec\": \"" << o.precision
         << "\", \"assembly\": \"" << assembly << "\",\n  \"y_offset_m\": " << g.y_offset
-        << ",\n  \"material\": \"" << material << "\", \"profile\": \"" << profile << '"'
-        << ", \"sigy_pa\": " << c.sigy << ", \"etan_pa\": " << c.etan << ", \"beta\": " << c.beta
-        << ",\n  \"delta_m\": " << c.delta << ", \"ramp_s\": " << c.ramp
+        << ",\n  \"material\": \"" << material << "\", \"profile\": \"" << profile << '"';
+    if (c.material == MaterialModel::KCConcrete) {
+        out << ", \"fc_pa\": " << c.kc.fc << ", \"ft_pa\": " << c.kc.ft
+            << ",\n  \"voleps\": " << c.voleps << ", \"mxeps\": " << c.mxeps
+            << ", \"enable_erosion\": " << (c.enable_erosion ? "true" : "false");
+    } else {
+        out << ", \"sigy_pa\": " << c.sigy << ", \"etan_pa\": " << c.etan << ", \"beta\": " << c.beta;
+    }
+    out << ",\n  \"delta_m\": " << c.delta << ", \"ramp_s\": " << c.ramp
         << ", \"requested_steps\": " << c.steps << ", \"tend_s\": " << c.tend
         << ", \"executed_steps\": " << r.executed_steps
         << ",\n  \"fixed_dt_s\": " << c.dt << ", \"tssfac\": " << c.tssfac

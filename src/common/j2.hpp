@@ -45,8 +45,10 @@ FHY_HD inline void rigid_spin(T* stress, T* back, T h, T a, T b, T c, T w2) {
     const Vec<T> y{d*j*i+sn*k, cs+d*j*j, d*j*k-sn*i};
     const Vec<T> z{d*k*i-sn*j, d*k*j+sn*i, cs+d*k*k};
     rotate_tensor(stress,x,y,z);
-    rotate_tensor(back,x,y,z);
-    project_back(back);
+    if (back) {
+        rotate_tensor(back,x,y,z);
+        project_back(back);
+    }
 }
 
 // The trial Cauchy stress already contains the Jaumann and elastic increments.

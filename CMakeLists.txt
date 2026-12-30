@@ -44,10 +44,11 @@ endif()
 
 add_executable(openexplicit apps/fhy_gpufem_bench.cpp)
 add_executable(fhy_gpufem_bench apps/fhy_gpufem_bench.cpp)
-set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart)
+set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})
+    set_tests_properties(${test} PROPERTIES TIMEOUT 180)
 endforeach()
 
 foreach(target IN ITEMS fhy_cpu openexplicit fhy_gpufem_bench ${fhy_tests})

@@ -1,12 +1,13 @@
 #pragma once
 
-#include "types.hpp"
+#include "kc_concrete.hpp"
 #include <cfloat>
 #include <stdexcept>
 
 namespace fhy {
 
-struct SolverConfig {
+// Keep the device clock kernel independent of the concrete lookup tables.
+struct SolverInputs {
     double young = 3.0e10;
     double poisson = 0.2;
     double rho = 2400;
@@ -28,8 +29,19 @@ struct SolverConfig {
     double sigy = 2.0e7;
     double etan = 3.0e9;
     double beta = 0.5;
+};
+
+struct SolverConfig : SolverInputs {
+    KCParams kc{};
+    double voleps = 1.50, mxeps = 0.80;
+    bool enable_erosion = true;
 
     void validate() const {
+        if (material == MaterialModel::KCConcrete) {
+            kc.validate();
+            if (!(voleps > 0 && mxeps > 0 && std::isfinite(voleps) && std::isfinite(mxeps)))
+                throw std::invalid_argument("K&C requires positive finite erosion thresholds");
+        }
         for (double value : {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
                              tssfac, dt, steps, tend}) {
             if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite input");
@@ -53,12 +65,26 @@ struct Material {
     T lambda, shear, rho, cp, q1, q2, qm;
     T sigy, H, beta;
     MaterialModel model;
+    // Non-owning view of the solver's table (device allocation on CUDA).
+    const KCParams* kc = nullptr;
+    double voleps = 0, mxeps = 0;
+    bool enable_erosion = false;
 
     explicit Material(const SolverConfig& c)
         : lambda(T(c.young * c.poisson / ((1 + c.poisson) * (1 - 2*c.poisson)))),
           shear(T(c.young / (2 * (1 + c.poisson)))), rho(T(c.rho)),
           cp(std::sqrt((lambda + T(2)*shear) / rho)),
           q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)), sigy(0), H(0), beta(0), model(c.material) {
+        if (model == MaterialModel::KCConcrete) {
+            kc = &c.kc;
+            rho = T(kc->rho);
+            shear = T(kc->shear(kc->eos_Ku[0]));
+            lambda = T(kc->eos_Ku[0] - (2./3)*shear);
+            cp = T(kc->speed(kc->eos_Ku[0]));
+            voleps = c.voleps;
+            mxeps = c.mxeps;
+            enable_erosion = c.enable_erosion;
+        }
         if (model == MaterialModel::J2Plastic) {
             sigy = T(c.sigy);
             H = T(c.young * c.etan / (c.young - c.etan));
@@ -73,7 +99,7 @@ FHY_HD inline double smooth_step(double r) {
     return (r*r*r) * (10 + r * (6*r - 15));
 }
 
-FHY_HD inline double ramp_value(double t, const SolverConfig& cfg) {
+FHY_HD inline double ramp_value(double t, const SolverInputs& cfg) {
     if (t <= 0) return 0;
     if (t >= cfg.ramp) return -cfg.delta;
     const double r = t / cfg.ramp;
@@ -90,22 +116,22 @@ FHY_HD inline double ramp_value(double t, const SolverConfig& cfg) {
 struct Step {
     double step, time, dt, stable_dt, kick, prescribed_u, prescribed_v;
 
-    FHY_HD bool finished(const SolverConfig& c) const {
+    FHY_HD bool finished(const SolverInputs& c) const {
         return c.steps > 0 ? step >= c.steps : time >= c.tend;
     }
 
-    FHY_HD bool next(const SolverConfig& c) {
+    FHY_HD bool next(const SolverInputs& c) {
         const double prev = dt;
         dt = c.dt > 0 ? c.dt : c.tssfac * stable_dt;
         // Compute fixed-grid times by multiplication to avoid accumulating
         // enough roundoff to create a near-zero extra step at tend.
         double end = c.dt > 0 && time == step*c.dt ? (step + 1.0)*c.dt : time + dt;
         // A clipped run and a continuous run must share the same step grid.
-        // Land on the J2 half-ramp in continuous time-controlled runs too.
+        // Land on the inelastic half-ramp in continuous time-controlled runs too.
         // Fixed-dt, step-count runs retain their requested uniform grid.
         double stop = c.steps == 0 ? c.tend : DBL_MAX;
         const double half = 0.5*c.ramp;
-        if (c.material == MaterialModel::J2Plastic && (c.dt == 0 || c.steps == 0) &&
+        if (c.material != MaterialModel::Elastic && (c.dt == 0 || c.steps == 0) &&
             time < half && half < stop)
             stop = half;
         if (stop - end <= 8*DBL_EPSILON*stop) {

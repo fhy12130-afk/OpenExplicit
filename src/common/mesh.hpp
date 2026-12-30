@@ -111,7 +111,8 @@ Mesh<T> make_bar(const Grid& grid) {
 
 // Shared reference preprocessing, outside the marching loop.
 template<class T>
-std::vector<T> lump_mass(const Mesh<T>& m, const Material<T>& mat, double& stable_dt) {
+std::vector<T> lump_mass(const Mesh<T>& m, const Material<T>& mat, double& stable_dt,
+                         T* reference_volumes = nullptr) {
     const int nn = m.node_count(), ne = m.element_count();
     m.validate();
     std::vector<T> mass(nn, T(0));
@@ -124,6 +125,7 @@ std::vector<T> lump_mass(const Mesh<T>& m, const Material<T>& mat, double& stabl
             x[a] = {m.X0[n] - m.X0[r], m.Y0[n] - m.Y0[r], m.Z0[n] - m.Z0[r]};
         }
         const auto g = geometry(x);
+        if (reference_volumes) reference_volumes[e] = g.volume;
         const T part = mat.rho * g.volume * T(0.125);
         if (!(part > 0 && g.length > 0 && mat.cp > 0) ||
             !std::isfinite(part) || !std::isfinite(g.length) || !std::isfinite(mat.cp))

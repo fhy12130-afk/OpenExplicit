@@ -28,6 +28,8 @@ struct Fields {
     T *stress, *Q;
     double *ie, *hg;
     T *epsp, *back;
+    unsigned char* alive;
+    T *kc_lam, *kc_ev_min, *kc_ev_p, *kc_V0, *kc_visc_p, *kc_V_prev, *kc_eta_slope;
 
     FHY_HD Vec<T> gather(int n) const {
         Vec<T> sum{};
@@ -61,8 +63,30 @@ struct Fields {
         v.set(n,vel);
     }
 
-    template<bool Plastic>
-    FHY_HD T evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+    void assemble(int e, const Vec<T>* force, bool use_gather) const {
+        for (int i = 0; i < 8; ++i) {
+            const int slot = i*ne + e;
+            if (use_gather) corner.set(slot,force[i]);
+            else {
+                const int n = nodes[slot];
+                f.set(n,f.get(n)+force[i]);
+            }
+        }
+    }
+
+    FHY_HD double erode(int e, Vec<T>* force) const {
+        alive[e] = 0;
+        for (int i = 0; i < 6; ++i) stress[i*ne+e] = 0;
+        for (int i = 0; i < 8; ++i) force[i] = {};
+        kc_visc_p[e] = 0;
+        return DBL_MAX; // Preserve stored energy, remove from the CFL minimum.
+    }
+
+    template<bool Plastic, bool Concrete = false>
+    FHY_HD auto evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+        if constexpr (Concrete) {
+            if (!alive[e]) return erode(e,force);
+        }
         const int r = nodes[e];
         Vec<T> x[8], vel[8];
         for (int a = 0; a < 8; ++a) {
@@ -71,8 +95,21 @@ struct Fields {
             vel[a] = v.get(n);
         }
         const auto g = geometry(x);
-        if (!(g.length > 0)) return T(0);
         State<T> s;
+        if constexpr (Concrete) {
+            if (mat.enable_erosion) {
+                Vec<T> ref[8];
+                for (int i = 0; i < 8; ++i) {
+                    const int n = nodes[i*ne+e];
+                    ref[i] = {X0[n]-X0[r],Y0[n]-Y0[r],Z0[n]-Z0[r]};
+                }
+                if (kc_detail::erodes(x,ref,g.volume,kc_V0[e],mat.voleps,mat.mxeps))
+                    return erode(e,force);
+            }
+            if (!(g.length > 0)) return 0.;
+            s.kc = {kc_lam[e],kc_ev_min[e],kc_ev_p[e],kc_V0[e],
+                    kc_visc_p[e],kc_V_prev[e],kc_eta_slope[e]};
+        } else if (!(g.length > 0)) return T(0);
         for (int j = 0; j < 6; ++j) s.stress[j] = stress[j*ne+e];
         for (int j = 0; j < 4; ++j) {
             const std::size_t offset = 3ULL*j*ne + e;
@@ -83,7 +120,15 @@ struct Fields {
             s.epsp = epsp[e];
             for (int j = 0; j < 6; ++j) s.back[j] = back[j*ne+e];
         }
-        advance_element<Plastic>(x, vel, g, mat, dt, s, force);
+        const double speed = advance_element<Plastic,Concrete>(x,vel,g,mat,dt,s,force);
+        if constexpr (Concrete) {
+            kc_lam[e] = s.kc.lam;
+            kc_ev_min[e] = s.kc.ev_min;
+            kc_ev_p[e] = s.kc.ev_p;
+            kc_visc_p[e] = s.kc.visc_p;
+            kc_V_prev[e] = s.kc.V_prev;
+            kc_eta_slope[e] = s.kc.eta_slope;
+        }
         if constexpr (Plastic) {
             epsp[e] = s.epsp;
             for (int j = 0; j < 6; ++j) back[j*ne+e] = s.back[j];
@@ -96,10 +141,12 @@ struct Fields {
             Q[offset+2*ne] = s.Q[j].z;
         }
         ie[e] = s.ie; hg[e] = s.hg;
-        return g.length;
+        if constexpr (Concrete) return double(g.length)*(double(mat.cp)/speed);
+        else return g.length;
     }
 
-    FHY_HD T evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+    FHY_HD double evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+        if (mat.model == MaterialModel::KCConcrete) return evaluate<false,true>(e,mat,dt,force);
         return mat.model == MaterialModel::J2Plastic ? evaluate<true>(e,mat,dt,force)
                                                     : evaluate<false>(e,mat,dt,force);
     }

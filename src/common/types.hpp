@@ -47,7 +47,7 @@ FHY_HD inline Vec<T> cross(Vec<T> a, Vec<T> b) {
 }
 
 enum class AssemblyMode { Gather, Atomic };
-enum class MaterialModel { Elastic, J2Plastic };
+enum class MaterialModel { Elastic, J2Plastic, KCConcrete };
 enum class LoadProfile { Monotonic, Cyclic };
 
 // All quantities use SI units. Reactions are positive in compression.

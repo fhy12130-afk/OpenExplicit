@@ -59,6 +59,7 @@ struct State {
     Vec<T> Q[4];
     double ie, hg;
     T epsp, back[6];
+    KCState<T> kc;
 };
 
 template<class T>
@@ -68,10 +69,47 @@ FHY_HD inline T mode_sign(int mode, int corner) {
     return ((mask >> corner) & 1) ? T(1) : T(-1);
 }
 
+template<class T>
+FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double dt,
+                                Vec<T> x, Vec<T> y, Vec<T> z) {
+    auto& h = s.kc;
+    if (h.V0 == 0) h.V0 = volume; // Direct point tests may start at reference.
+    const double ev = log(double(volume)/h.V0);
+    const auto trial = kc_detail::eos(k,ev-h.ev_p,h.ev_min);
+    const double speed = k.speed(trial.Ku);
+    if (dt == 0) return speed; // Reassemble a dynain state without integrating it.
+    h.V_prev = volume;
+    const double a = .5*(double(x.y)-y.x), b = .5*(double(y.z)-z.y), c = .5*(double(z.x)-x.z);
+    const double xy = double(x.y)+y.x, yz = double(y.z)+z.y, zx = double(z.x)+x.z;
+    const double spin2 = a*a+b*b+c*c;
+    double dev[6];
+    for (int i = 0; i < 6; ++i) dev[i] = s.stress[i];
+    if (spin2 > 0) {
+        rigid_spin<double>(dev,nullptr,dt,a,b,c,spin2);
+        constexpr double tol = 32*(sizeof(T) == 4 ? FLT_EPSILON : DBL_EPSILON);
+        const double strain2 = double(x.x)*x.x+double(y.y)*y.y+double(z.z)*z.z+xy*xy+yz*yz+zx*zx;
+        if (strain2 <= tol*tol*spin2) {
+            for (int i = 0; i < 6; ++i) s.stress[i] = T(dev[i]);
+            return speed;
+        }
+    }
+    const double mean = (dev[0]+dev[1]+dev[2])/3;
+    const double tr3 = (double(x.x)+y.y+z.z)/3;
+    const double gh = k.shear(trial.Ku)*dt;
+    dev[0] = dev[0]-mean + 2*gh*(x.x-tr3);
+    dev[1] = dev[1]-mean + 2*gh*(y.y-tr3);
+    dev[2] = dev[2]-mean + 2*gh*(z.z-tr3);
+    dev[3] += gh*xy;
+    dev[4] += gh*yz;
+    dev[5] += gh*zx;
+    kc_detail::correct(k,h,dev,ev,trial,s.stress);
+    return speed;
+}
+
 // x is always relative to corner zero. The output is the resisting force
 // on the left of M*a + f = f_external. Both paths use the same local law.
-template<bool Plastic, class T>
-FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
+template<bool Plastic, bool Concrete = false, class T>
+FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
                                     double dt, State<T>& s, Vec<T>* force) {
     Vec<T> lx{}, ly{}, lz{};
@@ -87,40 +125,49 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
 
     const T tr = lx.x + ly.y + lz.z;
     const T xy = lx.y + ly.x, yz = ly.z + lz.y, zx = lz.x + lx.z;
-    const T a = (lx.y - ly.x) * T(0.5);
-    const T b = (ly.z - lz.y) * T(0.5);
-    const T c = (lz.x - lx.z) * T(0.5);
     const T h = T(dt);
-    const T p = m.lambda * tr;
     const T G = m.shear;
     const T xx0 = s.stress[0], yy0 = s.stress[1], zz0 = s.stress[2];
     const T xy0 = s.stress[3], yz0 = s.stress[4], zx0 = s.stress[5];
 
-    // W*sigma + sigma*W^T with (Wxy, Wyz, Wzx) = (a, b, c).
-    s.stress[0] = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
-    s.stress[1] = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
-    s.stress[2] = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
-    s.stress[3] = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
-    s.stress[4] = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
-    s.stress[5] = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
+    double speed = m.cp;
+    if constexpr (Concrete) {
+        speed = advance_kc(s,*m.kc,g.volume,dt,lx,ly,lz);
+    } else {
+        const T a = (lx.y - ly.x) * T(0.5);
+        const T b = (ly.z - lz.y) * T(0.5);
+        const T c = (lz.x - lx.z) * T(0.5);
+        const T p = m.lambda * tr;
+        // W*sigma + sigma*W^T with (Wxy, Wyz, Wzx) = (a, b, c).
+        s.stress[0] = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
+        s.stress[1] = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
+        s.stress[2] = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
+        s.stress[3] = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
+        s.stress[4] = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
+        s.stress[5] = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
 
-    if constexpr (Plastic) {
-        const T spin2 = a*a + b*b + c*c;
-        const T strain2 = lx.x*lx.x + ly.y*ly.y + lz.z*lz.z + xy*xy + yz*yz + zx*zx;
-        constexpr T tol = T(32) * (sizeof(T) == 4 ? T(FLT_EPSILON) : T(DBL_EPSILON));
-        if (spin2 > 0 && strain2 <= tol*tol*spin2) {
-            s.stress[0] = xx0; s.stress[1] = yy0; s.stress[2] = zz0;
-            s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
-            rigid_spin(s.stress,s.back,h,a,b,c,spin2);
-        } else {
-            radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
+        if constexpr (Plastic) {
+            const T spin2 = a*a + b*b + c*c;
+            const T strain2 = lx.x*lx.x + ly.y*ly.y + lz.z*lz.z + xy*xy + yz*yz + zx*zx;
+            constexpr T tol = T(32) * (sizeof(T) == 4 ? T(FLT_EPSILON) : T(DBL_EPSILON));
+            if (spin2 > 0 && strain2 <= tol*tol*spin2) {
+                s.stress[0] = xx0; s.stress[1] = yy0; s.stress[2] = zz0;
+                s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
+                rigid_spin(s.stress,s.back,h,a,b,c,spin2);
+            } else {
+                radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
+            }
         }
     }
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
 
-    const T q = m.rho * g.length * tr *
-        ((tr < 0 ? m.q1 * g.length * tr : T(0)) - m.q2 * m.cp);
+    T q = m.rho * g.length * tr *
+        ((tr < 0 ? m.q1 * g.length * tr : T(0)) - m.q2 * T(speed));
+    if constexpr (Concrete) {
+        if (dt == 0) q = s.kc.visc_p;
+        else s.kc.visc_p = q;
+    }
     const T power2 = (xx0 + xx1 - T(2)*q)*lx.x + (yy0 + yy1 - T(2)*q)*ly.y
                    + (zz0 + zz1 - T(2)*q)*lz.z + (xy0 + xy1)*xy
                    + (yz0 + yz1)*yz + (zx0 + zx1)*zx;
@@ -150,6 +197,7 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
         s.hg += 0.5 * double(dot(old + updated, rate)) * dt;
         for (int i = 0; i < 8; ++i) force[i] = force[i] + updated * gamma[i];
     }
+    return speed;
 }
 
 // Direct single-element API. Solvers dispatch once, outside the hot loop.
@@ -158,6 +206,7 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
                                     double dt, State<T>& s, Vec<T>* force) {
     if (m.model == MaterialModel::J2Plastic) advance_element<true>(x,v,g,m,dt,s,force);
+    else if (m.model == MaterialModel::KCConcrete) advance_element<false,true>(x,v,g,m,dt,s,force);
     else advance_element<false>(x,v,g,m,dt,s,force);
 }
 

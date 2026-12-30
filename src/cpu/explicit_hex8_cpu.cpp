@@ -6,7 +6,7 @@ namespace fhy {
 
 namespace {
 
-template<class T, bool Plastic>
+template<class T, bool Plastic, bool Concrete = false>
 Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>* initial,
                  Checkpoint<T>* final_state) {
     using Clock = std::chrono::steady_clock;
@@ -17,7 +17,14 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     const bool gather = cfg.assembly == AssemblyMode::Gather;
     Checkpoint<T> state;
     Step& step = state.step;
-    const auto mass = lump_mass(m, mat, step.stable_dt);
+    if (!initial) {
+        state.material = cfg.material;
+        state.assembly = cfg.assembly;
+        state.until_cfl = cfg.cfl_every;
+        state.resize(nn,ne);
+    }
+    const auto mass = lump_mass(m,mat,step.stable_dt,
+                                Concrete && !initial ? state.kc_V0.data() : nullptr);
     if (initial) {
         initial->check_inputs(m,cfg);
         if (initial->step.finished(cfg)) throw std::invalid_argument("Restart target already reached");
@@ -27,23 +34,9 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             (gather ? state.f : state.corner).clear();
             state.assembly = cfg.assembly;
         }
-    } else {
-        state.material = cfg.material;
-        state.assembly = cfg.assembly;
-        state.until_cfl = cfg.cfl_every;
-        state.resize(nn,ne);
     }
     const double start_step = step.step;
-    const Fields<T> a{
-        nn, ne, m.nodes.data(), m.node_corner_ptr.data(), m.node_corner_idx.data(),
-        m.bc.data(), m.X0.data(), m.Y0.data(), m.Z0.data(), mass.data(),
-        m.load_x.empty() ? nullptr : m.load_x.data(), m.load_y.empty() ? nullptr : m.load_y.data(),
-        m.load_z.empty() ? nullptr : m.load_z.data(),
-        planes(state.u.data(),nn), planes(state.v.data(),nn),
-        gather ? Axes<T>{} : planes(state.f.data(),nn),
-        gather ? planes(state.corner.data(),8*ne) : Axes<T>{},
-        state.stress.data(), state.Q.data(), state.ie.data(), state.hg.data(),
-        Plastic ? state.epsp.data() : nullptr, Plastic ? state.back.data() : nullptr};
+    const auto a = state.host_fields(m,mass.data());
 
     Result result;
     auto interval = Clock::now();
@@ -59,24 +52,23 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             if (!gather) a.f.set(n, {});
         }
         const bool refresh = cfg.dt == 0 && --until_cfl == 0;
-        T min_length = std::numeric_limits<T>::max();
+        using Length = std::conditional_t<Concrete,double,T>;
+        Length min_length = std::numeric_limits<Length>::max();
         for (int e = 0; e < ne; ++e) {
             Vec<T> force[8];
-            const T length = a.template evaluate<Plastic>(e, mat, step.dt, force);
+            const Length length = a.template evaluate<Plastic,Concrete>(e, mat, step.dt, force);
             if (!(length > 0) || !std::isfinite(length))
                 throw std::runtime_error("Nonpositive or nonfinite element geometry");
             if (refresh) min_length = std::min(min_length, length);
-            for (int i = 0; i < 8; ++i) {
-                const int slot = i*ne + e;
-                if (gather) a.corner.set(slot, force[i]);
-                else {
-                    const int n = a.nodes[slot];
-                    a.f.set(n, a.f.get(n) + force[i]);
-                }
-            }
+            a.assemble(e,force,gather);
         }
         if (refresh) {
-            step.stable_dt = double(min_length)/double(mat.cp);
+            // Once every element is deleted, keep the last finite step.
+            if constexpr (Concrete) {
+                if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
+            } else {
+                step.stable_dt = double(min_length)/double(mat.cp);
+            }
             until_cfl = cfg.cfl_every;
         }
         if ((cfg.sample_every && --until_sample == 0) || step.finished(cfg)) {
@@ -104,6 +96,8 @@ template<class T>
 Result solve_cpu(const Mesh<T>& mesh, const SolverConfig& cfg,
                  typename Checkpoint<T>::Input initial_state,
                  typename Checkpoint<T>::Output final_state) {
+    if (cfg.material == MaterialModel::KCConcrete)
+        return integrate<T,false,true>(mesh,cfg,initial_state,final_state);
     if (cfg.material == MaterialModel::J2Plastic)
         return integrate<T,true>(mesh,cfg,initial_state,final_state);
     return integrate<T,false>(mesh,cfg,initial_state,final_state);

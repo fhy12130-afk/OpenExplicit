@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mesh.hpp"
+#include "fields.hpp"
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -50,6 +50,11 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
     if (c.material == MaterialModel::J2Plastic) {
         const double plastic[] = {c.sigy,c.etan,c.beta};
         hash.add(plastic,sizeof(plastic));
+    } else if (c.material == MaterialModel::KCConcrete) {
+        static_assert(sizeof(KCParams) == 75*sizeof(double), "Hash requires no padding");
+        hash.add(&c.kc,sizeof(c.kc));
+        const double erosion[] = {c.voleps,c.mxeps,double(c.enable_erosion)};
+        hash.add(erosion,sizeof(erosion));
     }
     return hash.value;
 }
@@ -79,6 +84,9 @@ struct Checkpoint {
     std::uint64_t topology_hash = 0, setup_hash = 0;
     std::vector<T> u, v, corner, f, stress, Q, epsp, back;
     std::vector<double> ie, hg;
+    std::vector<unsigned char> alive;
+    std::vector<T> kc_lam, kc_ev_min, kc_ev_p, kc_V0;
+    std::vector<T> kc_visc_p, kc_V_prev, kc_eta_slope;
 
     void resize(std::size_t nn, std::size_t ne) {
         const bool plastic = material == MaterialModel::J2Plastic;
@@ -88,6 +96,26 @@ struct Checkpoint {
         stress.resize(6*ne); Q.resize(12*ne);
         ie.resize(ne); hg.resize(ne);
         epsp.resize(plastic ? ne : 0); back.resize(plastic ? 6*ne : 0);
+        const auto nk = material == MaterialModel::KCConcrete ? ne : 0;
+        alive.resize(nk,1);
+        kc_lam.resize(nk); kc_ev_min.resize(nk); kc_ev_p.resize(nk); kc_V0.resize(nk);
+        kc_visc_p.resize(nk); kc_V_prev.resize(nk); kc_eta_slope.resize(nk);
+    }
+
+    Fields<T> host_fields(const Mesh<T>& m, const T* mass) {
+        const int nn = m.node_count(), ne = m.element_count();
+        const bool gather = assembly == AssemblyMode::Gather;
+        return {nn, ne, m.nodes.data(), m.node_corner_ptr.data(), m.node_corner_idx.data(),
+                m.bc.data(), m.X0.data(), m.Y0.data(), m.Z0.data(), mass,
+                m.load_x.empty() ? nullptr : m.load_x.data(),
+                m.load_y.empty() ? nullptr : m.load_y.data(),
+                m.load_z.empty() ? nullptr : m.load_z.data(),
+                planes(u.data(),nn), planes(v.data(),nn),
+                gather ? Axes<T>{} : planes(f.data(),nn),
+                gather ? planes(corner.data(),8*ne) : Axes<T>{},
+                stress.data(), Q.data(), ie.data(), hg.data(), epsp.data(), back.data(),
+                alive.data(), kc_lam.data(), kc_ev_min.data(), kc_ev_p.data(), kc_V0.data(),
+                kc_visc_p.data(), kc_V_prev.data(), kc_eta_slope.data()};
     }
 
     void stamp(const Mesh<T>& m, const SolverConfig& c) {
@@ -103,7 +131,21 @@ struct Checkpoint {
             stress.size() != 6*ne || Q.size() != 12*ne || ie.size() != ne || hg.size() != ne ||
             epsp.size() != (plastic ? ne : 0) || back.size() != (plastic ? 6*ne : 0))
             throw std::runtime_error("Invalid checkpoint field sizes");
-        if (!(step.step > 0 && std::floor(step.step) == step.step && step.time > 0 &&
+        const auto nk = material == MaterialModel::KCConcrete ? ne : 0;
+        if (alive.size() != nk || kc_lam.size() != nk || kc_ev_min.size() != nk ||
+            kc_ev_p.size() != nk || kc_V0.size() != nk || kc_visc_p.size() != nk ||
+            kc_V_prev.size() != nk || kc_eta_slope.size() != nk)
+            throw std::runtime_error("Invalid K&C field sizes");
+        for (std::size_t i = 0; i < nk; ++i)
+            if (alive[i] > 1 || !(kc_V0[i] > 0 && kc_lam[i] >= 0 && kc_ev_min[i] <= 0) ||
+                !std::isfinite(kc_V0[i]) || !std::isfinite(kc_ev_min[i]) ||
+                !std::isfinite(kc_lam[i]) || !std::isfinite(kc_ev_p[i]) ||
+                !std::isfinite(kc_visc_p[i]) || !std::isfinite(kc_eta_slope[i]) ||
+                !(kc_V_prev[i] >= 0 && std::isfinite(kc_V_prev[i])))
+                throw std::runtime_error("Invalid K&C history");
+        const bool fresh = nk && step.step == 0 && step.time == 0 && step.dt == 0 &&
+                           step.kick == 0 && step.stable_dt > 0 && until_cfl > 0;
+        if (!fresh && !(step.step > 0 && std::floor(step.step) == step.step && step.time > 0 &&
               step.dt > 0 && step.stable_dt > 0 && step.kick > 0 && until_cfl > 0))
             throw std::runtime_error("Invalid checkpoint clock");
         for (double x : {step.step, step.time, step.dt, step.stable_dt, step.kick,
@@ -152,6 +194,9 @@ void payload(State& s, IO transfer) {
     };
     field(s.u); field(s.v); field(s.corner); field(s.f);
     field(s.stress); field(s.Q); field(s.ie); field(s.hg); field(s.epsp); field(s.back);
+    // Model-specific v1 suffix. Legacy models have no bytes here.
+    field(s.alive); field(s.kc_lam); field(s.kc_ev_min); field(s.kc_ev_p); field(s.kc_V0);
+    field(s.kc_visc_p); field(s.kc_V_prev); field(s.kc_eta_slope);
 }
 
 } // namespace checkpoint_detail
