@@ -1,0 +1,13 @@
+build/
+build_*/
+*.exe
+*.exp
+*.lib
+*.obj
+*.pdb
+*d3plot*
+*d3dump*
+*d3full*
+binout*
+*.bin
+vs_BuildTools.exe

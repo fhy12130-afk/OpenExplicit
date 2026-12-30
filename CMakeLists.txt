@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.24)
+project(FhyCudaCheck LANGUAGES CXX CUDA)
+add_executable(cuda_check check.cu)
+target_compile_features(cuda_check PRIVATE cuda_std_17)
+enable_testing()
+add_test(NAME cuda_smoke COMMAND cuda_check)
