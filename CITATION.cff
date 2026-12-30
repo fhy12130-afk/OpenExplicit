@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+title: "OpenExplicit: Vendor-Independent CPU/CUDA Explicit Finite Element Kernel"
+message: "If you use OpenExplicit in your research or engineering workflows, please cite it using the metadata below."
+type: software
+authors:
+  - family-names: Fang
+    given-names: Hanyu
+    affiliation: Nanjing Tech University
+license: MIT
+version: 0.2.0
+date-released: "2026-12-30"
+repository-code: "https://github.com/fhy12130-afk/OpenExplicit"
+keywords:
+  - explicit-finite-element
+  - computational-mechanics
+  - cuda
+  - structural-dynamics
+  - elastoplasticity
+  - vendor-independent

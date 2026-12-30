@@ -67,3 +67,5 @@ struct Result {
 };
 
 } // namespace fhy
+
+namespace openexplicit = fhy;

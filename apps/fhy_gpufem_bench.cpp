@@ -20,7 +20,7 @@
 namespace {
 using namespace fhy;
 
-constexpr char usage[] = R"(Usage: fhy_gpufem_bench [options]
+constexpr char usage_body[] = R"( [options]
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
   --nx N --ny N --nz N         Required for custom; y is the axial direction
   --backend cpu|gpu            Default cpu
@@ -287,9 +287,12 @@ void report(const Options& o, const Result& r) {
 } // namespace
 
 int main(int argc, char** argv) {
+    const std::string prog = (argc > 0 && argv[0] && *argv[0])
+        ? std::filesystem::path(argv[0]).filename().string()
+        : std::string("openexplicit");
     try {
         if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
-            std::cout << usage;
+            std::cout << "Usage: " << prog << usage_body;
             return 0;
         }
         const auto options = parse(argc, argv);
@@ -297,7 +300,7 @@ int main(int argc, char** argv) {
         report(options, result);
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "fhy_gpufem_bench: " << error.what() << '\n';
+        std::cerr << prog << ": " << error.what() << '\n';
         return 1;
     }
 }
