@@ -1,0 +1,121 @@
+#pragma once
+
+#include "mesh.hpp"
+
+namespace fhy {
+
+// Trivially copyable views. Each field/component occupies a contiguous
+// plane. Only the eight-corner scratch data of one thread are local.
+template<class T>
+struct Axes {
+    T *x, *y, *z;
+    FHY_HD Vec<T> get(int i) const { return {x[i], y[i], z[i]}; }
+    FHY_HD void set(int i, Vec<T> a) const { x[i]=a.x; y[i]=a.y; z[i]=a.z; }
+};
+
+template<class T>
+Axes<T> planes(T* base, int count) {
+    return {base, base + count, base + 2ULL*count};
+}
+
+template<class T>
+struct Fields {
+    int nn, ne;
+    const int *nodes, *ptr, *idx;
+    const unsigned char* bc;
+    const T *X0, *Y0, *Z0, *mass, *load_x, *load_y, *load_z;
+    Axes<T> u, v, f, corner;
+    T *stress, *Q;
+    double *ie, *hg;
+
+    FHY_HD Vec<T> gather(int n) const {
+        Vec<T> sum{};
+        for (int j = ptr[n]; j < ptr[n+1]; ++j) sum = sum + corner.get(idx[j]);
+        return sum;
+    }
+
+    FHY_HD Vec<T> local_position(int n, int r) const {
+        return {(X0[n]-X0[r]) + (u.x[n]-u.x[r]),
+                (Y0[n]-Y0[r]) + (u.y[n]-u.y[r]),
+                (Z0[n]-Z0[r]) + (u.z[n]-u.z[r])};
+    }
+
+    FHY_HD void move(int n, Vec<T> resistance, const Step& step, T damping) const {
+        const T inv = T(1)/mass[n];
+        const Vec<T> load{load_x ? load_x[n] : T(0), load_y ? load_y[n] : T(0),
+                          load_z ? load_z[n] : T(0)};
+        Vec<T> vel = v.get(n);
+        const Vec<T> acc = (load - resistance)*inv - vel*damping;
+        vel = vel + acc*T(step.kick);
+        Vec<T> disp = u.get(n) + vel*T(step.dt);
+        const auto mask = bc[n];
+        if (mask & LockX) disp.x = vel.x = 0;
+        if (mask & LockZ) disp.z = vel.z = 0;
+        if (mask & Bottom) disp.y = vel.y = 0;
+        if (mask & Top) {
+            disp.y = T(step.prescribed_u);
+            vel.y = T(step.prescribed_v);
+        }
+        u.set(n,disp);
+        v.set(n,vel);
+    }
+
+    FHY_HD T evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+        const int r = nodes[e];
+        Vec<T> x[8], vel[8];
+        for (int a = 0; a < 8; ++a) {
+            const int n = nodes[a*ne+e];
+            x[a] = local_position(n,r);
+            vel[a] = v.get(n);
+        }
+        const auto g = geometry(x);
+        if (!(g.length > 0)) return T(0);
+        State<T> s;
+        for (int j = 0; j < 6; ++j) s.stress[j] = stress[j*ne+e];
+        for (int j = 0; j < 4; ++j) {
+            const std::size_t offset = 3ULL*j*ne + e;
+            s.Q[j] = {Q[offset], Q[offset+ne], Q[offset+2*ne]};
+        }
+        s.ie = ie[e]; s.hg = hg[e];
+        advance_element(x, vel, g, mat, dt, s, force);
+        for (int j = 0; j < 6; ++j) stress[j*ne+e] = s.stress[j];
+        for (int j = 0; j < 4; ++j) {
+            const std::size_t offset = 3ULL*j*ne + e;
+            Q[offset] = s.Q[j].x;
+            Q[offset+ne] = s.Q[j].y;
+            Q[offset+2*ne] = s.Q[j].z;
+        }
+        ie[e] = s.ie; hg[e] = s.hg;
+        return g.length;
+    }
+};
+
+struct Totals {
+    double top, bottom, ke, ie, hg;
+
+    FHY_HD void add(const Totals& other) {
+        top += other.top; bottom += other.bottom;
+        ke += other.ke; ie += other.ie; hg += other.hg;
+    }
+
+    template<class T>
+    FHY_HD void node(const Fields<T>& a, int n, bool gather) {
+        const double vx = a.v.x[n], vy = a.v.y[n], vz = a.v.z[n];
+        ke += 0.5 * double(a.mass[n]) * (vx*vx + vy*vy + vz*vz);
+        if (a.bc[n] & (Top | Bottom)) {
+            // Physical internal force is minus the assembled resistance.
+            const double fy = -double(gather ? a.gather(n).y : a.f.y[n]);
+            if (a.bc[n] & Top) top += fy;
+            if (a.bc[n] & Bottom) bottom -= fy;
+        }
+    }
+
+    template<class T>
+    FHY_HD Sample sample(const Step& step, const Fields<T>& a, Probes p) const {
+        return {step.step, step.time, step.dt, top, bottom,
+                double(a.u.y[p.top]), double(a.u.y[p.middle]), double(a.u.y[p.bottom]),
+                double(a.u.x[p.right]) - double(a.u.x[p.left]), ie, ke, hg};
+    }
+};
+
+} // namespace fhy

@@ -1,0 +1,65 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <cmath>
+#include <cstddef>
+#include <vector>
+
+#if defined(__CUDACC__)
+#define FHY_HD __host__ __device__
+#else
+#define FHY_HD
+#endif
+
+namespace fhy {
+
+template<class T>
+struct Vec {
+    T x, y, z;
+};
+
+template<class T>
+FHY_HD inline Vec<T> operator+(Vec<T> a, Vec<T> b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+
+template<class T>
+FHY_HD inline Vec<T> operator-(Vec<T> a, Vec<T> b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+
+template<class T>
+FHY_HD inline Vec<T> operator*(Vec<T> a, T b) {
+    return {a.x * b, a.y * b, a.z * b};
+}
+
+template<class T>
+FHY_HD inline T dot(Vec<T> a, Vec<T> b) {
+    return a.x*b.x + a.y*b.y + a.z*b.z;
+}
+
+template<class T>
+FHY_HD inline Vec<T> cross(Vec<T> a, Vec<T> b) {
+    return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+}
+
+enum class AssemblyMode { Gather, Atomic };
+
+// All quantities use SI units. Reactions are positive in compression.
+struct Sample {
+    double step, time, dt;
+    double top_force, bottom_force, top_uy, mid_uy, bottom_uy, expansion;
+    double ie, ke, hg;
+};
+
+struct Result {
+    std::vector<Sample> samples;
+    double loop_seconds = 0;
+    double wall_seconds = 0;
+    std::size_t device_bytes = 0;
+};
+
+} // namespace fhy
