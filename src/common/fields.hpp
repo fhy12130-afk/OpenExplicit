@@ -27,6 +27,7 @@ struct Fields {
     Axes<T> u, v, f, corner;
     T *stress, *Q;
     double *ie, *hg;
+    T *epsp, *back;
 
     FHY_HD Vec<T> gather(int n) const {
         Vec<T> sum{};
@@ -60,6 +61,7 @@ struct Fields {
         v.set(n,vel);
     }
 
+    template<bool Plastic>
     FHY_HD T evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
         const int r = nodes[e];
         Vec<T> x[8], vel[8];
@@ -77,7 +79,15 @@ struct Fields {
             s.Q[j] = {Q[offset], Q[offset+ne], Q[offset+2*ne]};
         }
         s.ie = ie[e]; s.hg = hg[e];
-        advance_element(x, vel, g, mat, dt, s, force);
+        if constexpr (Plastic) {
+            s.epsp = epsp[e];
+            for (int j = 0; j < 6; ++j) s.back[j] = back[j*ne+e];
+        }
+        advance_element<Plastic>(x, vel, g, mat, dt, s, force);
+        if constexpr (Plastic) {
+            epsp[e] = s.epsp;
+            for (int j = 0; j < 6; ++j) back[j*ne+e] = s.back[j];
+        }
         for (int j = 0; j < 6; ++j) stress[j*ne+e] = s.stress[j];
         for (int j = 0; j < 4; ++j) {
             const std::size_t offset = 3ULL*j*ne + e;
@@ -88,6 +98,11 @@ struct Fields {
         ie[e] = s.ie; hg[e] = s.hg;
         return g.length;
     }
+
+    FHY_HD T evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
+        return mat.model == MaterialModel::J2Plastic ? evaluate<true>(e,mat,dt,force)
+                                                    : evaluate<false>(e,mat,dt,force);
+    }
 };
 
 struct Totals {
@@ -96,6 +111,12 @@ struct Totals {
     FHY_HD void add(const Totals& other) {
         top += other.top; bottom += other.bottom;
         ke += other.ke; ie += other.ie; hg += other.hg;
+    }
+
+    template<class T>
+    FHY_HD void element(const Fields<T>& a, int e) {
+        ie += a.ie[e];
+        hg += a.hg[e];
     }
 
     template<class T>
@@ -115,6 +136,32 @@ struct Totals {
         return {step.step, step.time, step.dt, top, bottom,
                 double(a.u.y[p.top]), double(a.u.y[p.middle]), double(a.u.y[p.bottom]),
                 double(a.u.x[p.right]) - double(a.u.x[p.left]), ie, ke, hg};
+    }
+};
+
+struct PlasticTotals : Totals {
+    double peak, sum;
+
+    FHY_HD void add(const PlasticTotals& other) {
+        Totals::add(other);
+        if (other.peak > peak) peak = other.peak;
+        sum += other.sum;
+    }
+
+    template<class T>
+    FHY_HD void element(const Fields<T>& a, int e) {
+        Totals::element(a,e);
+        const double ep = a.epsp[e];
+        if (ep > peak) peak = ep;
+        sum += ep;
+    }
+
+    template<class T>
+    FHY_HD Sample sample(const Step& step, const Fields<T>& a, Probes p) const {
+        Sample s = Totals::sample(step,a,p);
+        s.max_epsp = peak;
+        s.mean_epsp = sum/a.ne;
+        return s;
     }
 };
 

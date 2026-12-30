@@ -11,3 +11,6 @@ build_*/
 binout*
 *.bin
 vs_BuildTools.exe
+__pycache__/
+*.pyc
+.DS_Store

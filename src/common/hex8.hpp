@@ -1,6 +1,6 @@
 #pragma once
 
-#include "solver_config.hpp"
+#include "j2.hpp"
 
 namespace fhy {
 
@@ -48,12 +48,7 @@ FHY_HD inline Geometry<T> geometry(const Vec<T>* x) {
     if (g.volume > 0 && a2 > 0) {
         const T inv = T(1) / g.volume;
         for (int i = 0; i < 8; ++i) g.grad[i] = g.grad[i] * inv;
-#ifdef __CUDA_ARCH__
-        if constexpr (sizeof(T) == sizeof(float)) g.length = g.volume / __fsqrt_rn(a2);
-        else g.length = g.volume / __dsqrt_rn(a2);
-#else
-        g.length = g.volume / std::sqrt(a2);
-#endif
+        g.length = g.volume / root(a2);
     }
     return g;
 }
@@ -63,6 +58,7 @@ struct State {
     T stress[6]; // xx, yy, zz, xy, yz, zx. No viscosity in the stored stress.
     Vec<T> Q[4];
     double ie, hg;
+    T epsp, back[6];
 };
 
 template<class T>
@@ -74,7 +70,7 @@ FHY_HD inline T mode_sign(int mode, int corner) {
 
 // x is always relative to corner zero. The output is the resisting force
 // on the left of M*a + f = f_external. Both paths use the same local law.
-template<class T>
+template<bool Plastic, class T>
 FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
                                     double dt, State<T>& s, Vec<T>* force) {
@@ -101,14 +97,27 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
     const T xy0 = s.stress[3], yz0 = s.stress[4], zx0 = s.stress[5];
 
     // W*sigma + sigma*W^T with (Wxy, Wyz, Wzx) = (a, b, c).
-    const T xx1 = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
-    const T yy1 = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
-    const T zz1 = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
-    const T xy1 = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
-    const T yz1 = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
-    const T zx1 = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
-    s.stress[0] = xx1; s.stress[1] = yy1; s.stress[2] = zz1;
-    s.stress[3] = xy1; s.stress[4] = yz1; s.stress[5] = zx1;
+    s.stress[0] = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
+    s.stress[1] = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
+    s.stress[2] = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
+    s.stress[3] = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
+    s.stress[4] = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
+    s.stress[5] = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
+
+    if constexpr (Plastic) {
+        const T spin2 = a*a + b*b + c*c;
+        const T strain2 = lx.x*lx.x + ly.y*ly.y + lz.z*lz.z + xy*xy + yz*yz + zx*zx;
+        constexpr T tol = T(32) * (sizeof(T) == 4 ? T(FLT_EPSILON) : T(DBL_EPSILON));
+        if (spin2 > 0 && strain2 <= tol*tol*spin2) {
+            s.stress[0] = xx0; s.stress[1] = yy0; s.stress[2] = zz0;
+            s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
+            rigid_spin(s.stress,s.back,h,a,b,c,spin2);
+        } else {
+            radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
+        }
+    }
+    const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
+    const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
 
     const T q = m.rho * g.length * tr *
         ((tr < 0 ? m.q1 * g.length * tr : T(0)) - m.q2 * m.cp);
@@ -141,6 +150,15 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
         s.hg += 0.5 * double(dot(old + updated, rate)) * dt;
         for (int i = 0; i < 8; ++i) force[i] = force[i] + updated * gamma[i];
     }
+}
+
+// Direct single-element API. Solvers dispatch once, outside the hot loop.
+template<class T>
+FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
+                                    const Geometry<T>& g, const Material<T>& m,
+                                    double dt, State<T>& s, Vec<T>* force) {
+    if (m.model == MaterialModel::J2Plastic) advance_element<true>(x,v,g,m,dt,s,force);
+    else advance_element<false>(x,v,g,m,dt,s,force);
 }
 
 } // namespace fhy

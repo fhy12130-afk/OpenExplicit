@@ -56,6 +56,11 @@ struct Event {
     Event& operator=(const Event&) = delete;
     ~Event() { cudaEventDestroy(handle); }
     void mark() { FHY_CUDA(cudaEventRecord(handle)); }
+    double seconds_to(const Event& end) const {
+        float ms = 0;
+        FHY_CUDA(cudaEventElapsedTime(&ms,handle,end.handle));
+        return double(ms)*0.001;
+    }
 };
 
 struct Control {
@@ -157,7 +162,7 @@ __device__ inline void scatter_add(double* p, double value) {
 #endif
 }
 
-template<class T, bool Gather>
+template<class T, bool Gather, bool Plastic>
 __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control,
                                   double* minima, bool refresh) {
     if (!control->active) return;
@@ -165,7 +170,7 @@ __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control
     double length = DBL_MAX;
     if (e < a.ne) {
         Vec<T> force[8];
-        length = double(a.evaluate(e, mat, control->step.dt, force));
+        length = double(a.template evaluate<Plastic>(e, mat, control->step.dt, force));
         if (!(length > 0) || !isfinite(length)) {
             atomicExch(&control->failed, 1);
         } else {
@@ -189,8 +194,9 @@ __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control
 
 // Fixed trees keep diagnostic reductions deterministic. No atomics, and
 // no node or element arrays need to cross PCIe at output time.
-__device__ Totals block_sum(Totals sum) {
-    __shared__ Totals tmp[threads];
+template<class Sum>
+__device__ Sum block_sum(Sum sum) {
+    __shared__ Sum tmp[threads];
     const int i = threadIdx.x;
     tmp[i] = sum;
     __syncthreads();
@@ -201,15 +207,12 @@ __device__ Totals block_sum(Totals sum) {
     return tmp[0];
 }
 
-template<class T, bool Gather>
+template<class T, bool Gather, bool Plastic>
 __global__ void sample_partials(Fields<T> a, double* partial) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
-    Totals sum{};
+    std::conditional_t<Plastic,PlasticTotals,Totals> sum{};
     if (n < a.nn) sum.node(a,n,Gather);
-    if (n < a.ne) {
-        sum.ie = a.ie[n];
-        sum.hg = a.hg[n];
-    }
+    if (n < a.ne) sum.element(a,n);
     sum = block_sum(sum);
     if (!threadIdx.x) {
         const int b = blockIdx.x, stride = gridDim.x;
@@ -218,71 +221,105 @@ __global__ void sample_partials(Fields<T> a, double* partial) {
         partial[b+2*stride] = sum.ke;
         partial[b+3*stride] = sum.ie;
         partial[b+4*stride] = sum.hg;
+        if constexpr (Plastic) {
+            partial[b+5*stride] = sum.peak;
+            partial[b+6*stride] = sum.sum;
+        }
     }
 }
 
-template<class T>
+template<class T, bool Plastic>
 __global__ void finish_sample(Fields<T> a, Probes probes, const Control* control,
                               const double* partial, int count, Sample* out) {
-    Totals sum{};
+    std::conditional_t<Plastic,PlasticTotals,Totals> sum{};
     for (int b = threadIdx.x; b < count; b += blockDim.x) {
-        sum.add({partial[b],partial[b+count],partial[b+2*count],
-                 partial[b+3*count],partial[b+4*count]});
+        const Totals base{partial[b],partial[b+count],partial[b+2*count],
+                          partial[b+3*count],partial[b+4*count]};
+        if constexpr (Plastic) sum.add({base,partial[b+5*count],partial[b+6*count]});
+        else sum.add(base);
     }
     sum = block_sum(sum);
     if (!threadIdx.x) *out = sum.sample(control->step, a, probes);
 }
 
-template<class T, bool Gather>
-Result integrate(const Mesh<T>& m, const SolverConfig& cfg) {
+template<class T>
+void download(std::vector<T>& dst, const T* src) {
+    if (!dst.empty())
+        FHY_CUDA(cudaMemcpy(dst.data(),src,dst.size()*sizeof(T),cudaMemcpyDeviceToHost));
+}
+
+template<class T, bool Gather, bool Plastic>
+Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>* initial,
+                 Checkpoint<T>* final_state) {
     Result result;
     Allocations mem;
     const int nn = m.node_count(), ne = m.element_count();
     const int nb = blocks(nn), eb = blocks(ne), sb = std::max(nb, eb);
     T* mass = mem.allocate<T>(nn);
+    const double start_step = initial ? initial->step.step : 0;
+    const int first_cfl = initial ? initial->until_cfl : cfg.cfl_every;
+    T* resistance;
+    if (initial && initial->assembly != cfg.assembly)
+        resistance = mem.upload(initial->convert_resistance(m));
+    else if (initial)
+        resistance = mem.upload(Gather ? initial->corner : initial->f);
+    else
+        resistance = mem.allocate<T>(Gather ? 24ULL*ne : 3ULL*nn);
     const Fields<T> a{
         nn, ne, mem.upload(m.nodes), mem.upload(m.node_corner_ptr), mem.upload(m.node_corner_idx),
         mem.upload(m.bc), mem.upload(m.X0), mem.upload(m.Y0), mem.upload(m.Z0), mass,
         mem.upload(m.load_x), mem.upload(m.load_y), mem.upload(m.load_z),
-        planes(mem.allocate<T>(3ULL*nn), nn), planes(mem.allocate<T>(3ULL*nn), nn),
-        Gather ? Axes<T>{} : planes(mem.allocate<T>(3ULL*nn), nn),
-        Gather ? planes(mem.allocate<T>(24ULL*ne), 8*ne) : Axes<T>{},
-        mem.allocate<T>(6ULL*ne), mem.allocate<T>(12ULL*ne),
-        mem.allocate<double>(ne), mem.allocate<double>(ne)};
+        planes(mem.allocate<T>(3ULL*nn, initial ? initial->u.data() : nullptr), nn),
+        planes(mem.allocate<T>(3ULL*nn, initial ? initial->v.data() : nullptr), nn),
+        Gather ? Axes<T>{} : planes(resistance,nn),
+        Gather ? planes(resistance,8*ne) : Axes<T>{},
+        mem.allocate<T>(6ULL*ne, initial ? initial->stress.data() : nullptr),
+        mem.allocate<T>(12ULL*ne, initial ? initial->Q.data() : nullptr),
+        mem.allocate<double>(ne, initial ? initial->ie.data() : nullptr),
+        mem.allocate<double>(ne, initial ? initial->hg.data() : nullptr),
+        Plastic ? mem.allocate<T>(ne, initial ? initial->epsp.data() : nullptr) : nullptr,
+        Plastic ? mem.allocate<T>(6ULL*ne, initial ? initial->back.data() : nullptr) : nullptr};
     auto* parts = mem.allocate<T>(ne);
     auto* minima = mem.allocate<double>(eb);
-    auto* partial = mem.allocate<double>(5ULL*sb);
-    auto* control = mem.allocate<Control>(1);
-    auto* output = mem.allocate<Sample>(max_samples);
+    auto* partial = mem.allocate<double>((Plastic ? 7ULL : 5ULL)*sb);
+    Control host{};
+    if (initial) host.step = initial->step;
+    auto* control = mem.allocate<Control>(1,initial ? &host : nullptr);
+    const int capacity = cfg.sample_every ? max_samples : 1;
+    auto* output = mem.allocate<Sample>(capacity);
     result.device_bytes = mem.bytes;
 
+    std::vector<Event> begin(capacity), end(capacity);
     const Material<T> mat(cfg);
     if (!(mat.cp > 0) || !std::isfinite(mat.cp)) throw std::invalid_argument("Invalid wave speed");
     reference<<<eb,threads>>>(a,mat,parts,minima,control);
     assemble_mass<<<nb,threads>>>(a,parts,mass);
-    plan<<<1,threads>>>(control,cfg,minima,eb,double(mat.cp));
+    // Reference always reconstructs mass. Only a cold start needs its CFL.
+    begin[0].mark();
+    plan<<<1,threads>>>(control,cfg,minima,initial ? 0 : eb,double(mat.cp));
+    end[0].mark();
     FHY_CUDA(cudaGetLastError());
 
     // Read one initial estimate for launch scheduling. All actual dt decisions
     // (including termination) are made by plan on the device.
-    Control host{};
     FHY_CUDA(cudaMemcpy(&host, control, sizeof(host), cudaMemcpyDeviceToHost));
     if (host.failed) throw std::runtime_error("Invalid initial geometry or step");
-    const int capacity = cfg.sample_every ? max_samples : 1;
-    std::vector<Event> begin(capacity), end(capacity);
+    result.loop_seconds = begin[0].seconds_to(end[0]);
     std::vector<Sample> batch(capacity);
     const auto sample = [&](int i) {
-        sample_partials<T,Gather><<<sb,threads>>>(a,partial);
-        finish_sample<<<1,threads>>>(a,m.probes,control,partial,sb,output+i);
+        sample_partials<T,Gather,Plastic><<<sb,threads>>>(a,partial);
+        finish_sample<T,Plastic><<<1,threads>>>(a,m.probes,control,partial,sb,output+i);
     };
     double queued = 0, next_output = cfg.sample_every;
-    int until_cfl = cfg.cfl_every;
+    int until_cfl = first_cfl;
     bool reduce = false;
     do {
         // A batch contains many cycles, even for sample_every=1. Estimation
         // affects only how many launches to submit before checking progress.
-        const double remaining = (cfg.tend - (queued ? host.step.time : 0.0)) / host.step.dt;
-        const double target = cfg.steps > 0 ? cfg.steps :
+        const double time = queued ? host.step.time : (initial ? initial->step.time : 0.0);
+        const double estimate = cfg.dt > 0 ? cfg.dt : cfg.tssfac*host.step.stable_dt;
+        const double remaining = (cfg.tend - time) / estimate;
+        const double target = cfg.steps > 0 ? cfg.steps - start_step :
             queued + std::min(8192.0, std::max(1.0, std::ceil(remaining)));
         int count = 0, outputs = 0;
         while (queued < target && count < capacity) {
@@ -294,7 +331,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg) {
                 move_nodes<T,Gather><<<nb,threads>>>(a,control,T(cfg.damping));
                 reduce = cfg.dt == 0 && --until_cfl == 0;
                 if (reduce) until_cfl = cfg.cfl_every;
-                evaluate_elements<T,Gather><<<eb,threads>>>(a,mat,control,minima,reduce);
+                evaluate_elements<T,Gather,Plastic><<<eb,threads>>>(a,mat,control,minima,reduce);
             }
             end[count].mark();
             if (stop == next_output) {
@@ -313,9 +350,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg) {
             FHY_CUDA(cudaMemcpy(batch.data(),output,outputs*sizeof(Sample),cudaMemcpyDeviceToHost));
         }
         for (int i = 0; i < count; ++i) {
-            float ms = 0;
-            FHY_CUDA(cudaEventElapsedTime(&ms,begin[i].handle,end[i].handle));
-            result.loop_seconds += double(ms)*0.001;
+            result.loop_seconds += begin[i].seconds_to(end[i]);
             if (i >= outputs) continue;
             const auto& s = batch[i];
             const bool final = cfg.steps > 0 ? s.step >= cfg.steps : s.time >= cfg.tend;
@@ -323,24 +358,68 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg) {
             if (final) break;
         }
     } while (!host.step.finished(cfg));
+    result.executed_steps = host.step.step - start_step;
+    if (final_state) {
+        Checkpoint<T> saved;
+        saved.material = cfg.material;
+        saved.assembly = cfg.assembly;
+        saved.stamp(m,cfg);
+        saved.resize(nn,ne);
+        saved.step = host.step;
+        saved.until_cfl = first_cfl;
+        if (cfg.dt == 0) {
+            // Inactive launches past tend must not shift the refresh phase.
+            saved.until_cfl -= int(std::fmod(result.executed_steps,double(cfg.cfl_every)));
+            if (saved.until_cfl <= 0) saved.until_cfl += cfg.cfl_every;
+            if (saved.until_cfl == cfg.cfl_every) {
+                // The last evaluate produced minima that the next plan would
+                // consume. Complete that pending reduction before serializing.
+                std::vector<double> lengths(eb);
+                download(lengths,minima);
+                saved.step.stable_dt = *std::min_element(lengths.begin(),lengths.end())/double(mat.cp);
+            }
+        }
+        download(saved.u,a.u.x); download(saved.v,a.v.x);
+        download(Gather ? saved.corner : saved.f,resistance);
+        download(saved.stress,a.stress); download(saved.Q,a.Q);
+        download(saved.ie,a.ie); download(saved.hg,a.hg);
+        if constexpr (Plastic) {
+            download(saved.epsp,a.epsp); download(saved.back,a.back);
+        }
+        *final_state = std::move(saved);
+    }
     return result;
 }
 
 } // namespace
 
 template<class T>
-Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg) {
+Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
+                 typename Checkpoint<T>::Input initial_state,
+                 typename Checkpoint<T>::Output final_state) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
     mesh.validate();
-    Result result = cfg.assembly == AssemblyMode::Gather ?
-        integrate<T,true>(mesh,cfg) : integrate<T,false>(mesh,cfg);
+    if (initial_state) {
+        initial_state->check_inputs(mesh,cfg);
+        if (initial_state->step.finished(cfg)) throw std::invalid_argument("Restart target already reached");
+    }
+    const bool gather = cfg.assembly == AssemblyMode::Gather;
+    Result result;
+    if (cfg.material == MaterialModel::J2Plastic)
+        result = gather ? integrate<T,true,true>(mesh,cfg,initial_state,final_state)
+                        : integrate<T,false,true>(mesh,cfg,initial_state,final_state);
+    else
+        result = gather ? integrate<T,true,false>(mesh,cfg,initial_state,final_state)
+                        : integrate<T,false,false>(mesh,cfg,initial_state,final_state);
     result.wall_seconds = std::chrono::duration<double>(Clock::now()-start).count();
     return result;
 }
 
-template Result solve_gpu<float>(const Mesh<float>&, const SolverConfig&);
-template Result solve_gpu<double>(const Mesh<double>&, const SolverConfig&);
+template Result solve_gpu<float>(const Mesh<float>&, const SolverConfig&,
+                                 const Checkpoint<float>*, Checkpoint<float>*);
+template Result solve_gpu<double>(const Mesh<double>&, const SolverConfig&,
+                                  const Checkpoint<double>*, Checkpoint<double>*);
 
 } // namespace fhy

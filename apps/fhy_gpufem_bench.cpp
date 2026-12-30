@@ -1,10 +1,13 @@
+#include "common/checkpoint.hpp"
 #include "cpu/explicit_hex8_cpu.hpp"
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
 #endif
 
 #include <charconv>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -23,7 +26,11 @@ constexpr char usage[] = R"(Usage: fhy_gpufem_bench [options]
   --backend cpu|gpu            Default cpu
   --prec fp32|fp64             Default fp64
   --assembly gather|atomic     Default gather
-  --steps N                    Run exactly N cycles, or use --tend when N=0 (default)
+  --material elastic|j2        Default elastic
+  --sigy S --etan ET --beta B  J2 yield (2e7 Pa), tangent (3e9 Pa), isotropic fraction (0.5)
+  --profile monotonic|cyclic   Default monotonic
+  --delta M --ramp S           Stroke (0.001 m) and loading duration (0.020 s)
+  --steps N                    Cumulative target cycle, or use --tend when N=0 (default)
   --tend S                     End time in seconds (default 0.020)
   --y-offset M                 Reference translation in metres (default 0)
   --dt S                       Fixed time step in seconds (default 0 selects CFL)
@@ -31,6 +38,8 @@ constexpr char usage[] = R"(Usage: fhy_gpufem_bench [options]
   --damping C                  Mass damping coefficient in 1/s (default 0)
   --qm Q --q1 A --q2 B         Hourglass (0.05), quadratic (1.5) and linear (0.06) viscosity
   --sample-every N             Default 100 with --csv, otherwise 0 (final only)
+  --load-ckpt PATH             Resume with matching mesh, precision and physical inputs
+  --save-ckpt PATH             Save final state including the next kick's resistance
   --csv PATH                   Sample history, always including the final step
   --json PATH                  Run parameters, final state and timing summary
 )";
@@ -39,8 +48,16 @@ struct Options {
     Grid grid;
     SolverConfig config;
     std::string mesh = "s", backend = "cpu", precision = "fp64";
-    std::string csv, json;
+    std::string csv, json, load_ckpt, save_ckpt;
 };
+
+bool same_path(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code error;
+    return fs::equivalent(a, b, error) ||
+           fs::weakly_canonical(fs::absolute(a)) == fs::weakly_canonical(fs::absolute(b));
+}
 
 Options parse(int argc, char** argv) {
     Options o;
@@ -82,6 +99,15 @@ Options parse(int argc, char** argv) {
         else if (key == "--prec" && (value == "fp32" || value == "fp64")) o.precision = value;
         else if (key == "--assembly" && value == "gather") c.assembly = AssemblyMode::Gather;
         else if (key == "--assembly" && value == "atomic") c.assembly = AssemblyMode::Atomic;
+        else if (key == "--material" && value == "elastic") c.material = MaterialModel::Elastic;
+        else if (key == "--material" && value == "j2") c.material = MaterialModel::J2Plastic;
+        else if (key == "--profile" && value == "monotonic") c.profile = LoadProfile::Monotonic;
+        else if (key == "--profile" && value == "cyclic") c.profile = LoadProfile::Cyclic;
+        else if (key == "--sigy") c.sigy = real();
+        else if (key == "--etan") c.etan = real();
+        else if (key == "--beta") c.beta = real();
+        else if (key == "--delta") c.delta = real();
+        else if (key == "--ramp") c.ramp = real();
         else if (key == "--steps") c.steps = integer(0);
         else if (key == "--tend") c.tend = real();
         else if (key == "--y-offset") g.y_offset = real();
@@ -97,6 +123,8 @@ Options parse(int argc, char** argv) {
             sampling_set = true;
         } else if (key == "--csv") o.csv = value;
         else if (key == "--json") o.json = value;
+        else if (key == "--load-ckpt") o.load_ckpt = value;
+        else if (key == "--save-ckpt") o.save_ckpt = value;
         else throw invalid();
     }
     if (o.mesh == "custom") {
@@ -108,8 +136,11 @@ Options parse(int argc, char** argv) {
         g.nx = g.nz = o.mesh == "s" ? 10 : 50;
         g.ny = 5 * g.nx;
     }
-    if (!o.csv.empty() && o.csv == o.json)
+    if (same_path(o.csv, o.json))
         throw std::invalid_argument("--csv and --json require different paths");
+    for (const auto& path : {o.load_ckpt, o.save_ckpt})
+        if (same_path(path, o.csv) || same_path(path, o.json))
+            throw std::invalid_argument("Checkpoint paths must differ from CSV and JSON paths");
     if (!sampling_set && !o.csv.empty()) c.sample_every = 100;
     c.validate();
 #ifndef FHY_HAS_CUDA
@@ -121,10 +152,23 @@ Options parse(int argc, char** argv) {
 template <class Real>
 Result run(const Options& o) {
     const auto mesh = make_bar<Real>(o.grid);
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    Checkpoint<Real> initial, final;
+    if (!o.load_ckpt.empty()) {
+        initial = load_checkpoint(o.load_ckpt, mesh, o.config);
+        if (initial.step.finished(o.config))
+            throw std::invalid_argument("Restart requires a later --steps or --tend target");
+    }
+    auto solve = solve_cpu<Real>;
 #ifdef FHY_HAS_CUDA
-    if (o.backend == "gpu") return solve_gpu(mesh, o.config);
+    if (o.backend == "gpu") solve = solve_gpu<Real>;
 #endif
-    return solve_cpu(mesh, o.config);
+    auto result = solve(mesh, o.config, o.load_ckpt.empty() ? nullptr : &initial,
+                        o.save_ckpt.empty() ? nullptr : &final);
+    if (!o.save_ckpt.empty()) save_checkpoint(o.save_ckpt, final);
+    result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+    return result;
 }
 
 // A zero-energy initial sample has no defined energy ratios.
@@ -149,6 +193,8 @@ void sample_fields(const Sample& s, Emit emit) {
     emit("hg_j", s.hg);
     emit("ke_over_ie", ratio(s.ke, s.ie));
     emit("hg_over_ie", ratio(s.hg, s.ie));
+    emit("max_epsp", s.max_epsp);
+    emit("mean_epsp", s.mean_epsp);
 }
 
 std::ofstream output_file(const std::string& path) {
@@ -177,7 +223,7 @@ void write_csv(const std::string& path, const Result& r) {
 }
 
 void report(const Options& o, const Result& r) {
-    if (r.samples.empty() || !(r.samples.back().step > 0))
+    if (r.samples.empty() || !(r.executed_steps > 0))
         throw std::runtime_error("No completed steps to report");
     for (const auto& sample : r.samples) {
         sample_fields(sample, [](const char* name, std::optional<double> value) {
@@ -189,22 +235,28 @@ void report(const Options& o, const Result& r) {
     const auto& c = o.config;
     const auto& s = r.samples.back();
     const auto assembly = c.assembly == AssemblyMode::Gather ? "gather" : "atomic";
+    const auto material = c.material == MaterialModel::Elastic ? "elastic" : "j2";
+    const auto profile = c.profile == LoadProfile::Monotonic ? "monotonic" : "cyclic";
     const auto zones = static_cast<long long>(g.nx) * g.ny * g.nz;
-    const double ns = r.loop_seconds * 1e9 / (static_cast<double>(zones) * s.step);
+    const double ns = r.loop_seconds * 1e9 / (static_cast<double>(zones) * r.executed_steps);
     std::cout << std::setprecision(10) << o.backend << ' ' << o.precision << ' ' << assembly
+              << ' ' << material << ' ' << profile
               << " | " << g.nx << 'x' << g.ny << 'x' << g.nz << " (x,y,z), " << zones
               << " zones | y offset " << g.y_offset << " m\n"
-              << "| steps | t (s) | top (kN) | bottom (kN) | expansion (mm) | IE (J) | KE/IE "
-                 "| HG/IE | loop (s) | ns/zone-cycle | end-to-end (s) | device bytes |\n"
-              << "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
-              << "| " << s.step << " | " << s.time << " | " << s.top_force * 1e-3
+              << "| steps | executed_steps | t (s) | top (kN) | bottom (kN) | expansion (mm) "
+                 "| IE (J) | KE/IE | HG/IE | max_epsp | mean_epsp | loop (s) | ns/zone-cycle "
+                 "| end-to-end (s) | device bytes |\n"
+              << "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+              << "| " << s.step << " | " << r.executed_steps << " | " << s.time
+              << " | " << s.top_force * 1e-3
               << " | " << s.bottom_force * 1e-3 << " | " << s.expansion * 1e3 << " | " << s.ie;
     for (auto value : {ratio(s.ke, s.ie), ratio(s.hg, s.ie)}) {
         std::cout << " | ";
         if (value) std::cout << *value;
         else std::cout << "n/a";
     }
-    std::cout << " | " << r.loop_seconds << " | " << ns << " | " << r.wall_seconds
+    std::cout << " | " << s.max_epsp << " | " << s.mean_epsp
+              << " | " << r.loop_seconds << " | " << ns << " | " << r.wall_seconds
               << " | " << r.device_bytes << " |\n";
 
     if (!o.csv.empty()) write_csv(o.csv, r);
@@ -214,7 +266,11 @@ void report(const Options& o, const Result& r) {
         << ", \"nz\": " << g.nz << ", \"zones\": " << zones
         << ",\n  \"backend\": \"" << o.backend << "\", \"prec\": \"" << o.precision
         << "\", \"assembly\": \"" << assembly << "\",\n  \"y_offset_m\": " << g.y_offset
+        << ",\n  \"material\": \"" << material << "\", \"profile\": \"" << profile << '"'
+        << ", \"sigy_pa\": " << c.sigy << ", \"etan_pa\": " << c.etan << ", \"beta\": " << c.beta
+        << ",\n  \"delta_m\": " << c.delta << ", \"ramp_s\": " << c.ramp
         << ", \"requested_steps\": " << c.steps << ", \"tend_s\": " << c.tend
+        << ", \"executed_steps\": " << r.executed_steps
         << ",\n  \"fixed_dt_s\": " << c.dt << ", \"tssfac\": " << c.tssfac
         << ", \"cfl_every\": " << c.cfl_every << ", \"sample_every\": " << c.sample_every
         << ",\n  \"damping\": " << c.damping << ", \"qm\": " << c.qm

@@ -47,12 +47,15 @@ FHY_HD inline Vec<T> cross(Vec<T> a, Vec<T> b) {
 }
 
 enum class AssemblyMode { Gather, Atomic };
+enum class MaterialModel { Elastic, J2Plastic };
+enum class LoadProfile { Monotonic, Cyclic };
 
 // All quantities use SI units. Reactions are positive in compression.
 struct Sample {
     double step, time, dt;
     double top_force, bottom_force, top_uy, mid_uy, bottom_uy, expansion;
     double ie, ke, hg;
+    double max_epsp = 0, mean_epsp = 0;
 };
 
 struct Result {
@@ -60,6 +63,7 @@ struct Result {
     double loop_seconds = 0;
     double wall_seconds = 0;
     std::size_t device_bytes = 0;
+    double executed_steps = 0;
 };
 
 } // namespace fhy

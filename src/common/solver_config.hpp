@@ -23,6 +23,11 @@ struct SolverConfig {
     int cfl_every = 1;
     int sample_every = 0;
     AssemblyMode assembly = AssemblyMode::Gather;
+    MaterialModel material = MaterialModel::Elastic;
+    LoadProfile profile = LoadProfile::Monotonic;
+    double sigy = 2.0e7;
+    double etan = 3.0e9;
+    double beta = 0.5;
 
     void validate() const {
         for (double value : {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
@@ -36,24 +41,48 @@ struct SolverConfig {
             cfl_every < 1 || sample_every < 0) {
             throw std::invalid_argument("Invalid material, time or sampling parameters");
         }
+        if (material == MaterialModel::J2Plastic &&
+            (!(sigy > 0 && std::isfinite(sigy)) || !(etan >= 0 && etan < young) ||
+             !(beta >= 0 && beta <= 1)))
+            throw std::invalid_argument("J2 requires sigy > 0, 0 <= etan < E and 0 <= beta <= 1");
     }
 };
 
 template<class T>
 struct Material {
     T lambda, shear, rho, cp, q1, q2, qm;
+    T sigy, H, beta;
+    MaterialModel model;
 
     explicit Material(const SolverConfig& c)
         : lambda(T(c.young * c.poisson / ((1 + c.poisson) * (1 - 2*c.poisson)))),
           shear(T(c.young / (2 * (1 + c.poisson)))), rho(T(c.rho)),
           cp(std::sqrt((lambda + T(2)*shear) / rho)),
-          q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)) {}
+          q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)), sigy(0), H(0), beta(0), model(c.material) {
+        if (model == MaterialModel::J2Plastic) {
+            sigy = T(c.sigy);
+            H = T(c.young * c.etan / (c.young - c.etan));
+            beta = T(c.beta);
+            if (!(sigy > 0) || !std::isfinite(sigy) || !std::isfinite(H))
+                throw std::invalid_argument("J2 parameters out of range for selected precision");
+        }
+    }
 };
+
+FHY_HD inline double smooth_step(double r) {
+    return (r*r*r) * (10 + r * (6*r - 15));
+}
 
 FHY_HD inline double ramp_value(double t, const SolverConfig& cfg) {
     if (t <= 0) return 0;
     if (t >= cfg.ramp) return -cfg.delta;
     const double r = t / cfg.ramp;
+    if (cfg.profile == LoadProfile::Cyclic) {
+        const double u = 3*r;
+        if (u < 1) return -cfg.delta * smooth_step(u);
+        if (u < 2) return cfg.delta * (2*smooth_step(u - 1) - 1);
+        return cfg.delta * (1 - 2*smooth_step(u - 2));
+    }
     return -cfg.delta * (r*r*r) * (10 + r * (6*r - 15));
 }
 
@@ -70,10 +99,20 @@ struct Step {
         dt = c.dt > 0 ? c.dt : c.tssfac * stable_dt;
         // Compute fixed-grid times by multiplication to avoid accumulating
         // enough roundoff to create a near-zero extra step at tend.
-        double end = c.dt > 0 ? (step + 1.0)*c.dt : time + dt;
-        if (c.steps == 0 && c.tend - end <= 8*DBL_EPSILON*c.tend) {
-            dt = c.tend - time;
-            end = c.tend;
+        double end = c.dt > 0 && time == step*c.dt ? (step + 1.0)*c.dt : time + dt;
+        // A clipped run and a continuous run must share the same step grid.
+        // Land on the J2 half-ramp in continuous time-controlled runs too.
+        // Fixed-dt, step-count runs retain their requested uniform grid.
+        double stop = c.steps == 0 ? c.tend : DBL_MAX;
+        const double half = 0.5*c.ramp;
+        if (c.material == MaterialModel::J2Plastic && (c.dt == 0 || c.steps == 0) &&
+            time < half && half < stop)
+            stop = half;
+        if (stop - end <= 8*DBL_EPSILON*stop) {
+            // At an existing grid point, subtraction can change the last
+            // bits of dt, hence also the half-step velocity and next kick.
+            if (end != stop) dt = stop - time;
+            end = stop;
         }
         if (!(end > time && end <= DBL_MAX && dt > 0)) return false;
         kick = 0.5 * (prev + dt);

@@ -1,0 +1,214 @@
+#pragma once
+
+#include "mesh.hpp"
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <type_traits>
+
+namespace fhy {
+namespace checkpoint_detail {
+
+// Version 1 uses little-endian IEEE fields on the supported platforms.
+struct Hash {
+    std::uint64_t value = 14695981039346656037ULL;
+
+    void add(const void* data, std::size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < bytes; ++i)
+            value = (value ^ p[i]) * 1099511628211ULL;
+    }
+
+    template<class U>
+    void add(const std::vector<U>& v) { add(v.data(),v.size()*sizeof(U)); }
+};
+
+template<class T>
+std::uint64_t topology(const Mesh<T>& m) {
+    Hash hash;
+    hash.add(m.nodes);
+    hash.add(m.bc);
+    return hash.value;
+}
+
+// The target time, output cadence and assembly may change on restart.
+// Protect the reference geometry, CSR order, loads and integration inputs.
+template<class T>
+std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
+    Hash hash;
+    hash.add(m.X0); hash.add(m.Y0); hash.add(m.Z0);
+    hash.add(m.node_corner_ptr); hash.add(m.node_corner_idx);
+    for (auto v : {&m.load_x, &m.load_y, &m.load_z}) {
+        const std::uint64_t size = v->size();
+        hash.add(&size,sizeof(size));
+        hash.add(*v);
+    }
+    const double input[] = {c.young,c.poisson,c.rho,c.qm,c.q1,c.q2,c.damping,c.delta,
+                            c.ramp,c.tssfac,c.dt,double(c.cfl_every),double(c.profile)};
+    hash.add(input,sizeof(input));
+    if (c.material == MaterialModel::J2Plastic) {
+        const double plastic[] = {c.sigy,c.etan,c.beta};
+        hash.add(plastic,sizeof(plastic));
+    }
+    return hash.value;
+}
+
+struct Header {
+    char magic[8];
+    std::uint32_t version, precision_bytes, material_model, assembly_mode, nn, ne;
+    std::uint64_t topology_hash, setup_hash;
+};
+
+static_assert(sizeof(Header) == 48 && sizeof(Step) == 56 && sizeof(int) == 4,
+              "Checkpoint v1 requires fixed-width fields without padding");
+static_assert(std::is_trivially_copyable<Step>::value, "Checkpoint clock must be POD");
+
+} // namespace checkpoint_detail
+
+template<class T>
+struct Checkpoint {
+    static_assert(std::is_same<T,float>::value || std::is_same<T,double>::value, "FP32 or FP64");
+    using Input = const Checkpoint*;
+    using Output = Checkpoint*;
+
+    Step step{};
+    int until_cfl = 0;
+    MaterialModel material = MaterialModel::Elastic;
+    AssemblyMode assembly = AssemblyMode::Gather;
+    std::uint64_t topology_hash = 0, setup_hash = 0;
+    std::vector<T> u, v, corner, f, stress, Q, epsp, back;
+    std::vector<double> ie, hg;
+
+    void resize(std::size_t nn, std::size_t ne) {
+        const bool plastic = material == MaterialModel::J2Plastic;
+        u.resize(3*nn); v.resize(3*nn);
+        corner.resize(assembly == AssemblyMode::Gather ? 24*ne : 0);
+        f.resize(assembly == AssemblyMode::Atomic ? 3*nn : 0);
+        stress.resize(6*ne); Q.resize(12*ne);
+        ie.resize(ne); hg.resize(ne);
+        epsp.resize(plastic ? ne : 0); back.resize(plastic ? 6*ne : 0);
+    }
+
+    void stamp(const Mesh<T>& m, const SolverConfig& c) {
+        topology_hash = checkpoint_detail::topology(m);
+        setup_hash = checkpoint_detail::setup(m,c);
+    }
+
+    void validate(std::size_t nn, std::size_t ne) const {
+        const bool plastic = material == MaterialModel::J2Plastic;
+        if (!nn || !ne || u.size() != 3*nn || v.size() != 3*nn ||
+            corner.size() != (assembly == AssemblyMode::Gather ? 24*ne : 0) ||
+            f.size() != (assembly == AssemblyMode::Atomic ? 3*nn : 0) ||
+            stress.size() != 6*ne || Q.size() != 12*ne || ie.size() != ne || hg.size() != ne ||
+            epsp.size() != (plastic ? ne : 0) || back.size() != (plastic ? 6*ne : 0))
+            throw std::runtime_error("Invalid checkpoint field sizes");
+        if (!(step.step > 0 && std::floor(step.step) == step.step && step.time > 0 &&
+              step.dt > 0 && step.stable_dt > 0 && step.kick > 0 && until_cfl > 0))
+            throw std::runtime_error("Invalid checkpoint clock");
+        for (double x : {step.step, step.time, step.dt, step.stable_dt, step.kick,
+                         step.prescribed_u, step.prescribed_v})
+            if (!std::isfinite(x)) throw std::runtime_error("Nonfinite checkpoint clock");
+    }
+
+    void check_inputs(const Mesh<T>& m, const SolverConfig& c) const {
+        if (material != c.material || until_cfl > c.cfl_every ||
+            topology_hash != checkpoint_detail::topology(m) ||
+            setup_hash != checkpoint_detail::setup(m,c))
+            throw std::runtime_error("Checkpoint mesh, material or integration settings mismatch");
+        validate(m.node_count(),m.element_count());
+    }
+
+    // Only the first kick consumes this field. A nodal sum has no unique
+    // inverse, so put it in one incident slot; evaluation replaces every slot.
+    std::vector<T> convert_resistance(const Mesh<T>& m) const {
+        const int nn = m.node_count(), nc = int(m.nodes.size());
+        const bool to_gather = assembly == AssemblyMode::Atomic;
+        std::vector<T> out(3ULL*(to_gather ? nc : nn));
+        for (int n = 0; n < nn; ++n) {
+            const int begin = m.node_corner_ptr[n], end = m.node_corner_ptr[n+1];
+            for (int j = 0; j < 3; ++j) {
+                const std::size_t node = std::size_t(j)*nn + n, base = std::size_t(j)*nc;
+                if (to_gather && begin < end) out[base + m.node_corner_idx[begin]] = f[node];
+                if (!to_gather)
+                    for (int k = begin; k < end; ++k)
+                        out[node] += corner[base + m.node_corner_idx[k]];
+            }
+        }
+        return out;
+    }
+};
+
+namespace checkpoint_detail {
+
+// Use a single field order for both directions. No vector metadata or pointers
+// go to disk. All array extents come from the caller's validated mesh.
+template<class State, class IO>
+void payload(State& s, IO transfer) {
+    transfer(&s.step,sizeof(s.step));
+    transfer(&s.until_cfl,sizeof(s.until_cfl));
+    auto field = [&](auto& v) {
+        if (!v.empty()) transfer(v.data(),v.size()*sizeof(v[0]));
+    };
+    field(s.u); field(s.v); field(s.corner); field(s.f);
+    field(s.stress); field(s.Q); field(s.ie); field(s.hg); field(s.epsp); field(s.back);
+}
+
+} // namespace checkpoint_detail
+
+template<class T>
+void save_checkpoint(const std::string& path, const Checkpoint<T>& s) {
+    using namespace checkpoint_detail;
+    s.validate(s.u.size()/3,s.ie.size());
+    const Header h{{'F','H','Y','C','K','P','T','1'},1,sizeof(T),
+                   std::uint32_t(s.material),std::uint32_t(s.assembly),
+                   std::uint32_t(s.u.size()/3),std::uint32_t(s.ie.size()),
+                   s.topology_hash,s.setup_hash};
+    std::ofstream out(path,std::ios::binary);
+    if (!out) throw std::runtime_error("Cannot create checkpoint: " + path);
+    Hash hash;
+    auto write = [&](const void* p, std::size_t bytes) {
+        hash.add(p,bytes);
+        out.write(static_cast<const char*>(p),std::streamsize(bytes));
+    };
+    write(&h,sizeof(h));
+    payload(s,write);
+    out.write(reinterpret_cast<const char*>(&hash.value),sizeof(hash.value));
+    out.close();
+    if (!out) throw std::runtime_error("Checkpoint write failed: " + path);
+}
+
+template<class T>
+Checkpoint<T> load_checkpoint(const std::string& path, const Mesh<T>& m, const SolverConfig& c) {
+    using namespace checkpoint_detail;
+    m.validate();
+    std::ifstream in(path,std::ios::binary);
+    if (!in) throw std::runtime_error("Cannot open checkpoint: " + path);
+    Hash hash;
+    auto read = [&](void* p, std::size_t bytes) {
+        if (!in.read(static_cast<char*>(p),std::streamsize(bytes)))
+            throw std::runtime_error("Truncated checkpoint: " + path);
+        hash.add(p,bytes);
+    };
+    Header h{};
+    read(&h,sizeof(h));
+    if (std::memcmp(h.magic,"FHYCKPT1",8) || h.version != 1 || h.precision_bytes != sizeof(T) ||
+        h.material_model != std::uint32_t(c.material) || h.assembly_mode > 1 ||
+        h.nn != std::uint32_t(m.node_count()) || h.ne != std::uint32_t(m.element_count()))
+        throw std::runtime_error("Invalid checkpoint header or incompatible precision, model or size");
+    Checkpoint<T> s;
+    s.material = c.material;
+    s.assembly = AssemblyMode(h.assembly_mode);
+    s.topology_hash = h.topology_hash;
+    s.setup_hash = h.setup_hash;
+    s.resize(h.nn,h.ne);
+    payload(s,read);
+    std::uint64_t footer;
+    if (!in.read(reinterpret_cast<char*>(&footer),sizeof(footer)) || footer != hash.value ||
+        in.peek() != std::char_traits<char>::eof() || in.bad())
+        throw std::runtime_error("Invalid checkpoint checksum or length: " + path);
+    s.check_inputs(m,c);
+    return s;
+}
+
+} // namespace fhy

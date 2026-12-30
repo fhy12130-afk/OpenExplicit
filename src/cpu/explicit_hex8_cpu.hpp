@@ -1,10 +1,12 @@
 #pragma once
 
-#include "common/mesh.hpp"
+#include "common/checkpoint.hpp"
 
 namespace fhy {
 
 template<class T>
-Result solve_cpu(const Mesh<T>& mesh, const SolverConfig& config);
+Result solve_cpu(const Mesh<T>& mesh, const SolverConfig& config,
+                 typename Checkpoint<T>::Input initial_state = nullptr,
+                 typename Checkpoint<T>::Output final_state = nullptr);
 
 } // namespace fhy
