@@ -1,7 +1,12 @@
-#include "common/dynain_io.hpp"
+#include "common/rc_column.hpp"
 #include "cpu/explicit_hex8_cpu.hpp"
+#include "cpu/structural_cpu.hpp"
+#include "cpu/thread_pool.hpp"
+#include "io/k_reader.hpp"
+#include "io/vtk_writer.hpp"
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
+#include "gpu/structural_gpu.hpp"
 #endif
 
 #include <charconv>
@@ -13,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -21,15 +27,18 @@ namespace {
 using namespace fhy;
 
 constexpr char usage_body[] = R"( [options]
+  --deck PATH.k                Structural run from a supported LS-DYNA keyword deck
+  --rc-column PRESET           intact, pre_damaged or crater (4 mm stroke in 0.015 s)
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
   --nx N --ny N --nz N         Required for custom; y is the axial direction
   --backend cpu|gpu            Default cpu
+  --threads N|auto             CPU threads (default 1, auto or 0 uses hardware concurrency)
   --prec fp32|fp64             Default fp64
   --assembly gather|atomic     Default gather
   --material elastic|j2|kc     Default elastic, kc uses K&C 40.43 MPa concrete
   --sigy S --etan ET --beta B  J2 yield (2e7 Pa), tangent (3e9 Pa), isotropic fraction (0.5)
   --voleps V --mxeps M         K&C erosion limits, log volume (1.50) and principal strain (0.80)
-  --no-erosion 0|1             Disable K&C erosion (default 0)
+  --no-erosion [0|1]           Disable K&C erosion (bare flag means 1)
   --profile monotonic|cyclic   Default monotonic
   --delta M --ramp S           Stroke (0.001 m) and loading duration (0.020 s)
   --steps N                    Cumulative target cycle, or use --tend when N=0 (default)
@@ -39,11 +48,12 @@ constexpr char usage_body[] = R"( [options]
   --cfl-every K --tssfac F     Recompute every K steps (1), using scale F (0.8)
   --damping C                  Mass damping coefficient in 1/s (default 0)
   --qm Q --q1 A --q2 B         Hourglass (0.05), quadratic (1.5) and linear (0.06) viscosity
-  --sample-every N             Default 100 with --csv, otherwise 0 (final only)
+  --sample-every N             Default 100 with --csv, 10 for RC, otherwise 0 (final only)
   --load-ckpt PATH             Resume with matching mesh, precision and physical inputs
   --save-ckpt PATH             Save final state including the next kick's resistance
   --load-dynain PATH           Import K&C stress/history at t=0 or overlay on --load-ckpt
   --save-dynain PATH           Export K&C *INITIAL_STRESS_SOLID with one-based element IDs
+  --vtk PATH                   Final unstructured grid at true 1x deformation
   --csv PATH                   Sample history, always including the final step
   --json PATH                  Run parameters, final state and timing summary
 )";
@@ -53,6 +63,10 @@ struct Options {
     SolverConfig config;
     std::string mesh = "s", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
+    std::string deck, rc_column, vtk;
+    std::set<std::string> supplied;
+    bool has(const char* flag) const { return supplied.count(flag)!=0; }
+    bool structural() const { return !deck.empty() || !rc_column.empty(); }
 };
 
 bool same_path(const std::string& a, const std::string& b) {
@@ -68,12 +82,16 @@ Options parse(int argc, char** argv) {
     auto& g = o.grid;
     auto& c = o.config;
     g.nx = g.ny = g.nz = 0;
-    bool sampling_set = false;
-    for (int i = 1; i < argc; i += 2) {
-        const std::string key = argv[i];
-        if (i + 1 == argc || !*argv[i + 1] || std::string(argv[i + 1]).find("--") == 0)
+    for (int i = 1; i < argc;) {
+        const std::string key = argv[i++];
+        o.supplied.insert(key);
+        if (key=="--no-erosion" && (i==argc || std::string(argv[i]).find("--")==0)) {
+            c.enable_erosion = false;
+            continue;
+        }
+        if (i == argc || !*argv[i] || std::string(argv[i]).find("--") == 0)
             throw std::invalid_argument("Missing value for " + key);
-        const std::string value = argv[i + 1];
+        const std::string value = argv[i++];
         auto invalid = [&]() {
             return std::invalid_argument("Invalid option or value: " + key + " " + value);
         };
@@ -96,6 +114,11 @@ Options parse(int argc, char** argv) {
             return x;
         };
         if (key == "--mesh" && (value == "s" || value == "l" || value == "custom")) o.mesh = value;
+        else if (key == "--deck") o.deck = value;
+        else if (key == "--rc-column" &&
+                 (value == "intact" || value == "pre_damaged" || value == "crater")) o.rc_column = value;
+        else if (key == "--vtk") o.vtk = value;
+        else if (key == "--threads") c.threads = value=="auto" ? 0 : integer(0);
         else if (key == "--nx") g.nx = integer(1);
         else if (key == "--ny") g.ny = integer(1);
         else if (key == "--nz") g.nz = integer(1);
@@ -127,10 +150,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--qm") c.qm = real();
         else if (key == "--q1") c.q1 = real();
         else if (key == "--q2") c.q2 = real();
-        else if (key == "--sample-every") {
-            c.sample_every = integer(0);
-            sampling_set = true;
-        } else if (key == "--csv") o.csv = value;
+        else if (key == "--sample-every") c.sample_every = integer(0);
+        else if (key == "--csv") o.csv = value;
         else if (key == "--json") o.json = value;
         else if (key == "--load-ckpt") o.load_ckpt = value;
         else if (key == "--save-ckpt") o.save_ckpt = value;
@@ -138,7 +159,17 @@ Options parse(int argc, char** argv) {
         else if (key == "--save-dynain") o.save_dynain = value;
         else throw invalid();
     }
-    if (o.mesh == "custom") {
+    if (o.structural()) {
+        if (!o.rc_column.empty() && !o.deck.empty())
+            throw std::invalid_argument("Choose one of --deck and --rc-column");
+        const char* bar_only[] = {"--mesh","--nx","--ny","--nz","--material","--sigy","--etan",
+                                  "--beta","--profile","--y-offset","--cfl-every","--load-dynain",
+                                  "--save-dynain"};
+        for (const auto* key : bar_only)
+            if (o.has(key)) throw std::invalid_argument(std::string(key)+" requires bar mode");
+        if (!o.deck.empty() && (o.has("--delta") || o.has("--ramp")))
+            throw std::invalid_argument("Plate motion is defined by the input deck");
+    } else if (o.mesh == "custom") {
         if (!g.nx || !g.ny || !g.nz)
             throw std::invalid_argument("--mesh custom requires --nx, --ny and --nz");
     } else {
@@ -149,6 +180,11 @@ Options parse(int argc, char** argv) {
     }
     if (same_path(o.csv, o.json))
         throw std::invalid_argument("--csv and --json require different paths");
+    const std::string* paths[] = {&o.csv,&o.json,&o.load_ckpt,&o.save_ckpt,&o.load_dynain,&o.save_dynain};
+    for (auto path : paths)
+        if (same_path(o.vtk,*path) || same_path(o.deck,*path))
+            throw std::invalid_argument("Deck and VTK paths must differ from other file paths");
+    if (same_path(o.deck,o.vtk)) throw std::invalid_argument("Cannot overwrite the input deck");
     for (const auto& path : {o.load_ckpt, o.save_ckpt})
         if (same_path(path, o.csv) || same_path(path, o.json))
             throw std::invalid_argument("Checkpoint paths must differ from CSV and JSON paths");
@@ -160,8 +196,8 @@ Options parse(int argc, char** argv) {
             same_path(path, o.load_ckpt) || same_path(path, o.save_ckpt))
             throw std::invalid_argument("dynain paths must differ from CSV, JSON and checkpoint paths");
     }
-    if (!sampling_set && !o.csv.empty()) c.sample_every = 100;
-    c.validate();
+    if (!o.has("--sample-every") && !o.csv.empty()) c.sample_every = 100;
+    if (!o.structural()) c.validate();
 #ifndef FHY_HAS_CUDA
     if (o.backend == "gpu") throw std::invalid_argument("This build has no CUDA backend");
 #endif
@@ -185,10 +221,11 @@ Result run(const Options& o) {
     if (o.backend == "gpu") solve = solve_gpu<Real>;
 #endif
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
-    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty();
+    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty();
     auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr);
     if (!o.save_ckpt.empty()) save_checkpoint(o.save_ckpt, final);
     if (!o.save_dynain.empty()) write_dynain_solid_state(o.save_dynain,final,mesh,o.config);
+    if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,mesh,o.config,final);
     result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return result;
 }
@@ -287,6 +324,7 @@ void report(const Options& o, const Result& r) {
     auto out = output_file(o.json);
     out << "{\n  \"mesh\": \"" << o.mesh << "\", \"nx\": " << g.nx << ", \"ny\": " << g.ny
         << ", \"nz\": " << g.nz << ", \"zones\": " << zones
+        << ",\n  \"threads\": " << ThreadPool::resolve(c.threads)
         << ",\n  \"backend\": \"" << o.backend << "\", \"prec\": \"" << o.precision
         << "\", \"assembly\": \"" << assembly << "\",\n  \"y_offset_m\": " << g.y_offset
         << ",\n  \"material\": \"" << material << "\", \"profile\": \"" << profile << '"';
@@ -313,6 +351,228 @@ void report(const Options& o, const Result& r) {
         << ",\n  \"ns_per_zone_cycle\": " << ns << ", \"device_bytes\": " << r.device_bytes << "\n}\n";
     out.close();
 }
+
+std::string json_string(const std::string& s) {
+    std::string out = "\"";
+    for (unsigned char c : s) {
+        if (c<32) {
+            constexpr char hex[] = "0123456789abcdef";
+            out += "\\u00";
+            out += hex[c/16];
+            out += hex[c%16];
+        } else {
+            if (c=='"' || c=='\\') out += '\\';
+            out += char(c);
+        }
+    }
+    return out+'"';
+}
+
+template<class T, class Emit>
+void structural_fields(const StructuralSample<T>& s, Emit emit) {
+    const auto& p = s.plate;
+    const auto cut = s.sections.empty() ? SectionForce{} : s.sections[s.sections.size()/2];
+    emit("steps",s.step);
+    emit("time_s",s.time);
+    emit("dt_s",s.dt);
+    emit("plate_uy_m",p.uy);
+    emit("plate_vy_m_s",p.vy);
+    emit("plate_rz_rad",p.theta_z);
+    emit("plate_omega_z_rad_s",p.omega_z);
+    emit("plate_fn_n",p.normal_force);
+    emit("plate_fx_n",p.force.x);
+    emit("plate_mz_nm",p.moment_z);
+    emit("mid_concrete_n",cut.concrete_axial_force);
+    emit("mid_rebar_n",cut.rebar_axial_force);
+}
+
+template<class T>
+void report_structural(const Options& o, const StructuralModel<T>& m, const StructuralResult<T>& r,
+                       const DeckInfo& info, double parse_s, double wall_s, double executed) {
+    if (r.samples.empty() || !(executed>0)) throw std::runtime_error("No completed steps to report");
+    const auto& c = m.cfg;
+    const auto& s = r.samples.back();
+    const auto& p = s.plate;
+    const auto mid = s.sections.empty() ? SectionForce{} : s.sections[s.sections.size()/2];
+    const auto& a = r.state;
+    const auto eroded = std::count(a.solid_alive.begin(),a.solid_alive.end(),0);
+    const auto failed = std::count(a.beam_alive.begin(),a.beam_alive.end(),0);
+    const auto assembly = c.assembly==AssemblyMode::Gather ? "gather" : "atomic";
+    const auto material = c.material==MaterialModel::KCConcrete ? "kc" :
+                          c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
+    const auto es = m.solid.element_count();
+    const double ns = r.loop_seconds*1e9 / (double(es+m.beams.size())*executed);
+    for (const auto& sample : r.samples)
+        structural_fields(sample,[](const char* name, double value) {
+            if (!std::isfinite(value)) throw std::runtime_error(std::string("Non-finite result for ")+name);
+        });
+
+    std::cout << std::setprecision(10) << o.backend << ' ' << o.precision << ' ' << assembly
+              << " | " << (o.deck.empty()?o.rc_column:o.deck) << " | " << es << " solids, "
+              << m.beams.size() << " beams";
+    if (o.backend=="cpu") std::cout << " | " << ThreadPool::resolve(c.threads) << " threads";
+    std::cout << "\n| steps | t (s) | plate_uy (mm) | plate_rz (rad) | plate_Fn (kN) | peak_Fn (kN) "
+                 "| conc_mid (kN) | rebar_mid (kN) | eroded_solids | failed_beams | added_mass (kg) "
+                 "| loop (s) | ns/elem-cycle | end-to-end (s) | device bytes |"
+              << (o.deck.empty()?"":" parse (s) |") << '\n'
+              << "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+              << (o.deck.empty()?"":"---:|") << "\n| " << s.step << " | " << s.time
+              << " | " << p.uy*1e3 << " | " << p.theta_z << " | " << p.normal_force*1e-3
+              << " | " << r.peak_normal_force*1e-3 << " | " << mid.concrete_axial_force*1e-3
+              << " | " << mid.rebar_axial_force*1e-3 << " | " << eroded << " | " << failed
+              << " | " << r.added_mass << " | " << r.loop_seconds << " | " << ns << " | " << wall_s
+              << " | " << r.device_bytes << " |";
+    if (!o.deck.empty()) std::cout << ' ' << parse_s << " |";
+    std::cout << '\n';
+
+    if (!o.csv.empty()) {
+        auto out = output_file(o.csv);
+        auto row = [&](const StructuralSample<T>& sample, bool header) {
+            bool first = true;
+            structural_fields(sample,[&](const char* name, double value) {
+                if (!first) out << ',';
+                if (header) out << name;
+                else out << value;
+                first = false;
+            });
+            out << '\n';
+        };
+        row(s,true);
+        for (const auto& sample : r.samples) row(sample,false);
+        out.close();
+    }
+    if (o.json.empty()) return;
+    auto out = output_file(o.json);
+    out << "{\n  \"backend\": " << json_string(o.backend);
+    auto emit = [&](const char* name, const auto& value) {
+        out << ",\n  \"" << name << "\": " << value;
+    };
+    out << std::boolalpha;
+    emit("prec",json_string(o.precision));
+    emit("assembly",json_string(assembly));
+    emit("material",json_string(material));
+    emit("threads",ThreadPool::resolve(c.threads));
+    emit("requested_threads",c.threads);
+    if (o.deck.empty()) {
+        emit("rc_column",json_string(o.rc_column));
+        emit("delta_m",c.delta);
+        emit("ramp_s",c.ramp);
+    } else {
+        emit("deck",json_string(o.deck));
+        emit("title",json_string(info.title));
+        emit("raw_node_count",info.raw_node_count);
+        emit("rigid_solid_count",info.rigid_solid_count);
+        emit("imported_solid_stress_count",info.imported_solid_stress_count);
+        emit("imported_beam_stress_count",info.imported_beam_stress_count);
+    }
+    emit("solid_node_count",m.solid.node_count());
+    emit("beam_node_count",m.beam_x.size());
+    emit("deformable_solid_count",es);
+    emit("beam_count",m.beams.size());
+    emit("requested_steps",c.steps);
+    emit("executed_steps",executed);
+    emit("tend_s",c.tend);
+    emit("fixed_dt_s",c.dt);
+    emit("tssfac",c.tssfac);
+    emit("dt2ms_s",m.dt2ms);
+    emit("sample_every",c.sample_every);
+    emit("qm",c.qm); emit("q1",c.q1); emit("q2",c.q2);
+    emit("damping",c.damping);
+    emit("cbis",m.cbis); emit("ncoup",m.ncoup);
+    emit("contact",m.contact);
+    if (m.contact) {
+        auto point = [&](const char* name, Vec<T> x) {
+            emit(name,"[");
+            out << x.x << ',' << x.y << ',' << x.z << ']';
+        };
+        point("plate_center_m",m.plate.center);
+        point("plate_half_m",m.plate.half);
+        emit("plate_nx",m.plate.nx); emit("plate_nz",m.plate.nz);
+        emit("plate_mass_kg",m.plate.mass); emit("plate_izz_kg_m2",m.plate.Izz);
+        emit("free_rz",m.plate.free_rz);
+        emit("mu",m.plate.mu); emit("vdc",m.plate.vdc); emit("sofscl",m.plate.sofscl);
+    }
+    if (c.material==MaterialModel::KCConcrete) {
+        emit("fc_pa",c.kc.fc); emit("ft_pa",c.kc.ft);
+        emit("rho_kg_m3",c.kc.rho); emit("poisson",c.kc.nu);
+        emit("enable_erosion",c.enable_erosion);
+        emit("voleps",c.voleps); emit("mxeps",c.mxeps);
+    } else if (es) {
+        emit("young_pa",c.young); emit("poisson",c.poisson); emit("rho_kg_m3",c.rho);
+        if (c.material==MaterialModel::J2Plastic) {
+            emit("sigy_pa",c.sigy); emit("etan_pa",c.etan); emit("beta",c.beta);
+        }
+    }
+    auto curve = [&](const char* name, const TimeCurve& data) {
+        emit(name,"[");
+        for (std::size_t i=0; i<data.size(); ++i)
+            out << (i?", ":"") << '[' << data[i].time << ',' << data[i].value << ']';
+        out << ']';
+    };
+    curve("plate_uy",m.plate_uy); curve("plate_vy",m.plate_vy);
+    curve("damping_global",m.damping_global); curve("load_body_y",m.load_body_y);
+    emit("section_y_m","[");
+    for (std::size_t i=0; i<m.section_y.size(); ++i) out << (i?",":"") << m.section_y[i];
+    out << ']';
+    if (!m.section_y.empty()) emit("mid_section_y_m",m.section_y[m.section_y.size()/2]);
+    structural_fields(s,emit);
+    emit("peak_fn_n",r.peak_normal_force);
+    emit("eroded_solids",eroded); emit("failed_beams",failed);
+    emit("physical_mass_kg",r.physical_mass); emit("added_mass_kg",r.added_mass);
+    emit("parse_seconds",parse_s); emit("loop_seconds",r.loop_seconds);
+    emit("wall_seconds",wall_s); emit("ns_per_elem_cycle",ns); emit("device_bytes",r.device_bytes);
+    out << "\n}\n";
+    out.close();
+}
+
+template<class T>
+void run_structural(const Options& o) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto elapsed = [&] { return std::chrono::duration<double>(Clock::now()-start).count(); };
+    StructuralModel<T> m;
+    DeckInfo info;
+    double parse_s = 0;
+    const auto& a = o.config;
+    if (!o.deck.empty()) {
+        m = load_k_deck<T>(o.deck,&info);
+        parse_s = elapsed();
+    } else {
+        RCColumnSpec spec;
+        if (o.has("--delta")) spec.delta = a.delta;
+        if (o.has("--ramp")) spec.ramp = a.ramp;
+        const auto preset = o.rc_column=="intact" ? RCDamagePreset::Intact :
+            o.rc_column=="pre_damaged" ? RCDamagePreset::PreDamaged : RCDamagePreset::Crater;
+        m = make_rc_column<T>(preset,spec);
+    }
+    auto& c = m.cfg;
+    if (o.has("--tend")) { c.tend = a.tend; c.steps = 0; }
+    if (o.has("--steps")) c.steps = a.steps;
+    if (o.has("--dt")) c.dt = a.dt;
+    if (o.has("--tssfac")) c.tssfac = a.tssfac;
+    if (o.has("--threads")) c.threads = a.threads;
+    if (o.has("--assembly")) c.assembly = a.assembly;
+    if (o.has("--sample-every") || !o.csv.empty()) c.sample_every = a.sample_every;
+    if (o.has("--no-erosion")) c.enable_erosion = a.enable_erosion;
+    if (o.has("--mxeps")) c.mxeps = a.mxeps;
+    if (o.has("--voleps")) c.voleps = a.voleps;
+    if (o.has("--qm")) c.qm = a.qm;
+    if (o.has("--q1")) c.q1 = a.q1;
+    if (o.has("--q2")) c.q2 = a.q2;
+    if (o.has("--damping")) { m.damping_global.clear(); c.damping = a.damping; }
+    c.validate();
+
+    StructuralState<T> initial;
+    if (!o.load_ckpt.empty()) initial = load_structural_checkpoint(o.load_ckpt,m);
+    auto solve = solve_structural_cpu<T>;
+#ifdef FHY_HAS_CUDA
+    if (o.backend=="gpu") solve = solve_structural_gpu<T>;
+#endif
+    auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial);
+    if (!o.save_ckpt.empty()) save_structural_checkpoint(o.save_ckpt,result.state);
+    if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,m,result.state);
+    report_structural(o,m,result,info,parse_s,elapsed(),result.state.step.step-initial.step.step);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -325,8 +585,13 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto options = parse(argc, argv);
-        const auto result = options.precision == "fp32" ? run<float>(options) : run<double>(options);
-        report(options, result);
+        if (options.structural()) {
+            if (options.precision=="fp32") run_structural<float>(options);
+            else run_structural<double>(options);
+        } else {
+            const auto result = options.precision == "fp32" ? run<float>(options) : run<double>(options);
+            report(options, result);
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << prog << ": " << error.what() << '\n';

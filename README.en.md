@@ -3,14 +3,15 @@
 # OpenExplicit
 
 **Vendor-independent, zero-dependency open-source explicit finite element kernel**<br/>
-**Run verified nonlinear structural simulations on whatever compute you have — whether a consumer GPU or any standard CPU**
+**Run verified nonlinear structural simulations on whatever compute you have — whether a consumer GPU or any multi-core CPU**
 
-[简体中文](README.md) · [Roadmap](ROADMAP.md) · [M3b/M3c solver and validation](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
+![Version](https://img.shields.io/badge/Release-v0.4.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
-![Backends](https://img.shields.io/badge/Backends-CPU%20%7C%20CUDA%20GPU-7c3aed)
+![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
 [![CI](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml/badge.svg)](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml)
 
 </div>
@@ -19,79 +20,82 @@
 
 ## Why OpenExplicit?
 
-High-fidelity explicit structural simulations — impact, post-disaster residual capacity, and large-deformation elastoplastic pushdown — have long been gated behind two barriers:
+High-fidelity explicit structural simulations — impact, post-blast residual capacity, and large-deformation reinforced-concrete pushdown — have long been gated behind two barriers:
 
 1. **Software & License Lock-in**: Workflows are tightly bound to proprietary commercial solvers and expensive per-core licenses. Without a specific OS setup, license server, or HPC queue allocation, existing hardware — gaming GPUs, desktops, and laptops — sits idle.
-2. **Hardware Under-utilization**: Legacy CPU-centric MPI loops often take hours on million-DOF, 100k-step explicit analyses, while partial user-subroutine plugins remain bottlenecked by host-loop communication and non-material stages (capped near `~1.5×` by Amdahl's law).
+2. **Hardware Under-utilization**: Legacy CPU-centric MPI loops often take `5–9 hours` on million-element, 100k-step explicit pushdown analyses, while partial user-material subroutines remain bottlenecked by beam-in-solid coupling (`~35%`) and host-loop communication (capped near `~1.5×` by Amdahl's law).
 
 **OpenExplicit** is built around a simple principle: **decouple explicit finite element computation from proprietary software and specific hardware.**
 
-- **Compute Anywhere**: Zero mandatory external dependencies (pure `C++17`, with optional `CUDA 17` — no MPI, Boost, Eigen, or proprietary runtime required). Compile and run out-of-the-box on any laptop CPU (`x86_64` or Apple Silicon `ARM64`), or switch seamlessly to a full device-resident CUDA backend on any NVIDIA GPU for two-orders-of-magnitude per-step throughput gains.
-- **Single Mathematical Source of Truth**: CPU and CUDA backends share the exact same element kinematics, objective stress rates, constitutive laws, and double-precision step clock ([`src/common/`](src/common/)). In deterministic `Gather` mode, CPU and GPU match to machine precision (`~10⁻¹⁵`).
-- **Physics First, Verified Four Ways**: Zero tuned fudge factors. Every element formulation, hourglass control, plasticity law, and checkpoint restart is verified against **analytical solutions, CPU↔GPU cross-backend parity, and independent commercial reference runs (LS-DYNA R12)**.
+- **Compute Anywhere**: Zero mandatory external dependencies (pure `C++17`, with optional `CUDA 17` — no MPI, Boost, Eigen, or proprietary runtime required). Laptop and desktop CPUs (`x86_64` or Apple Silicon `ARM64`) saturate all cores via a built-in `C++17` thread pool; machines with an NVIDIA GPU switch seamlessly to a full device-resident CUDA backend.
+- **Single Mathematical Source of Truth**: Multi-threaded CPU and CUDA backends share the exact same element kinematics, objective stress rates, constitutive laws, contact/coupling kernels, and `FP64` step clock ([`src/common/`](src/common/)). In deterministic `Gather` mode, `1..N` CPU threads and CUDA match to machine precision with **`0.0` bit-exact** cross-thread checkpoint/restart.
+- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` exporter. Every physical feature is verified against analytical solutions, CPU↔GPU parity, and LS-DYNA R12 reference runs.
 
 ---
 
-## Architecture & Features (v0.2.0)
+## Architecture & Features (v0.4.0)
 
 ```mermaid
 flowchart LR
-    CLI["CLI (openexplicit)<br/>& C++ Header/Lib API"] --> Core["Shared Physics & Time-Marching Core (src/common/)<br/>• Exact-volume 1-pt Hex8 + FB stiffness hourglass<br/>• Jaumann rate + mixed-hardening J2 plasticity<br/>• X0 + u split against FP32 large-coordinate ULP loss<br/>• FP64 clock & lossless binary checkpointing"]
-    Core --> CPU["Pure C++17 CPU Backend (src/cpu/)<br/>Linux · macOS · Windows<br/>x86_64 & ARM64 zero-dependency"]
-    Core --> GPU["Resident CUDA Backend (src/gpu/)<br/>SoA device layout · zero per-step host copy<br/>Gather (deterministic) / Atomic (peak speed)"]
+    IO["Open I/O & Generators (src/io/)<br/>• Single-pass .k + dynain reader<br/>• Parametric RC columns & bars<br/>• True 1x-scale VTK Grid exporter"] --> Core["Shared Physics & Coupled Core (src/common/)<br/>• Exact-volume Hex8 + FB hourglass + X0+u split<br/>• Elastic / Mixed J2 / K&C 3-surface concrete + EOS<br/>• 6-DOF 4-IP Hughes-Liu rebar + CBIS coupling<br/>• RZ rigid-plate frictional contact + binary restart"]
+    Core --> CPU["Multi-Threaded C++17 CPU (src/cpu/)<br/>Persistent ThreadPool (--threads auto)<br/>0.0 bit-exact Gather across 1..N threads"]
+    Core --> GPU["Resident CUDA Backend (src/gpu/)<br/>Zero per-step host copy · 1.2M elems in 836 MB VRAM<br/>Gather (deterministic) / Atomic (peak throughput)"]
 ```
 
-- **Dual Backends & Dual Precision (`CPU | CUDA` × `FP32 | FP64`)**: CMake automatically probes for `nvcc`. Systems without CUDA build the pure CPU backend cleanly; systems with CUDA compile the full device-resident solver targeting native GPU architectures (`CMAKE_CUDA_ARCHITECTURES=native`).
-- **Deterministic `Gather` & High-Throughput `Atomic` Assembly**: Choose CSR `Node-to-Corner` deterministic nodal force gathering for bitwise regression checks, or direct device `Atomic` scattering for maximum memory-bandwidth efficiency.
-- **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: At structural coordinates around $y = 3.0\text{ m}$, `1 ULP` in `FP32` is `0.238 μm`, swallowing sub-micron quasi-static step increments (`~0.117 μm/step`) if deformed coordinates are stored directly. OpenExplicit stores reference coordinates `X0` and displacements `u` separately, forming local element edges via `(X0_j - X0_0) + (u_j - u_0)` while keeping the step clock, prescribed motion, and energy reductions in `FP64`. Translating a model by `--y-offset 3.0` produces bit-identical `FP32` histories across tens of thousands of steps.
-- **Mixed-Hardening J2 Elastoplasticity**: Rate-independent isotropic + kinematic hardening (`0 <= beta <= 1`, equivalent to `*MAT_PLASTIC_KINEMATIC`) with radial return on relative deviatoric stress, Jaumann rate updates for both Cauchy stress $\boldsymbol{\sigma}$ and 6-component deviatoric backstress $\boldsymbol{\alpha}$, and exact finite-rotation integration under pure spin. Elastic runs incur zero plastic memory allocation or bandwidth overhead.
-- **Bit-Exact Binary Checkpoint / Restart**: Compact little-endian SoA snapshots protected by topology hashes, physical setup fingerprints, and a 64-bit `FNV-1a` checksum footer. Cold restarts match continuous runs **bit-for-bit (`0.0` difference)** in `CPU` and `CUDA Gather` modes, and support lossless `Gather ↔ Atomic` conversion across restarts.
+- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, every integration phase stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
+- **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
+- **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
+- **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
+- **Streaming `.k` / `dynain` Reader & True `1×`-Scale VTK Writer**: Parses free comma format and touching fixed-width columns (`10I8`, `I8+3F16`, `8F10`, `5F16`) in a single pass, and writes deformed `VTK_HEXAHEDRON` + `VTK_LINE` meshes at exact physical coordinates `X0 + 1.0 * u` (never magnifying displacements).
 
 ---
 
 ## Verification & Benchmarks
 
-### 1. Four-Way Accuracy Verification
+### 1. Multi-Level Verification Against Analytical Solutions & LS-DYNA R12
 
-Benchmark specimen: `0.20 m × 1.00 m × 0.20 m` axial compression bar (`Mesh-S`: `10×50×10 = 5,000` Hex8 elements, $E = 30\text{ GPa},\, \nu = 0.20,\, \rho = 2400\text{ kg/m}^3$, smooth quintic displacement ramp $T = 20\text{ ms}$).
+| Verification Case | LS-DYNA R12 Reference | OpenExplicit (CPU / CUDA) | Difference |
+| :--- | :---: | :---: | :---: |
+| **M1 Linear Elastic Bar** (`5,000` Hex8, $\delta=1\text{ mm}$) | `1201.081 kN` (`600.376 J`) | **`1201.082 kN`** (`600.376 J`) | **`0.00006%`** |
+| **M2 Mixed-Hardening J2 Bar** (`5,000` Hex8, $\delta=2\text{ mm},\,\beta=0.5$) | `961.602 kN` (`0.152215 mm`) | **`961.644 kN`** (`0.152217 mm`) | **`0.0042%`** |
+| **M3a K&C Uniaxial Compression** (`10 mm` cube, $-0.6\%$) | Peak `-40.349 MPa` · $\delta=1.8559$ | **`-40.455 MPa`** · $\delta=$ **`1.8536`** | **`0.26%` / `0.12%`** |
+| **M3a K&C Uniaxial Tension** (`10 mm` cube, $+0.25\%$) | Peak `+3.528 MPa` → `0.000` | **`+3.543 MPa`** → **`0.000 MPa`** | **`0.42%`** |
+| **M3a K&C Hydrostatic Compaction EOS** ($e_v = -0.09494$) | `567.282 MPa` | **`567.248 MPa`** ($K_u = 30.83\text{ GPa}$) | **`0.006%`** |
+| **M3a K&C 10 MPa Triaxial Compression** ($-1.0\%$) | `-94.627 MPa` | **`-94.715 MPa`** | **`0.093%`** |
+| **M3b $\phi 16$ Cantilever Large Plastic Bending** ($+15\text{ mm}$) | `354.90 N·m` · `1807.1 N` | **`355.11 N·m`** · **`1839.5 N`** | **`0.06%` / `1.79%`** |
+| **M3b CBIS Composite Axial Stiffness** (target `400.85 MN/m`) | — | **`400.16 – 402.02 MN/m`** | **`≤ 0.29%`** |
 
-| Case | Reference / Backend | End Reaction (kN) | Axial Stress $\sigma_{yy}$ (MPa) | Lateral Expansion (mm) | Mean $\bar{\varepsilon}^p$ | Internal Energy $IE$ (J) |
+### 2. M3d Damaged RC Column Residual-Capacity Pushdown (Identical `.k` Deck: LS-DYNA R12 vs OpenExplicit CPU & CUDA)
+
+Specimen: `0.16 × 0.48 × 0.16 m` K&C `40.43 MPa` concrete column + 4 $\phi 16$ longitudinal bars + 5 $\phi 8$ stirrup hoops (`CBIS`) + `RZ`-free rigid top plate (`SOFT=1, μ=0.3`), pushed down `4.0 mm` over `15 ms` (`tools/gen_m3d_rc_column_deck.py`).
+
+| Damage Preset | Solver & Backend | Peak Capacity $P_{\text{peak}}$ (kN) | Capacity Loss | Mid-Height Rebar Force (kN) | Mid-Height Rebar Share | Plate Tilt $\theta_z$ (rad) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **M1 Linear Elastic**<br/>($\delta = 1.0\text{ mm}$) | Small-strain analytical | `1200.000` | `-30.0000` | `0.040000` | `0` | `600.000` |
-| | LS-DYNA R12 (`MAT_001`) | `1201.081` | `-30.0188` | `0.040025` | `0` | `600.376` |
-| | **OpenExplicit CPU FP64** | **`1201.082`** | **`-30.0188`** | **`0.040025`** | **`0`** | **`600.376`** |
-| | **OpenExplicit CUDA FP32 Gather** | **`1201.082`** | **`-30.0188`** | **`0.040025`** | **`0`** | **`600.376`** |
-| **M2 Mixed J2 Plastic**<br/>($\delta = 2.0\text{ mm}$,<br/>$\sigma_{y0}=20\text{ MPa}$,<br/>$E_t=3\text{ GPa},\,\beta=0.5$) | Small-strain analytical | `960.000` | `-24.0000` | `0.152000` | `1.200000e-3` | `1440.000` |
-| | LS-DYNA R12 (`MAT_003`) | `961.602` | `-24.0035` | `0.152215` | `1.201886e-3` | `1441.340` |
-| | **OpenExplicit CPU FP64** | **`961.644`** | **`-24.0036`** | **`0.152217`** | **`1.201882e-3`** | **`1441.347`** |
-| | **OpenExplicit CUDA FP32 Gather** | **`961.645`** | **`-24.0036`** | **`0.152217`** | **`1.201882e-3`** | **`1441.347`** |
+| **`intact`** | LS-DYNA R12 | `1589.88` | `0.0%` | `341.26` | `32.4%` | `+0.00003` (`≈ 0`) |
+| | **OpenExplicit CPU FP64 (4T)** | **`1652.75`** | **`0.0%`** | **`338.88`** *(0.70% diff)* | `25.3%` | **`0.00000`** |
+| | **OpenExplicit CUDA FP32** | **`1652.74`** | **`0.0%`** | **`338.88`** | `25.3%` | **`0.00000`** |
+| **`pre_damaged`**<br/>($+X$ zone $\lambda_0=3.5\times 10^{-4}$) | LS-DYNA R12 | `1442.44` | `-9.27%` | `341.48` | `36.5%` | `-0.00498` |
+| | **OpenExplicit CPU FP64 (4T)** | **`1536.41`** | **`-7.04%`** | **`339.51`** *(0.58% diff)* | `28.8%` | **`-0.00273`** |
+| | **OpenExplicit CUDA FP32** | **`1536.42`** | **`-7.04%`** | **`339.51`** | `28.8%` | **`-0.00273`** |
+| **`crater`**<br/>($+X$ spalled crater,<br/>exposed $\phi 16$ bars) | LS-DYNA R12 | `769.50` | `-51.60%` | `337.51` | `62.8%` | `-0.01348` |
+| | **OpenExplicit CPU FP64 (4T)** | **`856.98`** | **`-48.15%`** | **`329.63`** *(2.34% diff)* | **`49.0%`** | **`-0.01116`** |
+| | **OpenExplicit CUDA FP32** | **`857.03`** | **`-48.15%`** | **`329.66`** | **`49.0%`** | **`-0.01115`** |
 
-- **CPU ↔ GPU Parity**: Relative difference of **`2.9 × 10⁻¹⁵`** in `Gather` mode after `4,660+` explicit cycles.
-- **Agreement with LS-DYNA R12**: `0.00006%` force difference in linear elasticity; `0.0042%` force difference, `0.00046%` stress difference, and `2 nm` plastic incompressible lateral expansion difference in mixed-hardening J2 plasticity.
-- **Bit-Exact Restart**: Splitting `0→10 ms` (save & exit) + `10→20 ms` (cold reload) on both `5,000` and `625,000` elements (`148.17 MB` snapshot) yields **`0.0` bitwise error** across all fields in `CPU` and `CUDA Gather` modes.
+### 3. Hardware Throughput: Million-Element Bridge Pier on 180 W RTX 4080 & Multi-Core Laptop CPU
 
-### 2. 625,000-Element GPU Throughput (Power-Capped 180 W RTX 4080)
-
-Mesh: `Mesh-L` (`50×250×50 = 625,000` Hex8 elements, `645,201` nodes, `~1.94M` DOFs), full `20 ms` trajectory (`>23,300` cycles = **`1.457 × 10¹⁰` zone-cycles**).<br/>
-Hardware: NVIDIA GeForce RTX 4080 16 GB (**capped at 180 W**), Windows 11, MSVC 19.38 + CUDA 12.1.
-
-| Material | Backend & Precision | Assembly | Steps | Loop Time (s) | End-to-End Wall (s) | `ns / zone-cycle` | Throughput (`Gzones/s`) | Solver VRAM |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Linear Elastic | **CUDA FP32** | `Atomic` | `23,305` | `7.727` | **`8.100`** | **`0.530`** | **`1.89`** | **`135.0 MB`** |
-| Linear Elastic | **CUDA FP32** | `Gather` | `23,305` | `13.346` | **`13.606`** | **`0.916`** | **`1.09`** | `187.1 MB` |
-| Mixed J2 Plastic | **CUDA FP32** | `Atomic` | `23,317` | `9.302` | **`9.592`** | **`0.638`** | **`1.57`** | **`152.5 MB`** |
-| Mixed J2 Plastic | **CUDA FP32** | `Gather` | `23,317` | `14.787` | **`15.148`** | **`1.015`** | **`0.99`** | `204.7 MB` |
-| Linear Elastic | CUDA FP64 *(2,000 steps)* | `Gather` | `2,000` | `7.728` | `8.041` | `6.182` | `0.16` | `320.8 MB` |
+| Model & Physics | Elements | Backend & Mode | Steps | Loop Time | `ns / elem-cycle` | **Solver VRAM** | Notes |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Mesh-L` Linear Elastic** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,305` | `7.73 s` (`8.10 s` wall) | **`0.530`** (`1.89 Gz/s`) | **`135.0 MB`** | **`252×`** faster step rate vs 6-core R12 |
+| **`Mesh-L` Mixed J2 Plastic** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,317` | `9.30 s` (`9.59 s` wall) | **`0.638`** (`1.57 Gz/s`) | **`152.5 MB`** | Full 20 ms trajectory `< 10 s` |
+| **`Mesh-L` K&C Concrete** | `625,000` Hex8 | CUDA `FP32 Atomic` | `2k` / `12k` | `3.78 s` / `54.34 s` | **`3.03`** / **`7.25`** | **`153.1 MB`** | Exact `FP64` 3-surface + EOS return |
+| **Production Blast-Damaged Pier (`MirrorFull`, `589 MB` `.k`+`dynain`)** | **`1,195,448`**<br/>(`1.178M` K&C + `17.8k` beams) | **CUDA `FP32 Atomic`** | `2,000`<br/>*(137,220 full)* | `20.16 s`<br/>*(parse `13.05 s`)* | **`8.431`** | **`835.8 MB`**<br/>*(< 11% of 8 GB GPU)* | **`~23.1 min`** projected full pushdown vs **`6.17 h`** on 6-core R12 (**`~16×`**) |
+| **40k K&C Concrete on Laptop CPU** | `40,000` Hex8 | Apple M5 CPU `FP64 Gather` (`1→8` threads) | `500` | `4.65 s → 1.05 s` | `232.6 →` **`52.65`** | `0` (Host RAM) | **`4.42×`** CPU scaling, **`0.0` bit-exact** |
 
 ---
 
 ## Quick Start
 
-### Prerequisites
-- **Required**: `CMake >= 3.24` and any `C++17` compiler (GCC 9+, Clang 11+, AppleClang, or MSVC 2019+)
-- **Optional**: `CUDA Toolkit >= 11.8` (automatically detected; falls back cleanly to CPU-only when absent)
-
-### Build & Run Tests (CPU-Only — Linux / macOS / Windows)
+### Build & Run Verification Suite (CPU-Only — Linux / macOS / Windows)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
@@ -99,30 +103,29 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure -V
 ```
 
-### Build & Run Tests with CUDA GPU Acceleration
+### Build & Run with CUDA GPU Acceleration
 
 ```bash
-# Auto-detects the installed NVIDIA GPU architecture (native)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure -V
 ```
 
-On Windows, you can also run `check.cmd` directly from the repository root — it locates Visual Studio Build Tools and CUDA automatically (or falls back to a CPU-only build and test run if CUDA is not installed).
+On Windows, simply run `check.cmd` from the repository root (auto-detects Visual Studio Build Tools and CUDA, or falls back to CPU-only when CUDA is absent).
 
-### Example CLI Commands
+### Example CLI Workflows
 
 ```bash
-# Pure CPU run (5,000 Hex8, FP64) with CSV time-history and JSON summary
-./build/openexplicit --mesh s --backend cpu --prec fp64 --csv history.csv --json summary.json
+# Built-in cratered RC column pushdown using all CPU cores + true 1x-scale VTK export
+./build/openexplicit --rc-column crater --threads auto --vtk crater_1x.vtk --csv crater.csv --json crater.json
 
-# Full 625,000-element J2 mixed-hardening elastoplastic compression on GPU (FP32 Atomic)
-./build/openexplicit --mesh l --backend gpu --prec fp32 --assembly atomic \
-  --material j2 --sigy 2e7 --etan 3e9 --beta 0.5 --delta 0.002 --tend 0.020
+# Generate an LS-DYNA .k deck (intact | pre_damaged | crater) and run it on GPU or multi-core CPU
+python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
+./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
-# Lossless binary checkpoint at 10 ms and cold-start resume to 20 ms
-./build/openexplicit --mesh s --material j2 --delta 0.002 --tend 0.010 --save-ckpt half.bin
-./build/openexplicit --mesh s --material j2 --delta 0.002 --load-ckpt half.bin --tend 0.020
+# Stream a million-element engineering .k + dynain deck directly onto GPU with binary checkpointing
+./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
+./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
 ```
 
 ---
@@ -131,9 +134,9 @@ On Windows, you can also run `check.cmd` directly from the repository root — i
 
 See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M1**: Updated-Lagrangian Hex8, exact-volume FB stiffness hourglass, `X0 + u` FP32 shift invariance, `CPU / CUDA` × `Gather / Atomic` parity.
-- [x] **M2**: Mixed-hardening J2 elastoplasticity, objective Jaumann integration, bit-exact binary checkpoint/restart, quasi-static rate-sensitivity benchmarks.
-- [ ] **M3**: Three-surface concrete damage/softening + tabulated compaction EOS + erosion, 4-IP Hughes-Liu bending rebar beams, immersed beam-in-solid momentum coupling, and rigid-plate frictional contact.
-- [ ] **M4**: Open unstructured mesh I/O (`.k` / `.inp` / VTK / HDF5 at true `1×` deformation scale) and multi-threaded CPU execution so multi-core CPU machines without discrete GPUs also run at full parallel throughput.
+- [x] **M2**: Mixed-hardening J2 elastoplasticity, objective Jaumann integration, bit-exact binary checkpoint/restart.
+- [x] **M3**: K&C three-surface concrete damage + tabulated compaction EOS + erosion + 15-slot `dynain`, 6-DOF 4-IP Hughes-Liu rebar beams + `CBIS` coupling, `RZ` rigid-plate frictional contact, R12-verified RC column presets, and `1.20M`-element production bridge-pier GPU validation.
+- [x] **M4**: Zero-dependency `C++17` multi-threaded CPU pool (`0.0` bit-exact `Gather` across thread counts), single-pass streaming `.k` / `dynain` unstructured reader, and strict `1×` true-deformation-scale `.vtk` exporter.
 
 ---
 

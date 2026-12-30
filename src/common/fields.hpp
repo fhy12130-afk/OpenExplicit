@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mesh.hpp"
+#include "structural_atomic.hpp"
 
 namespace fhy {
 
@@ -63,13 +64,15 @@ struct Fields {
         v.set(n,vel);
     }
 
-    void assemble(int e, const Vec<T>* force, bool use_gather) const {
+    FHY_HD void assemble(int e, const Vec<T>* force, bool use_gather) const {
         for (int i = 0; i < 8; ++i) {
             const int slot = i*ne + e;
             if (use_gather) corner.set(slot,force[i]);
             else {
                 const int n = nodes[slot];
-                f.set(n,f.get(n)+force[i]);
+                structural_add(f.x+n,force[i].x);
+                structural_add(f.y+n,force[i].y);
+                structural_add(f.z+n,force[i].z);
             }
         }
     }

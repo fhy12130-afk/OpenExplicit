@@ -17,7 +17,8 @@ namespace dynain_detail {
 inline int element_id(const std::string& line) {
     // Right-aligned integers normally have whitespace between them. Also
     // accept zero-padded cards whose columns run together.
-    for (std::size_t width : {0,10,8,16}) {
+    const std::size_t widths[] = {0,10,8,16};
+    for (std::size_t width : widths) {
         if (line.size() < 5*width) continue;
         auto text = width ? line.substr(0,5*width) : line;
         if (width)
@@ -206,7 +207,8 @@ void write_dynain_solid_state(const std::string& path, const Checkpoint<T>& stat
         // LS-DYNA ignores this comment. It preserves the deletion flag for
         // OpenExplicit while keeping the dead element's IE and all 15 slots.
         if (!state.alive[e]) out << "$ OpenExplicit eroded " << e+1 << '\n';
-        for (int n : {e+1,1,8,1,1}) out << std::setw(10) << n;
+        const int header[] = {e+1,1,8,1,1};
+        for (int n : header) out << std::setw(10) << n;
         out << '\n';
         const double values[] = {
             state.stress[e], state.stress[ne+e], state.stress[2*ne+e],

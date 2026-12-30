@@ -219,7 +219,16 @@ void bind_points(const Mesh<T>& mesh, const std::vector<Vec<T>>& x,
         }
         return k;
     };
-    std::map<Key,std::vector<int>> bins;
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const noexcept {
+            const auto a = static_cast<std::uint64_t>(static_cast<std::uint32_t>(k[0]));
+            const auto b = static_cast<std::uint64_t>(static_cast<std::uint32_t>(k[1]));
+            const auto c = static_cast<std::uint64_t>(static_cast<std::uint32_t>(k[2]));
+            return static_cast<std::size_t>((a * 73856093ULL) ^ (b * 19349663ULL) ^ (c * 83492791ULL));
+        }
+    };
+    std::unordered_map<Key,std::vector<int>,KeyHash> bins;
+    bins.reserve(std::size_t(mesh.element_count()/8 + 64));
     const double pad = 32*std::numeric_limits<T>::epsilon();
     for (int e = 0; e < mesh.element_count(); ++e) {
         const auto a = key(boxes[e].lo,-pad), b = key(boxes[e].hi,pad);

@@ -149,24 +149,6 @@ __global__ void move_nodes(Fields<T> a, const Control* control, T damping) {
     if (!Gather) a.f.set(n, {});
 }
 
-__device__ inline void scatter_add(float* p, float value) {
-    atomicAdd(p, value);
-}
-
-__device__ inline void scatter_add(double* p, double value) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
-    auto bits = reinterpret_cast<unsigned long long*>(p);
-    auto old = *bits;
-    unsigned long long prev;
-    do {
-        prev = old;
-        old = atomicCAS(bits, prev, __double_as_longlong(value + __longlong_as_double(prev)));
-    } while (prev != old);
-#else
-    atomicAdd(p, value);
-#endif
-}
-
 template<class T, bool Gather, bool Plastic, bool Concrete>
 __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control,
                                   double* minima, bool refresh) {
@@ -179,16 +161,7 @@ __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control
         if (!(length > 0) || !isfinite(length)) {
             atomicExch(&control->failed, 1);
         } else {
-            for (int i = 0; i < 8; ++i) {
-                const int slot = i*a.ne + e;
-                if (Gather) a.corner.set(slot, force[i]);
-                else {
-                    const int n = a.nodes[slot];
-                    scatter_add(a.f.x+n, force[i].x);
-                    scatter_add(a.f.y+n, force[i].y);
-                    scatter_add(a.f.z+n, force[i].z);
-                }
-            }
+            a.assemble(e,force,Gather);
         }
     }
     if (refresh) {

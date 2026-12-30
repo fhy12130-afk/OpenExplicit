@@ -3,14 +3,15 @@
 # OpenExplicit
 
 **不受特定商业计算软件束缚的开源显式有限元内核**<br/>
-**只要手头有算力——无论是消费级显卡还是普通 CPU——都能直接完成高保真非线性结构计算**
+**只要手头有算力——无论是消费级显卡还是多核 CPU——都能直接完成高保真非线性结构计算**
 
-[English](README.en.md) · [演进路线图](ROADMAP.md) · [M3b/M3c 结构求解器与验证](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
+[English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
+![Version](https://img.shields.io/badge/Release-v0.4.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
-![Backends](https://img.shields.io/badge/Backends-CPU%20%7C%20CUDA%20GPU-7c3aed)
+![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
 [![CI](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml/badge.svg)](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml)
 
 </div>
@@ -19,85 +20,107 @@
 
 ## 为什么做 OpenExplicit
 
-在工程结构防灾、冲击动力学与大变形非线性准静态推覆分析里，计算能力长期被两道门槛卡住：
+在工程结构防灾、冲击爆后残余性能评估与大变形非线性准静态推覆分析里，计算能力长期被两道门槛卡住：
 
-1. **软件与授权绑定**：大量分析流程高度依赖昂贵的商业显式有限元软件和按核计费的 License。没有特定操作系统、没有加密狗或超算队列配额，哪怕手头放着现成的游戏显卡、多核台式机或笔记本，算力也只能闲置。
-2. **传统架构难以吃满现代硬件**：许多传统通用求解器以多核 CPU 消息传递为主，在百万自由度、十余万时间步的显式积分中动辄耗时数小时；即便开放了局部用户子程序接口，受限于主循环频繁跨步通信与非物理场环节开销，Amdahl 定律也会把局部加速死死锁在 `1.5×` 左右。
+1. **软件与授权绑定**：大量分析流程高度依赖昂贵的商业显式有限元软件和按核计费的 License。没有特定操作系统、没有加密狗或超算队列配额，哪怕手头放着现成的游戏显卡、多核台式机或轻薄本，算力也只能闲置。
+2. **传统架构难以吃满现代硬件**：许多传统通用求解器以多核 CPU 消息传递为主，在百万自由度、十余万时间步的显式推覆积分中动辄耗时 `5–9 小时`；即便开放了局部用户材料子程序接口，受限于梁-固耦合（`~35%`）与主循环非材料环节开销，Amdahl 定律也会把局部插件加速死死锁在 `1.5×` 左右。
 
-**OpenExplicit** 的初衷非常直接：**把显式有限元计算从特定商业软件和单一硬件形态里彻底解耦出来。**
+**OpenExplicit** 的初衷非常直接：**把显式有限元结构计算从特定商业软件和单一硬件形态里彻底解耦出来。**
 
-- **有算力就能跑**：零第三方强制依赖（纯标准 `C++17`，无需 MPI、Boost、Eigen 或任何商业运行时）。一台只有 C++ 编译器的轻薄本（x86_64 或 Apple Silicon ARM64）可以直接用纯 CPU 编译求解；插上任意 NVIDIA 显卡，无需改动任何物理参数即可切换到全显存驻留 CUDA 后端，获得百倍级单步吞吐提升。
-- **CPU 与 GPU 同源数学内核**：CPU 与 CUDA 后端共享同一套单元几何、客观旋率、本构方程与双精度步进时钟（[`src/common/`](src/common/)）。确定性模式下，CPU 与 GPU 在 FP64 与 FP32 下均可达到机器精度一致（相对差异 `~10⁻¹⁵`）。
-- **物理诚实、逐项对标**：不引入凑结果的经验修正项。每一项单元列式、沙漏控制、弹塑性硬化与断点续算，均通过**理论解析解、CPU↔GPU 双后端对账、以及独立商业求解器（LS-DYNA R12）同等网格四方核验**。
+- **有算力就能跑**：零第三方强制依赖（纯标准 `C++17` + 可选 `CUDA 17`，无需 MPI、Boost、Eigen 或任何商业运行时）。没有独显的轻薄本（x86_64 或 Apple Silicon ARM64）可直接用内置 `C++17` 多线程后端吃满多核 CPU；插上任意 NVIDIA 消费级或数据中心显卡，无需改动一行物理输入即可切换到全显存驻留 CUDA 后端。
+- **CPU 与 GPU 同源数学内核**：多线程 CPU 与 CUDA 后端共享同一套单元运动学、客观旋率、非线性本构、接触耦合与双精度步进时钟（[`src/common/`](src/common/)）。在确定性 `Gather` 模式下，`1~N` 线程 CPU 与 CUDA GPU 可达机器精度一致，跨线程/重启断点续算逐比特零误差（`0.0` bit-exact）。
+- **开放输入输出、物理诚实对标**：支持单遍流式读取工业界通用 LS-DYNA `.k` 非结构网格与 `dynain` 残余应力历史（`589 MB` 百万单元实产桥墩模型 `13 s` 直接解析开跑），并导出严格 **`1×` 真实物理变形尺度** 的标准 `.vtk` 非结构网格场文件；每一项本构与耦合机制均经解析解、CPU↔GPU 双后端及 LS-DYNA R12 同网格四方对账。
 
 ---
 
-## 核心架构与已落地特性（v0.2.0）
+## 核心架构与已落地特性（v0.4.0）
 
 ```mermaid
 flowchart LR
-    CLI["CLI (openexplicit)<br/>& C++ Header/Lib API"] --> Core["同源物理与时间积分层 (src/common/)<br/>• 精确体积单点 Hex8 + FB 刚度沙漏<br/>• Jaumann 旋率 + J2 等向/随动混合硬化<br/>• X0 + u 分离防单精度大坐标吃步<br/>• FP64 步进时钟 & 无损二进制快照"]
-    Core --> CPU["纯 CPU 后端 (src/cpu/)<br/>Linux · macOS · Windows<br/>x86_64 & ARM64 零依赖直跑"]
-    Core --> GPU["CUDA 全驻留后端 (src/gpu/)<br/>SoA 显存布局 · 零每步主机拷贝<br/>Gather 确定性 / Atomic 极致吞吐"]
+    IO["开放输入与导出 (src/io/)<br/>• 流式 .k + dynain 单遍解析<br/>• 内置直杆 / 参数化受损 RC 柱<br/>• 1x 真实变形尺度 VTK 场导出"] --> Core["同源物理与耦合积分层 (src/common/)<br/>• 精确体积 Hex8 + 刚度沙漏 + X0+u 分离<br/>• 线弹性 / J2 混合硬化 / K&C 三面损伤混凝土+EOS<br/>• 6-DOF 4-IP Hughes-Liu 钢筋梁 + CBIS 浸入耦合<br/>• RZ 铰支刚板双向摩擦接触 + 无损二进制快照"]
+    Core --> CPU["零依赖多线程 CPU 后端 (src/cpu/)<br/>标准 C++17 常驻线程池 (--threads auto)<br/>1..N 线程 Gather 0.0 bit-exact"]
+    Core --> GPU["CUDA 全显存驻留后端 (src/gpu/)<br/>零每步主机拷贝 · 120万单元仅占 836 MB 显存<br/>Gather 确定性 / Atomic 极致吞吐"]
 ```
 
-### 1. 硬件无关的双后端与双精度（`CPU | CUDA` × `FP32 | FP64`）
-- 构建期由 CMake 自动探测本机是否存在 `nvcc`：无显卡环境自动构建纯 CPU 版本，有显卡环境自动启用 CUDA 并识别本机显卡架构（`CMAKE_CUDA_ARCHITECTURES=native`）。
-- 提供两种节点内力组装模式：
-  - **`Gather`（确定性无原子汇聚）**：利用预构建的 `Node-to-Corner` CSR 邻接表按固定顺序归约节点力，消除多线程/GPU 浮点原子加法的顺序不确定性，便于严格回归测试与逐比特对账。
-  - **`Atomic`（高吞吐原子散射）**：单元核函数算完 8 个角点内力后直接在显存内原子累加至节点力数组，省去角点力中间读写带宽，在百万单元级网格上提供最高吞吐与最低显存占用。
+### 1. 硬件普惠的双后端：多核 CPU 线程池 + 全驻留 CUDA GPU
+- **零依赖多线程 CPU（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池，单线程零同步开销，多线程下对 `Gather` 采用固定归约顺序，确保 **`1 / 2 / 4 / 8` 线程结果及跨线程断点续算 100% 逐比特全等**；对 `Atomic` 采用跨平台硬件无锁原子累加（通过 TSan / ASan / UBSan 严格并发检验）。
+- **全显存驻留 CUDA GPU（`--backend gpu`）**：整个时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
 
 ### 2. 大坐标单精度零吃步（`X0 + u` 参考/增量分离）
-- 在几米尺度（例如柱顶 $y = 3.0\text{ m}$）的结构准静态推覆中，`FP32` 在 `3.0` 附近的 `1 ULP` 约为 `0.238 μm`；当单步加载增量（如 `0.117 μm/step`）小于 `0.5 ULP` 时，传统“直接存变形后绝对坐标 `x = X0 + u`”的做法会发生致命的浮点吃步停滞。
-- OpenExplicit 严格将参考坐标 `X0` 与位移增量 `u` 分离存储，单元局部几何仅通过相对差 `(X0_j - X0_0) + (u_j - u_0)` 求取，同时将步进时钟、位移边界插值与全局能量归约保持在 `FP64`。实测整体平移 `--y-offset 3.0` 后连续运行数万步，与原点模型 `FP32` 结果逐字节一致。
+- 在米级结构（如柱顶 $y = 3.0\text{ m}$）的准静态推覆中，`FP32` 的 `1 ULP ≈ 0.238 μm` 会吞噬亚微米级单步位移增量（`~0.117 μm/step`）。OpenExplicit 将参考坐标 `X0` 与位移增量 `u` 严格分离，局部几何由 `(X0_j - X0_0) + (u_j - u_0)` 求取，步进时钟与边界插值全程保持 `FP64`，平移 `--y-offset 3.0` 后数万步 `FP32` 结果逐字节零偏差。
 
-### 3. 更新拉格朗日 Hex8 单元与混合硬化 J2 弹塑性
-- **单元与沙漏控制**：精确体积三线性六面体（12 子四面体精确体积与 B 矩阵面积矢量）+ Flanagan-Belytschko 4 模态正交刚度沙漏控制 + 线性/二次体积粘性 + 集中质量显式中心差分（含可变步长半步推进 `kick = 0.5 * (dt_prev + dt_new)`）。
-- **线弹性与混合硬化 J2 弹塑性**：
-  - `--material elastic`：线弹性本构，内核自动跳过所有塑性历史变量分配与访存。
-  - `--material j2`：率无关等向 + 随动混合硬化 J2 弹塑性（对标 `*MAT_PLASTIC_KINEMATIC`），支持屈服强度 $\sigma_{y0}$、切线模量 $E_t$ 与硬化比例系数 $\beta \in [0, 1]$（$\beta=1$ 纯等向硬化，$\beta=0$ 纯随动硬化，$\beta=0.5$ 混合硬化）。应力张量 $\boldsymbol{\sigma}$ 与 6 分量偏背应力张量 $\boldsymbol{\alpha}$ 均采用客观 Jaumann 率更新，并对纯刚体旋率使用精确有限转动解析解防止屈服面漂移。
+### 3. 工程钢筋混凝土全套非线性本构与结构耦合
+- **实体单元与本构（`--material elastic|j2|kc`）**：
+  - **更新拉格朗日 `Hex8`**：双线性面精确体积积分 + 4 模态 Flanagan-Belytschko 正交刚度沙漏控制 + 线性/二次体积粘性。
+  - **混合硬化 J2 弹塑性（`j2`）**：对标 `*MAT_PLASTIC_KINEMATIC`，等向 + 随动混合硬化（$\beta \in [0,1]$），应力与 6 分量偏背应力客观 Jaumann 更新及纯旋率精确有限转动积分。
+  - **K&C 三强度面混凝土损伤与压实 EOS（`kc`）**：对标 `*MAT_CONCRETE_DAMAGE_REL3`（默认 `40.43 MPa`，支持任意 `A0 < 0` 自动强度缩放与显式参数），含初始屈服/极限/残余三强度面、Willam-Warnke 偏平面角修正、非关联剪胀、裂缝带宽断裂能正则化（`wc`）、10 点折线体积压实 EOS、对数体积/最大主应变单元侵蚀（`*MAT_ADD_EROSION`）及 15 槽 `dynain` 初态双向接棒。
+- **钢筋笼、浸入耦合与刚板摩擦接触**：
+  - **6-DOF 4-IP Hughes-Liu 抗弯钢筋梁**：共旋坐标系下 4 纤维圆形截面积分（精确还原面积 $A$ 与极/抗弯惯性矩 $I_{yy}, I_{zz}, J_p$），轴向与双剪精确向后欧拉混合硬化返回映射，支持 60 字段 `*INITIAL_STRESS_BEAM` 初态背应力与端截面方向余弦导入。
+  - **浸入式梁-固动量耦合（`CBIS`）**：无需共节点网格即可将纵筋与箍筋笼质量加权动量无损耦合进混凝土六面体，宿主混凝土侵蚀删除瞬间自动永久解绑（绝不误重绑邻近单元）。
+  - **`RZ` 铰支刚性加载板双向摩擦接触与全局控制**：支持偏心压弯自由倾转（或锁转）的有限尺寸刚性板、二维分桶 + 高度包围盒剔除的 `SOFT=1` 双向罚函数库仑摩擦接触（侵蚀后自动暴露内层新表面）、时变全局质量阻尼、物理重力场、选择性临界步长质量缩放（`DT2MS`）及多截面混凝土/钢筋轴力监测面。
 
-### 4. 逐比特无损（Bit-Exact）二进制断点续算
-- 支持任意时刻将完整显式状态落盘（`--save-ckpt`）并冷启动恢复续算（`--load-ckpt`），对超长准静态计算、抢占式算力调度与跨阶段接棒至关重要。
-- 快照格式包含版本魔数、精度、网格拓扑哈希、物理参数指纹与整包 `64-bit FNV-1a` 完整性校验尾，自动拦截错配网格、篡改参数或截断文件；同时支持在重启时无损切换 `Gather ↔ Atomic` 组装模式。
+### 4. 开放 `.k` / `dynain` 流式导入与 `1×` 真实尺度 VTK 导出
+- **单遍流式 `.k` / `dynain` 读取器（`--deck`）**：同时兼容自由逗号格式与无分隔符紧贴定宽格式（`10I8` / `I8+3F16` / `8F10` / `5F16`），自动分区可变形混凝土实体、多截面钢筋梁（正确分离第 3 方向参考节点 `N3`）与刚性加载板网格，单遍完成百万级单元及爆后残余应力场装载。
+- **`1×` 真实物理尺度 VTK 导出（`--vtk`）**：输出可直接用 ParaView / VisIt 打开的 `.vtk` 非结构网格（`VTK_HEXAHEDRON` + `VTK_LINE`），**严格输出真实变形坐标 `X0 + 1.0 * u`（绝不默认夸大变形）**，附带节点位移/速度矢量及单元 `part_id`、`alive`、静水压力、von Mises 等效应力与损伤/等效塑性应变场。
 
 ---
 
 ## 精度对账与真机性能实测
 
-### 1. 四方精度对账（解析解 vs OpenExplicit CPU vs OpenExplicit CUDA vs LS-DYNA R12）
+### 1. 材料与构件多级四方对账（OpenExplicit CPU / CUDA vs 解析解 / LS-DYNA R12）
 
-基准算例：`0.20 m × 1.00 m × 0.20 m` 轴压直杆（`Mesh-S`: `10×50×10 = 5,000` Hex8 单元，$E = 30\text{ GPa},\, \nu = 0.20,\, \rho = 2400\text{ kg/m}^3$，五次平滑位移加载 $T = 20\text{ ms}$）。
+#### (a) 连续体与 K&C 混凝土本构对账
 
-| 验证工况 | 对照基准 | 终态轴向反力 (kN) | 轴向应力 $\sigma_{yy}$ (MPa) | 横向膨胀 $\Delta b$ / $u_x$ (mm) | 等效塑性应变 $\bar{\varepsilon}^p$ | 终态内能 $IE$ (J) |
+| 验证层级与工况 | LS-DYNA R12 基准 | OpenExplicit (CPU / CUDA) | 相对偏差 |
+| :--- | :---: | :---: | :---: |
+| **M1 线弹性直杆轴压**（`5,000` Hex8，$\delta=1\text{ mm}$） | `1201.081 kN` (`IE = 600.376 J`) | **`1201.082 kN`** (`600.376 J`) | **`0.00006%`** |
+| **M2 J2 混合硬化直杆**（`5,000` Hex8，$\delta=2\text{ mm},\,\beta=0.5$） | `961.602 kN` ($\Delta b = 0.152215\text{ mm}$) | **`961.644 kN`** (`0.152217 mm`) | **`0.0042%`** |
+| **M3a K&C 单轴压缩软化**（`10 mm` 立方，$-0.6\%$ 应变） | 峰值 `-40.349 MPa` · 损伤 $\delta=1.8559$ | **`-40.455 MPa`** · $\delta=$ **`1.8536`** | **`0.26%` / `0.12%`** |
+| **M3a K&C 单轴拉伸断裂**（`10 mm` 立方，$+0.25\%$ 应变） | 抗拉峰值 `+3.528 MPa` → 残余 `0.000` | **`+3.543 MPa`** → **`0.000 MPa`** | **`0.42%`** |
+| **M3a K&C 静水压实 EOS**（体积应变 $e_v = -0.09494$） | `567.282 MPa` | **`567.248 MPa`**（卸载 $K_u = 30.83\text{ GPa}$） | **`0.006%`** |
+| **M3a K&C 10 MPa 围压三轴压缩**（$-1.0\%$ 轴向应变） | `-94.627 MPa` | **`-94.715 MPa`** | **`0.093%`** |
+| **M3b $\phi 16$ 悬臂钢筋大挠度塑性弯曲**（$L=0.20\text{ m},\,+15\text{ mm}$） | 根部弯矩 `354.90 N·m` · 剪力 `1807.1 N` | **`355.11 N·m`** · **`1839.5 N`** | **`0.06%` / `1.79%`** |
+| **M3b CBIS 钢筋混凝土复合轴向刚度**（理论 `400.85 MN/m`） | — | **`400.16 – 402.02 MN/m`** | **`≤ 0.29%`** |
+
+#### (b) M3d 受损钢筋混凝土柱残余承载力推覆对账（同一 `.k` 文件直跑：LS-DYNA R12 vs OpenExplicit CPU `FP64` vs CUDA `FP32`）
+
+构件规格：`0.16 × 0.48 × 0.16 m` K&C `40.43 MPa` 混凝土柱 + 4 根 $\phi 16$ 纵筋 + 5 道 $\phi 8$ 箍筋笼（`CBIS` 耦合）+ 顶部 `RZ` 自由偏心刚性压板（`SOFT=1, μ=0.3`），平滑下压 `4.0 mm`（`15 ms`，`tools/gen_m3d_rc_column_deck.py` 生成同一 `.k` 输入卡）。
+
+| 损伤预设工况 | 求解器与后端 | 峰值残余承载力 $P_{\text{peak}}$ (kN) | 相对完好柱退化率 | 中截面钢筋轴力 (kN) | 中截面钢筋分担率 | 压板偏心转角 $\theta_z$ (rad) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **M1 线弹性**<br/>($\delta = 1.0\text{ mm}$) | 小变形解析解 | `1200.000` | `-30.0000` | `0.040000` | `0` | `600.000` |
-| | LS-DYNA R12 (`MAT_001`) | `1201.081` | `-30.0188` | `0.040025` | `0` | `600.376` |
-| | **OpenExplicit CPU FP64** | **`1201.082`** | **`-30.0188`** | **`0.040025`** | **`0`** | **`600.376`** |
-| | **OpenExplicit CUDA FP32 Gather** | **`1201.082`** | **`-30.0188`** | **`0.040025`** | **`0`** | **`600.376`** |
-| **M2 J2 混合硬化**<br/>($\delta = 2.0\text{ mm}$,<br/>$\sigma_{y0}=20\text{ MPa}$,<br/>$E_t=3\text{ GPa},\,\beta=0.5$) | 小变形解析解 | `960.000` | `-24.0000` | `0.152000` | `1.200000e-3` | `1440.000` |
-| | LS-DYNA R12 (`MAT_003`) | `961.602` | `-24.0035` | `0.152215` | `1.201886e-3` | `1441.340` |
-| | **OpenExplicit CPU FP64** | **`961.644`** | **`-24.0036`** | **`0.152217`** | **`1.201882e-3`** | **`1441.347`** |
-| | **OpenExplicit CUDA FP32 Gather** | **`961.645`** | **`-24.0036`** | **`0.152217`** | **`1.201882e-3`** | **`1441.347`** |
+| **`intact`**<br/>（完好 RC 柱） | LS-DYNA R12 | `1589.88` | `0.0%` | `341.26` | `32.4%` | `+0.00003` (`≈ 0`) |
+| | **OpenExplicit CPU FP64 (4T)** | **`1652.75`** | **`0.0%`** | **`338.88`** *(差 0.70%)* | `25.3%` | **`0.00000`** |
+| | **OpenExplicit CUDA FP32** | **`1652.74`** | **`0.0%`** | **`338.88`** | `25.3%` | **`0.00000`** |
+| **`pre_damaged`**<br/>（偏心 `+X` 爆损初态<br/>$\lambda_0 = 3.5\times 10^{-4}$） | LS-DYNA R12 | `1442.44` | `-9.27%` | `341.48` | `36.5%` | `-0.00498` |
+| | **OpenExplicit CPU FP64 (4T)** | **`1536.41`** | **`-7.04%`** | **`339.51`** *(差 0.58%)* | `28.8%` | **`-0.00273`** |
+| | **OpenExplicit CUDA FP32** | **`1536.42`** | **`-7.04%`** | **`339.51`** | `28.8%` | **`-0.00273`** |
+| **`crater`**<br/>（偏心 `+X` 侧向爆坑<br/>混凝土剥落露筋） | LS-DYNA R12 | `769.50` | `-51.60%` | `337.51` | `62.8%` | `-0.01348` |
+| | **OpenExplicit CPU FP64 (4T)** | **`856.98`** | **`-48.15%`** | **`329.63`** *(差 2.34%)* | **`49.0%`** | **`-0.01116`** |
+| | **OpenExplicit CUDA FP32** | **`857.03`** | **`-48.15%`** | **`329.66`** | **`49.0%`** | **`-0.01115`** |
 
-- **跨后端一致性**：在 `5,000` 单元完整 `4,660+` 步积分后，`CPU ↔ CUDA Gather` 在同精度下的终态场相对差异低至 **`2.9 × 10⁻¹⁵`**。
-- **与 LS-DYNA R12 偏差**：线弹性反力相对误差 **`0.00006%`**；J2 混合硬化弹塑性反力相对误差 **`0.0042%`**、应力误差 **`0.00046%`**、塑性体积不可压缩横向膨胀偏差仅 **`2 nm`**。
-- **断点续算零跳变**：在 `5,000` 单元与 `625,000` 单元（快照 `148.17 MB`）上执行 `0→10 ms` 存盘退出、`10→20 ms` 冷启动恢复续算，与 `0→20 ms` 连续直跑相比，`CPU FP64/FP32` 与 `CUDA Gather FP64/FP32` 的全部场变量差异严格为 **`0.0`（bit-exact）**。
+> 注：在三种损伤工况下，OpenExplicit `CPU FP64` 与 `CUDA FP32` 的峰值承载力差异 `< 0.006%`；与 LS-DYNA R12 同输入卡相比，完整复现了完好→预损→侧向爆坑的残余承载力大幅跌落规律（`-48.2%` vs `-51.6%`）、中截面裸露纵筋轴力重分布（钢筋轴力偏差仅 `0.58%–2.34%`）以及刚性压板向 `+X` 爆坑侧顺时针下倾（负 $\theta_z$）的偏心破坏模式。
 
-### 2. 62.5 万六面体单元 GPU 吞吐实测
+---
 
-测试网格：`Mesh-L`（`50×250×50 = 625,000` Hex8 单元，`645,201` 节点，`~193.6 万` 自由度），完整积分 `20 ms`（超过 `23,300` 步，总计 **`1.457 × 10¹⁰` zone-cycles**）。<br/>
-测试硬件：NVIDIA GeForce RTX 4080 16 GB（**锁功耗上限 180 W**），Windows 11，MSVC 19.38 + CUDA 12.1。
+### 2. 真机性能实测：从百万单元级爆后桥墩（RTX 4080 180W）到轻薄本多核 CPU
 
-| 本构模型 | 运行后端与精度 | 组装模式 | 总步数 | 纯积分耗时 (s) | 端到端总耗时 (s) | 单区步耗时 (`ns/zone-cycle`) | 吞吐率 (`Gzones/s`) | 求解器显存占用 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 线弹性 (`elastic`) | **CUDA FP32** | `Atomic` | `23,305` | `7.727` | **`8.100`** | **`0.530`** | **`1.89`** | **`135.0 MB`** |
-| 线弹性 (`elastic`) | **CUDA FP32** | `Gather` | `23,305` | `13.346` | **`13.606`** | **`0.916`** | **`1.09`** | `187.1 MB` |
-| J2 混合硬化 (`j2`) | **CUDA FP32** | `Atomic` | `23,317` | `9.302` | **`9.592`** | **`0.638`** | **`1.57`** | **`152.5 MB`** |
-| J2 混合硬化 (`j2`) | **CUDA FP32** | `Gather` | `23,317` | `14.787` | **`15.148`** | **`1.015`** | **`0.99`** | `204.7 MB` |
-| 线弹性 (`elastic`) | CUDA FP64 *(2,000 步)* | `Gather` | `2,000` | `7.728` | `8.041` | `6.182` | `0.16` | `320.8 MB` |
+#### (a) GPU 端到端吞吐与百万单元实产模型实测（NVIDIA RTX 4080 16 GB，锁功耗墙 180 W）
 
-> 注：消费级 Ada 架构显卡（RTX 4080）硬件 `FP64:FP32` 算力比为 `1:64`，借助 `X0 + u` 分离与 `FP64` 时钟/归约混合精度设计，`CUDA FP32` 在保持工程四方对账精度的同时，仅占用约 **`150 MB`** 显存即可在 **10 秒内**跑完 62.5 万单元、2.33 万步的完整三维弹塑性分析。
+| 模型规模与物理复杂度 | 单元总数 | 运行配置 | 步数 | 纯积分耗时 | 单单元步耗时 (`ns/elem-cycle`) | **求解器显存占用** | 工程意义与对比 |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`Mesh-L` 线弹性直杆** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,305` | `7.73 s` (总 `8.10 s`) | **`0.530`** (`1.89 Gz/s`) | **`135.0 MB`** | 较 6 核 R12 步速快 **`252×`** |
+| **`Mesh-L` J2 混合硬化弹塑性** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,317` | `9.30 s` (总 `9.59 s`) | **`0.638`** (`1.57 Gz/s`) | **`152.5 MB`** | 完整 20 ms 弹塑性 `< 10 s` |
+| **`Mesh-L` K&C 三面损伤混凝土** | `625,000` Hex8 | CUDA `FP32 Atomic` | `2,000` / `12,000` | `3.78 s` / `54.34 s` | **`3.03`** (峰前) / **`7.25`** (软化) | **`153.1 MB`** | 含 `FP64` 三面+EOS 精确返回映射 |
+| **实产爆后全模桥墩 `MirrorFull`**<br/>（`589 MB` 原生 `.k` + `dynain` 初态） | **`1,195,448`**<br/>(`1.178M` K&C 实体 +<br/>`17.8k` 钢筋梁 + `53.4k` CBIS) | **CUDA `FP32 Atomic`** | `2,000`<br/>*(全过程 137,220)* | `20.16 s`<br/>*(解析 `13.05 s`)* | **`8.431`** | **`835.8 MB`**<br/>*(< 8G 显卡的 11%!)* | 全程 13.7 万步折算 **`~23.1 分钟`**<br/>（6 核 LS-DYNA R12 实测 **`6.17 小时`**，**提速 `~16×`**） |
+
+#### (b) 无独显轻薄本多核 CPU 扩展性实测（Apple Silicon M5 笔记本，`40,000` K&C 混凝土单元，`FP64 Gather`）
+
+| CPU 线程数 (`--threads`) | 500 步纯积分耗时 (s) | 单区步耗时 (`ns/zone-cycle`) | 加速比 | 与单线程结果差异 |
+| :---: | :---: | :---: | :---: | :---: |
+| `1` | `4.653` | `232.63` | `1.00×` | 基准 |
+| `2` | `2.458` | `122.91` | `1.89×` | **`0.0` (bit-exact)** |
+| `4` | `1.414` | `70.71` | `3.29×` | **`0.0` (bit-exact)** |
+| `8` | `1.053` | **`52.65`** | **`4.42×`** | **`0.0` (bit-exact)** |
 
 ---
 
@@ -105,10 +128,10 @@ flowchart LR
 
 ### 环境要求
 - **必选**：`CMake >= 3.24` + 任意支持 `C++17` 的编译器（GCC 9+ / Clang 11+ / AppleClang / MSVC 2019+）
-- **可选**：`CUDA Toolkit >= 11.8`（用于启用 NVIDIA GPU 后端；无 CUDA 时自动构建纯 CPU 后端）
-- **可选**：`Python >= 3.8`（仅用于运行 `tools/` 下生成独立对照 `.k` 输入卡的辅助脚本）
+- **可选**：`CUDA Toolkit >= 11.8`（用于启用 NVIDIA GPU 后端；无 CUDA 时自动构建纯多核 CPU 后端）
+- **可选**：`Python >= 3.8`（仅用于运行 `tools/` 下生成对照 `.k` 输入卡的辅助脚本）
 
-### 1. 纯 CPU 编译与自检（Linux / macOS / Windows 通用，无需显卡）
+### 1. 纯多核 CPU 编译与自检（Linux / macOS / Windows 通用，无需显卡）
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
@@ -119,62 +142,61 @@ ctest --test-dir build --output-on-failure -V
 ### 2. 启用 CUDA GPU 后端编译与自检（Linux / Windows）
 
 ```bash
-# 默认自动识别本机安装的 NVIDIA 显卡架构 (native)
+# 默认自动识别本机 NVIDIA 显卡架构 (native)，也可显式指定（如 -DCMAKE_CUDA_ARCHITECTURES=89 嵌入 PTX）
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j4
 ctest --test-dir build --output-on-failure -V
-
-# 如在无卡编译机上交叉构建或需指定架构（如 RTX 40 系 sm_89 / RTX 30 系 sm_86 / A100 sm_80）：
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
 ```
 
-Windows 用户也可在仓库根目录直接双击或命令行运行 `check.cmd`：脚本会自动定位 Visual Studio Build Tools 与 CUDA（若未安装 CUDA 则自动回退为纯 CPU 编译并跑完 CTest 验收套件）。
+Windows 用户可在仓库根目录直接运行 `check.cmd`：脚本自动探测 Visual Studio Build Tools 与 CUDA（未装 CUDA 自动回退纯 CPU 编译），并完整执行 `CTest` 验收套件。
 
 ---
 
 ## 命令行使用示例
 
-### 基础运行（CPU 与 GPU 一键切换）
+### 1. 受损钢筋混凝土柱推覆、外部 `.k` 输入卡与 `1×` 真实尺度 VTK 导出
 
 ```bash
-# 1) 在任意电脑上用纯 CPU 跑 5,000 单元线弹性轴压基准，导出时程 CSV 与汇总 JSON
-./build/openexplicit --mesh s --backend cpu --prec fp64 --csv history.csv --json summary.json
+# 直接运行内置侧向爆坑 RC 柱推覆（自动调用全部 CPU 核心），导出 1x 真实变形 VTK 与时程 CSV
+./build/openexplicit --rc-column crater --threads auto --vtk crater_1x.vtk --csv crater.csv --json crater.json
 
-# 2) 用 GPU (FP32 Atomic) 跑 625,000 单元混合硬化 J2 弹塑性全过程 (20 ms)
-./build/openexplicit --mesh l --backend gpu --prec fp32 --assembly atomic \
-  --material j2 --sigy 2e7 --etan 3e9 --beta 0.5 --delta 0.002 --tend 0.020
+# 生成标准定宽 LS-DYNA .k 输入卡（可选 intact | pre_damaged | crater），再用 CPU 或 GPU 直接读取求解
+python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
+./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
-# 3) 循环往复加载（纯随动硬化 beta=0 观察包辛格效应）
-./build/openexplicit --mesh s --material j2 --profile cyclic --beta 0 --delta 0.002 --csv cyclic.csv
+# 直接加载含百万单元与 dynain 初态的真实工程 .k 模型在 GPU 上高速推覆，并支持中途存盘续算
+./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
+./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
 ```
 
-### 无损二进制断点保存与冷启动续算
+### 2. 连续体直杆基准（线弹性 / J2 混合硬化 / K&C 混凝土）
 
 ```bash
-# 先算到 10 ms 存盘退出
-./build/openexplicit --mesh s --material j2 --delta 0.002 --tend 0.010 --save-ckpt half.bin
+# 多线程纯 CPU 运行 K&C 40.43 MPa 混凝土软化基准，并导出 15 槽 ASCII dynain 初态文件
+./build/openexplicit --mesh s --threads 4 --material kc --delta 0.0025 --tend 0.020 --save-dynain kc_state.dynain
 
-# 随时从 half.bin 冷启动恢复，继续算完 10 -> 20 ms（结果与一次算到底逐比特一致）
-./build/openexplicit --mesh s --material j2 --delta 0.002 --load-ckpt half.bin --tend 0.020 \
-  --csv resumed.csv --json resumed.json
+# GPU (FP32 Atomic) 10 秒内跑完 625,000 单元三维 J2 混合硬化弹塑性全过程 (23,317 步)
+./build/openexplicit --mesh l --backend gpu --prec fp32 --assembly atomic \
+  --material j2 --sigy 2e7 --etan 3e9 --beta 0.5 --delta 0.002 --tend 0.020
 ```
 
 ### 主要 CLI 参数速查
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--mesh s\|l\|custom` | `s` | 预设网格 `s` (`10×50×10`)、`l` (`50×250×50`) 或 `custom`（配合 `--nx --ny --nz`） |
-| `--backend cpu\|gpu` | `cpu` | 选择 CPU 后端或全驻留 CUDA GPU 后端 |
-| `--prec fp32\|fp64` | `fp64` | 场变量精度（时间步进钟、边界位移与能量归约始终保持 `FP64`） |
-| `--assembly gather\|atomic` | `gather` | `gather` 为确定性 CSR 汇聚；`atomic` 为高吞吐原子散射 |
-| `--material elastic\|j2` | `elastic` | 线弹性或率无关等向/随动混合硬化 J2 弹塑性 |
-| `--sigy --etan --beta` | `2e7 3e9 0.5` | J2 初始屈服应力 (Pa)、单轴切线模量 (Pa)、等向硬化占比 `[0, 1]` |
-| `--profile monotonic\|cyclic` | `monotonic` | 单调五次平滑压缩或三段往复拉压加载 |
-| `--delta --ramp --tend` | `0.001 0.020 0.020` | 位移幅值 (m)、加载爬坡时长 (s)、计算终止物理时间 (s) |
-| `--dt --tssfac --cfl-every` | `0 0.8 1` | `--dt 0` 启用自动 CFL 步长控制，安全系数 `tssfac`，每 `K` 步更新 |
-| `--qm --q1 --q2 --damping` | `0.05 1.5 0.06 0` | 刚度沙漏系数、二次/线性体积粘性与质量比例阻尼 (1/s) |
-| `--save-ckpt --load-ckpt` | 空 | 保存终态或加载断点续算的二进制快照路径 |
-| `--csv --json --sample-every` | 空 | 输出采样时程表与终态统计摘要（所有物理量严格采用国际单位制 SI） |
+| `--backend cpu\|gpu` | `cpu` | 选择多线程纯 CPU 后端或全显存驻留 CUDA GPU 后端 |
+| `--threads N\|auto` | `1` | CPU 工作线程数（`0` 或 `auto` 自动使用全部硬件并发线程；`Gather` 跨线程严格 `0.0` bit-exact） |
+| `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联 `*INITIAL_STRESS_{SOLID,BEAM}` 初态） |
+| `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
+| `--vtk PATH.vtk` | 空 | 导出终态实体（`VTK_HEXAHEDRON`）与钢筋梁（`VTK_LINE`）非结构网格，严格固定 **`1×` 真实变形尺度** |
+| `--mesh s\|l\|custom` | `s` | 结构化直杆网格 `s` (`10×50×10`)、`l` (`50×250×50`) 或 `custom`（配合 `--nx --ny --nz`） |
+| `--prec fp32\|fp64` | `fp64` | 场变量精度（时间步进钟、位移边界插值与能量归约始终保持 `FP64`） |
+| `--assembly gather\|atomic` | `gather` | `gather` 为确定性 CSR 汇聚；`atomic` 为高吞吐无锁/设备原子散射 |
+| `--material elastic\|j2\|kc` | `elastic` | 线弹性、混合硬化 J2 弹塑性或 K&C `40.43 MPa` 三强度面损伤混凝土 + 压实 EOS |
+| `--voleps --mxeps --no-erosion` | `1.5 0.8 0` | K&C 混凝土对数体积应变、最大主应变侵蚀阈值与侵蚀开关 |
+| `--save-ckpt --load-ckpt` | 空 | 保存或冷启动恢复二进制快照（同时支持直杆与耦合结构/`--deck` 模型） |
+| `--save-dynain --load-dynain` | 空 | 导出或导入 K&C 混凝土 15 槽 `*INITIAL_STRESS_SOLID` ASCII 初态文件 |
+| `--csv --json --sample-every` | 空 | 输出采样时程 CSV 与完整运行统计 JSON（所有物理量严格采用国际单位制 SI） |
 
 ---
 
@@ -182,50 +204,52 @@ Windows 用户也可在仓库根目录直接双击或命令行运行 `check.cmd`
 
 ```text
 OpenExplicit/
-├── CMakeLists.txt              # 跨平台构建入口（自动探测 CUDA，支持纯 CPU 零依赖回退）
-├── check.cmd                   # Windows 一键编译与 CTest 验收脚本（自动适配 VS / CUDA / 纯 CPU）
-├── check.cu                    # CUDA 设备与核函数启动冒烟自检
+├── CMakeLists.txt                   # 跨平台构建入口（自动探测 CUDA / Threads / Python3，支持零依赖纯 CPU）
+├── check.cmd                        # Windows 一键编译与 CTest 验收脚本（自动适配 VS / CUDA / 纯 CPU）
+├── check.cu                         # CUDA 设备与核函数启动冒烟自检
+├── STRUCTURAL.md                    # 耦合结构求解器 C++ API、物理约定与 .k 卡片支持规范
 ├── apps/
-│   └── fhy_gpufem_bench.cpp    # openexplicit 命令行驱动与 CSV/JSON/断点调度入口
+│   └── fhy_gpufem_bench.cpp         # openexplicit 命令行驱动（直杆 / RC 柱 / .k 读取 / VTK / 断点调度）
 ├── src/
-│   ├── common/                 # CPU 与 CUDA 100% 共用的物理与数据结构头文件
-│   │   ├── types.hpp           # 基础向量类型、运行模式枚举与 openexplicit 命名空间
-│   │   ├── mesh.hpp            # 结构网格生成、边界掩码与 Node-to-Corner CSR 构建
-│   │   ├── solver_config.hpp   # 物理参数校验、五次加载曲线与双精度步进时钟
-│   │   ├── fields.hpp          # SoA 物理场布局（无塑性时零额外内存分配）
-│   │   ├── hex8.hpp            # 精确体积单点 Hex8 几何、应变率、沙漏控制与粘性
-│   │   ├── j2.hpp              # Jaumann 客观旋率与混合硬化 J2 径向返回本构
-│   │   └── checkpoint.hpp      # 带拓扑/参数哈希与 FNV-1a 校验尾的无损二进制快照
-│   ├── cpu/                    # 纯标准 C++17 显式时间步循环实现
-│   └── gpu/                    # 全显存驻留 CUDA 显式内核（Gather / Atomic 双路径）
-├── tests/                      # CTest 自动化物理与数值验收套件
-│   ├── test_hex8_unit.cpp      # 单单元体积、刚体平移旋转客观性、沙漏正交与大坐标平移不变性
-│   ├── test_m1_bar_5k.cpp      # M1 5,000 单元线弹性轴压精度与 CPU↔GPU 一致性测试
-│   ├── m2_material.hpp         # M2 J2 单轴/纯剪/包辛格往复与刚体旋转本构单测
-│   └── test_m2_j2_restart.cpp  # M2 5,000 单元弹塑性、断点逐比特全等与损坏拦截测试
-└── tools/                      # 独立验证辅助工具（生成可交叉核对的标准输入卡）
+│   ├── common/                      # CPU 与 CUDA 100% 共用的同源物理与数据结构头文件
+│   │   ├── types.hpp                # 基础向量运算与运行模式枚举 (namespace openexplicit = fhy)
+│   │   ├── mesh.hpp                 # X0+u 分离网格、静定边界与 Node-to-Corner CSR 构建
+│   │   ├── solver_config.hpp        # 物理参数校验、五次平滑加载与 FP64 步进时钟
+│   │   ├── hex8.hpp                 # 双线性面精确体积单点 Hex8、应变率、4 模态刚度沙漏与粘性
+│   │   ├── j2.hpp                   # Jaumann 客观旋率、纯旋率精确有限转动与混合硬化 J2 径向返回
+│   │   ├── kc_concrete.hpp          # K&C 三强度面混凝土损伤、Willam-Warnke、10 点压实 EOS 与侵蚀
+│   │   ├── dynain_io.hpp            # 15 槽 *INITIAL_STRESS_SOLID ASCII 初态场双向无损读写
+│   │   ├── beam_hl.hpp              # 6-DOF 4-IP 圆形截面 Hughes-Liu 抗弯钢筋梁与梁初态导入
+│   │   ├── cbis.hpp                 # 浸入式梁-固 (Beam-in-Solid) 动量耦合与宿主侵蚀自动解绑
+│   │   ├── rigid_contact.hpp        # 二维分桶 + 高度剔除 RZ 铰支刚板双向罚函数库仑摩擦接触
+│   │   ├── rc_column.hpp            # 参数化完好 / 预损 / 侧向爆坑钢筋混凝土柱模型生成器
+│   │   ├── checkpoint.hpp           # 连续体二进制无损快照 (64-bit FNV-1a 校验)
+│   │   └── structural_*.hpp         # 耦合结构模型、原子原语、分阶段核函数视图与耦合二进制快照
+│   ├── io/
+│   │   ├── k_reader.hpp             # 单遍流式自由/紧贴定宽 LS-DYNA .k + dynain 解析器
+│   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度 VTK 非结构网格导出器
+│   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
+│   └── gpu/                         # 全显存驻留 CUDA 显式求解器（直杆与耦合结构双引擎）
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 8项 / CUDA 9项)
+└── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
-    └── gen_m2_lsdyna_deck.py
+    ├── gen_m2_lsdyna_deck.py
+    └── gen_m3d_rc_column_deck.py
 ```
 
 ---
 
 ## 演进路线图（Roadmap）
 
-完整技术规划见 [ROADMAP.md](ROADMAP.md)：
+完整技术进展见 [ROADMAP.md](ROADMAP.md)：
 
 - [x] **M1 · 线弹性显式内核与双后端地基**：更新拉格朗日 Hex8、精确体积刚度沙漏、`X0 + u` 防单精度吃步、`CPU / CUDA` × `Gather / Atomic` 四方对账。
-- [x] **M2 · 非线性历史状态与无损断点续算**：混合硬化 J2 弹塑性（客观 Jaumann 率 + 背应力张量）、逐比特无损二进制 Checkpoint/Restart、准静态加载速率敏感性基准。
-- [ ] **M3 · 钢筋混凝土非线性损伤与耦合结构推覆**：
-  - **M3a**：三强度面混凝土损伤软化本构 + 多段压实状态方程（EOS）+ 侵蚀准则 + 外部初态场无缝接棒读取器。
-  - **M3b**：4 积分点 Hughes-Liu 抗弯钢筋梁单元 + 浸入式梁-固动量耦合（支持宿主混凝土侵蚀自动解绑）。
-  - **M3c**：刚性加载板铰支边界、网格分桶双向摩擦接触、重力与可控质量缩放。
-- [ ] **M4 · 通用网格生态与多核 CPU / 多卡扩展**：开放通用非结构网格读写（`.k` / `.inp` / VTK / HDF5 导出，严格 `1×` 真实变形尺度）与多线程 CPU 并行后端（OpenMP / C++ 线程池），让没有独立显卡的多核 CPU 机器同样吃满全部核心算力。
+- [x] **M2 · 非线性历史状态与无损断点续算**：混合硬化 J2 弹塑性、客观 Jaumann 率与背应力张量、逐比特无损二进制 Checkpoint/Restart。
+- [x] **M3 · 钢筋混凝土非线性损伤、梁固耦合与百万单元结构推覆**：K&C 三强度面混凝土 + 压实 EOS + 侵蚀 + 15 槽 `dynain`、6-DOF 4-IP Hughes-Liu 钢筋梁 + `CBIS` 浸入动量耦合、`RZ` 自由刚性加载板双向摩擦接触、三工况受损 RC 柱与 `120 万` 单元实产爆后桥墩 GPU 验证。
+- [x] **M4 · 开放网格生态与多核 CPU 算力普惠**：零依赖 `C++17` 多线程 CPU 后端（跨线程 `0.0` bit-exact）、单遍流式 `.k` / `dynain` 非结构网格读取器与严格 `1×` 真实变形尺度 VTK 场导出。
 
 ---
 
 ## 开源协议与参与贡献
 
-本项目采用 **[MIT License](LICENSE)** 开源——你可以自由地在个人电脑、实验室工作站、云服务器或商业项目中编译、修改和集成 OpenExplicit，无需担心任何软件许可证锁死你的算力。
-
-欢迎提交 Issue 或 Pull Request！在贡献新单元、新本构或硬件后端优化前，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 中的物理对标与跨后端一致性准则。
+本项目采用 **[MIT License](LICENSE)** 开源——你可以自由地在个人笔记本、实验室工作站、云服务器或商业工程项目中编译、修改和集成 OpenExplicit，无需担心任何软件许可证锁死你的算力。欢迎阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 并提交 Issue 或 Pull Request！

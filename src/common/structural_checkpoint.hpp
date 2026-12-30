@@ -28,6 +28,7 @@ std::uint64_t fingerprint(const StructuralModel<T>& m) {
         add(std::uint64_t(set->size()));
         for (const auto& bc : *set) {
             add(bc.node); add(bc.axis); field(bc.displacement);
+            if (bc.velocity) add(bc.velocity);
         }
     }
     field(m.damping_global); field(m.load_body_y);
@@ -38,6 +39,13 @@ std::uint64_t fingerprint(const StructuralModel<T>& m) {
         add(p.free_rz); add(p.sofscl); add(p.mu); add(p.vdc); add(p.nx); add(p.nz);
         field(m.plate_uy); field(m.plate_vy);
     }
+    // Tag optional histories separately. With none present the v1 input
+    // hash stays unchanged, including for legacy file-based imports.
+    static_assert(sizeof(State<T>) == 32*sizeof(T)+2*sizeof(double), "Padded solid history");
+    static_assert(sizeof(BeamState<T>) == 56*sizeof(T), "Padded beam history");
+    if (!m.initial_solid_data.empty()) { add('S'); field(m.initial_solid_data); }
+    if (!m.initial_solid_alive.empty()) { add('A'); field(m.initial_solid_alive); }
+    if (!m.initial_beam_data.empty()) { add('B'); field(m.initial_beam_data); }
     return h.value;
 }
 

@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <chrono>
 #include "structural_gpu.hpp"
 #include "common/structural_setup.hpp"
 
@@ -126,6 +127,8 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
     w.result.device_bytes = mem.bytes;
     if (initial) gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
     else cycle(gpu,v,true,false);
+    checked(cudaStreamSynchronize(0));
+    const auto start = std::chrono::steady_clock::now();
     // Do not transfer mesh fields, histories, forces or per-element minima
     // during integration. Only the clock and requested output leave a batch.
     while (!w.clock.step.finished(m.cfg)) {
@@ -141,6 +144,7 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
             w.collect();
         }
     }
+    w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     download_state(w.result,v);
     return w.finish();
 }

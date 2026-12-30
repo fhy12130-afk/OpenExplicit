@@ -1,4 +1,5 @@
 #include "explicit_hex8_cpu.hpp"
+#include "thread_pool.hpp"
 #include "common/fields.hpp"
 #include <chrono>
 
@@ -37,6 +38,9 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     }
     const double start_step = step.step;
     const auto a = state.host_fields(m,mass.data());
+    ThreadPool pool(cfg.threads);
+    using Length = std::conditional_t<Concrete,double,T>;
+    std::vector<Length> lengths(std::min(pool.num_threads(),ne));
 
     Result result;
     auto interval = Clock::now();
@@ -46,23 +50,26 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         if (!step.next(cfg)) throw std::runtime_error("Time step cannot advance");
         // The first kick uses zero initial internal force. Subsequent
         // kicks consume the forces from the preceding stress update.
-        for (int n = 0; n < nn; ++n) {
+        pool.parallel_for(nn,[&](int n, int) {
             const auto resistance = gather ? a.gather(n) : a.f.get(n);
             a.move(n, resistance, step, T(cfg.damping));
             if (!gather) a.f.set(n, {});
-        }
+        });
         const bool refresh = cfg.dt == 0 && --until_cfl == 0;
-        using Length = std::conditional_t<Concrete,double,T>;
-        Length min_length = std::numeric_limits<Length>::max();
-        for (int e = 0; e < ne; ++e) {
-            Vec<T> force[8];
-            const Length length = a.template evaluate<Plastic,Concrete>(e, mat, step.dt, force);
-            if (!(length > 0) || !std::isfinite(length))
-                throw std::runtime_error("Nonpositive or nonfinite element geometry");
-            if (refresh) min_length = std::min(min_length, length);
-            a.assemble(e,force,gather);
-        }
+        pool.parallel_chunks(ne,[&](int begin, int end, int tid) {
+            Length shortest = std::numeric_limits<Length>::max();
+            for (int e=begin; e<end; ++e) {
+                Vec<T> force[8];
+                const Length length = a.template evaluate<Plastic,Concrete>(e,mat,step.dt,force);
+                if (!(length > 0) || !std::isfinite(length))
+                    throw std::runtime_error("Nonpositive or nonfinite element geometry");
+                if (refresh) shortest = std::min(shortest,length);
+                a.assemble(e,force,gather);
+            }
+            if (refresh) lengths[tid] = shortest;
+        });
         if (refresh) {
+            const Length min_length = *std::min_element(lengths.begin(),lengths.end());
             // Once every element is deleted, keep the last finite step.
             if constexpr (Concrete) {
                 if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
@@ -73,6 +80,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         }
         if ((cfg.sample_every && --until_sample == 0) || step.finished(cfg)) {
             result.loop_seconds += std::chrono::duration<double>(Clock::now()-interval).count();
+            // Preserve summation order independently of the CPU thread count.
             std::conditional_t<Plastic,PlasticTotals,Totals> sum{};
             for (int n = 0; n < nn; ++n) sum.node(a,n,gather);
             for (int e = 0; e < ne; ++e) sum.element(a,e);

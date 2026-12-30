@@ -35,7 +35,9 @@ inline std::vector<Dofs> constraints(int count, int axes, const std::vector<unsi
         auto& f = out[d.node].curve[d.axis];
         if (f.begin!=f.end) throw std::invalid_argument("Duplicate prescribed motion");
         f = append(data,d.displacement);
-        out[d.node].mask |= 1<<d.axis;
+        const auto bit = static_cast<unsigned char>(1<<d.axis);
+        if (d.velocity) out[d.node].velocity |= bit;
+        out[d.node].mask |= bit;
     }
     return out;
 }
@@ -87,6 +89,17 @@ struct Workspace {
             throw std::length_error("Structural model exceeds CSR capacity");
         const int ns = mesh.node_count(), es = mesh.element_count();
         const int nb = int(m.beam_x.size()), eb = int(m.beams.size());
+        auto optional_size = [](const auto& v, int count) {
+            return v.empty() || v.size()==std::size_t(count);
+        };
+        if (!optional_size(m.initial_solid_data,es) || !optional_size(m.initial_solid_alive,es) ||
+            !optional_size(m.initial_beam_data,eb) || !optional_size(m.solid_part_id,es) ||
+            !optional_size(m.beam_part_id,eb))
+            throw std::invalid_argument("Incorrect element history or part ID count");
+        if ((!m.initial_stress_solid.empty() &&
+             (!m.initial_solid_data.empty() || !m.initial_solid_alive.empty())) ||
+            (!m.initial_stress_beam.empty() && !m.initial_beam_data.empty()))
+            throw std::invalid_argument("Conflicting file and in-memory initial histories");
         if (!(es || eb) || !(m.dt2ms<=0 && std::isfinite(m.dt2ms)) ||
             (m.cfg.assembly!=AssemblyMode::Gather && m.cfg.assembly!=AssemblyMode::Atomic) ||
             (m.cbis && (!es || !eb)) || (m.contact && !es) ||
@@ -122,6 +135,13 @@ struct Workspace {
             resize_state(s,m);
             s.setup_hash = fingerprint(m);
             s.step.stable_dt = DBL_MAX;
+            if (!m.initial_solid_data.empty()) s.solid_state = m.initial_solid_data;
+            if (!m.initial_solid_alive.empty()) {
+                for (auto flag : m.initial_solid_alive)
+                    if (flag>1) throw std::invalid_argument("Invalid initial deletion flag");
+                s.solid_alive = m.initial_solid_alive;
+            }
+            if (!m.initial_beam_data.empty()) s.beam_state = m.initial_beam_data;
         }
         auto check = [](const std::vector<Vec<T>>& v, int size) {
             if (!v.empty() && int(v.size())!=size)
@@ -168,8 +188,10 @@ struct Workspace {
                 for (std::size_t i=0; i<v.size(); ++i) {
                     for (int k=0; k<3; ++k) {
                         if (!(bc[i].mask & (1<<(offset+k)))) continue;
-                        (k==0 ? v[i].x : k==1 ? v[i].y : v[i].z) =
-                            T(bc[i].curve[offset+k].initial_rate(curves.data()));
+                        const auto f = bc[i].curve[offset+k];
+                        (k==0 ? v[i].x : k==1 ? v[i].y : v[i].z) = T(
+                            (bc[i].velocity & (1<<(offset+k))) ? f.value(curves.data(),0)
+                                                              : f.initial_rate(curves.data()));
                     }
                 }
             };
@@ -193,7 +215,9 @@ struct Workspace {
                   mat.cp>0 && std::isfinite(mat.cp)))
                 throw std::invalid_argument("Invalid solid element or material");
             if (!initial) {
-                if (m.cfg.material==MaterialModel::KCConcrete) s.solid_state[e].kc.V0 = g.volume;
+                auto& v0 = s.solid_state[e].kc.V0;
+                if ((m.cfg.material==MaterialModel::KCConcrete || !m.initial_solid_data.empty())
+                    && v0<=0) v0 = g.volume;
                 s.step.stable_dt = std::min(s.step.stable_dt,double(g.length)/mat.cp);
             }
         }
@@ -208,7 +232,9 @@ struct Workspace {
             if (!(beam_part[e]>0 && std::isfinite(beam_part[e])))
                 throw std::invalid_argument("Invalid beam mass");
             if (!initial) {
-                s.beam_state[e] = ref;
+                if (m.initial_beam_data.empty()) s.beam_state[e] = ref;
+                else if (!(s.beam_state[e].length>0 && std::isfinite(s.beam_state[e].length)))
+                    throw std::invalid_argument("Invalid initial beam length");
                 s.step.stable_dt = std::min(s.step.stable_dt,beam_dt(b.mat,ref.length));
             }
         }
@@ -296,6 +322,7 @@ struct Workspace {
     StructuralResult<T> finish() {
         auto& s = result.state;
         s.step = clock.step;
+        result.peak_normal_force = clock.peak_normal_force;
         auto mass = [&](const std::vector<T>& part, const std::vector<double>& scale) {
             for (std::size_t i=0; i<part.size(); ++i) {
                 result.physical_mass += part[i];

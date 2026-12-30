@@ -53,5 +53,5 @@ set "CMAKE_CUDA_ARGS=-DOPENEXPLICIT_ENABLE_CUDA=OFF"
 :run_cmake
 cmake -S . -B build %CMAKE_EXTRA% -DCMAKE_BUILD_TYPE=Release %CMAKE_CUDA_ARGS% || exit /b 1
 cmake --build build --config Release --parallel %OPENEXPLICIT_JOBS% || exit /b 1
-ctest --test-dir build -C Release --output-on-failure -V
+ctest --test-dir build -C Release --output-on-failure -V %OPENEXPLICIT_CTEST_ARGS%
 exit /b %errorlevel%

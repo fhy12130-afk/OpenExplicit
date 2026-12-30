@@ -39,7 +39,8 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
     Hash hash;
     hash.add(m.X0); hash.add(m.Y0); hash.add(m.Z0);
     hash.add(m.node_corner_ptr); hash.add(m.node_corner_idx);
-    for (auto v : {&m.load_x, &m.load_y, &m.load_z}) {
+    const std::vector<T>* const loads[] = {&m.load_x, &m.load_y, &m.load_z};
+    for (auto v : loads) {
         const std::uint64_t size = v->size();
         hash.add(&size,sizeof(size));
         hash.add(*v);
@@ -148,8 +149,9 @@ struct Checkpoint {
         if (!fresh && !(step.step > 0 && std::floor(step.step) == step.step && step.time > 0 &&
               step.dt > 0 && step.stable_dt > 0 && step.kick > 0 && until_cfl > 0))
             throw std::runtime_error("Invalid checkpoint clock");
-        for (double x : {step.step, step.time, step.dt, step.stable_dt, step.kick,
-                         step.prescribed_u, step.prescribed_v})
+        const double clock[] = {step.step, step.time, step.dt, step.stable_dt, step.kick,
+                                step.prescribed_u, step.prescribed_v};
+        for (double x : clock)
             if (!std::isfinite(x)) throw std::runtime_error("Nonfinite checkpoint clock");
     }
 

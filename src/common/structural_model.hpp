@@ -17,6 +17,7 @@ enum StructuralBC : unsigned char {
 struct PrescribedMotion {
     int node, axis; // 0,1,2 = x,y,z. For beams 3,4,5 prescribe rotations (rad).
     TimeCurve displacement;
+    bool velocity = false; // If set, the supplied ordinates are rates (VAD=0).
 };
 
 // Coordinates are in the same translated reference frame as Mesh::Y0.
@@ -43,6 +44,11 @@ struct StructuralModel {
     double dt2ms = 0;
     int beam_probe = 0;
     std::vector<double> section_y;
+    // Optional export metadata and cold-start histories in local element order.
+    std::vector<int> solid_part_id, beam_part_id;
+    std::vector<State<T>> initial_solid_data;
+    std::vector<unsigned char> initial_solid_alive;
+    std::vector<BeamState<T>> initial_beam_data;
 };
 
 template<class T>
@@ -78,6 +84,8 @@ struct StructuralResult {
     double physical_mass = 0, added_mass = 0;
     std::vector<T> solid_mass, beam_mass; // final effective lumped nodal masses
     std::size_t device_bytes = 0;
+    double loop_seconds = 0;
+    double peak_normal_force = 0; // over all cycles of this invocation
 };
 
 } // namespace fhy

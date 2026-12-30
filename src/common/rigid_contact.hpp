@@ -57,14 +57,10 @@ struct Quad {
 struct Range { int x0, x1, z0, z1; };
 struct Bucket {
     // Large overlaps fall back to exact search, never discard a candidate.
-    static constexpr int capacity = 12;
+    static constexpr int capacity = 64;
     int count, ids[capacity];
     FHY_HD void push(int q) {
-#if defined(__CUDA_ARCH__)
-        const int slot = atomicAdd(&count,1);
-#else
-        const int slot = count++;
-#endif
+        const int slot = structural_increment(&count);
         if (slot < capacity) ids[slot] = q;
     }
 };
@@ -144,14 +140,19 @@ struct ContactView {
         const contact_detail::Frame<T> f(plate->theta_z);
         const auto h = config.half;
         const auto first = local(quad[q].n[0],X,u,f);
-        T x0 = first.x, x1 = first.x, z0 = first.z, z1 = first.z;
+        T x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y, z0 = first.z, z1 = first.z;
         for (int a = 1; a < 4; ++a) {
             const auto p = local(quad[q].n[a],X,u,f);
             if (p.x < x0) x0=p.x;
             if (p.x > x1) x1=p.x;
+            if (p.y < y0) y0=p.y;
+            if (p.y > y1) y1=p.y;
             if (p.z < z0) z0=p.z;
             if (p.z > z1) z1=p.z;
         }
+        // Bilinear interpolation stays inside [y0, y1], so faces strictly
+        // below the bottom plane or above the top plane cannot penetrate.
+        if (!(y1 > -h.y && y0 <= h.y)) return;
         if (x0 < -h.x) x0 = -h.x;
         if (z0 < -h.z) z0 = -h.z;
         if (x1 > h.x) x1 = h.x;

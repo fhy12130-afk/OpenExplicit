@@ -1,6 +1,64 @@
-# M3b and M3c structural solver
+# OpenExplicit structural solver
 
-The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The existing command-line bar benchmark has its own solver interface.
+The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
+
+## M3d residual capacity
+
+The [RC column builder](src/common/rc_column.hpp) and [Python generator](tools/gen_m3d_rc_column_deck.py) share three default specimens. Run the same pushdown through the built-in model and the keyword reader with these commands.
+
+```sh
+./build/openexplicit --rc-column crater --threads 4 --csv native.csv --sample-every 1
+python3 tools/gen_m3d_rc_column_deck.py --preset crater --out rc_crater.k
+./build/openexplicit --deck rc_crater.k --threads 4 --csv deck.csv --sample-every 1 --vtk crater.vtk
+```
+
+The default 160 × 480 × 160 mm column has a fixed base, 40 mm concrete cubes, four 16 mm longitudinal bars and five 8 mm hoops. The 6.28 kg loading plate travels 4 mm in 15 ms along a quintic smooth step tabulated at 101 points. The first 0.5 mm closes the initial gap. The plate can rotate about Z. Negative rotation moves the +X edge down. In the C++ API, pass an [`RCColumnSpec`](src/common/rc_column.hpp) to `make_rc_column<double>(RCDamagePreset::Crater, spec)` to change the mesh, cage cover, hoop spacing in layers, stroke, timing, clearance or initial damage.
+
+| Preset | Concrete on the +X side | Peak normal reaction (kN) | Final RZ (rad) | Final steel share at mid-height |
+|---|---|---:|---:|---:|
+| `intact` | 192 intact elements in all | 1652.75 | ≈ 0 | 25.31% |
+| `pre_damaged` | 48 of 192 cells start at λ = 0.00035 between Y = 120 and 360 mm | 1536.41 | −0.002733 | 28.78% |
+| `crater` | 32 cells removed between Y = 160 and 320 mm, leaving 160 | 856.98 | −0.011158 | 48.96% |
+
+These are OpenExplicit CPU FP64 verification results. All 68 beams remain present in each specimen. CBIS points in the crater have no host. Steel share is the rebar axial force divided by the sum of both compressive forces at Y = 240 mm. The solver tracks the peak over every cycle in the current invocation, independently of the CSV interval. For a split run, take the larger peak from the two invocations.
+
+For an independent R12 comparison, run `lsdyna_mpp_sp_msmpi.exe i=rc_crater.k` in a separate directory. The generated deck requests RCFORC, SPCFORC, RBDOUT and SECFORC at 10 µs intervals. Section IDs 101–103 report concrete and 201–203 reinforcement at Y = 120, 240 and 360 mm. Align the output times and force signs before comparing peaks. The tests compare OpenExplicit's generated-deck and built-in paths. An external R12 run remains unverified.
+
+Two details matter when importing other decks.
+
+- The generated plate fixes X and Z with `CON1=6` and uses `CON2=0` with explicit zero motions for RX and RY. The reader follows the supplied deck convention that `CON2=0…3` leaves RZ free and `4…7` locks RZ. [R12 Vol. II, p. 2-206](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=272) defines 3 as a Z lock and 4 as an X/Y lock. Check these two values when transferring a plate.
+- The generator places `VOLEPS` in field 6 of the first `*MAT_ADD_EROSION` card, following [R12 Vol. II, p. 2-67](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=133). The reader also accepts field 5 when field 6 is absent or zero. R12 uses field 5 for effective strain, so check decks using that criterion.
+
+## M4 execution and file formats
+
+`--threads 1` is the default. Use a positive count, `0` or `auto` to select the CPU pool size. The latter two use hardware concurrency with a minimum of one thread. Both the bar solver and the coupled solver keep the Gather reduction order fixed. Atomic scatter can change the low bits of a sum. The thread count is independent of checkpoint compatibility.
+
+```sh
+./build/openexplicit --deck rc_crater.k --steps 4500 --threads 1 --save-ckpt split.bin
+./build/openexplicit --deck rc_crater.k --load-ckpt split.bin --threads 4 --json final.json --vtk final.vtk
+```
+
+[load_k_deck](src/io/k_reader.hpp) reads a single file in SI units. The supported subset covers Hex8 solids with a common elastic, J2 or K&C material, circular two-node beams with per-part material and diameter, and a single rigid plate. Deformable parts can have distinct IDs. A third beam node supplies a director. The built-in contact and beam-in-solid models act on the whole corresponding domain. Part and beam sets do not restrict those interactions. Use tabulated `*DEFINE_CURVE` data. Includes, curve expressions and general LS-DYNA options are outside this subset. Unrecognized keywords are skipped.
+
+The reader accepts comma-separated and fixed-width cards, delayed references and noncontiguous external IDs. Supply topology and materials alongside any `*INITIAL_STRESS_SOLID` or `*INITIAL_STRESS_BEAM` records. Omitted records start unstressed. In-memory histories are indexed in deformable element order and participate in the checkpoint fingerprint. The separate file-based history API below still expects complete records.
+
+```cpp
+#include "io/k_reader.hpp"
+#include "io/vtk_writer.hpp"
+#include "cpu/structural_cpu.hpp"
+
+void run_deck(const std::string& path) {
+    fhy::DeckInfo info;
+    auto model = fhy::load_k_deck<double>(path, &info);
+    model.cfg.threads = 4;
+    auto result = fhy::solve_structural_cpu(model);
+    fhy::write_vtk_unstructured("final.vtk", model, result.state);
+}
+```
+
+The [VTK writer](src/io/vtk_writer.hpp) exports the deformable grid in legacy ASCII format. Points already include the reference translation and physical displacement. Applying a second warp by the displacement vector would double the displacement. Hexahedra precede beam lines. Dead cells retain their connectivity with `alive=0` and zero pressure and von Mises stress. The damage scalar stores K&C delta, J2 equivalent plastic strain or the maximum beam fiber plastic strain. The bar overload takes a mesh, configuration and checkpoint.
+
+The CSV and JSON mid-section values use the middle entry of the sorted, deduplicated section list (upper middle for even counts). Without section planes they are zero. The terminal table uses mm and kN, and machine-readable files use SI units. Loop timing excludes setup and final state export. Elapsed wall time includes parsing, checkpoint I/O and VTK output through the start of reporting.
 
 ## Coupled example
 

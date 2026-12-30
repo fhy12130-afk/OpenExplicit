@@ -35,6 +35,7 @@ struct SolverConfig : SolverInputs {
     KCParams kc{};
     double voleps = 1.50, mxeps = 0.80;
     bool enable_erosion = true;
+    int threads = 1; // Execution only. Zero selects hardware concurrency.
 
     void validate() const {
         if (material == MaterialModel::KCConcrete) {
@@ -42,8 +43,10 @@ struct SolverConfig : SolverInputs {
             if (!(voleps > 0 && mxeps > 0 && std::isfinite(voleps) && std::isfinite(mxeps)))
                 throw std::invalid_argument("K&C requires positive finite erosion thresholds");
         }
-        for (double value : {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
-                             tssfac, dt, steps, tend}) {
+        if (threads < 0) throw std::invalid_argument("Negative CPU thread count");
+        const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
+                                 tssfac, dt, steps, tend};
+        for (double value : inputs) {
             if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite input");
         }
         if (young <= 0 || poisson <= -1 || poisson >= 0.5 || rho <= 0 ||

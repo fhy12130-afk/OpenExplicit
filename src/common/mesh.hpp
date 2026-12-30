@@ -34,6 +34,29 @@ struct Mesh {
     int node_count() const { return int(X0.size()); }
     int element_count() const { return int(nodes.size()/8); }
 
+    // Invert corner-major connectivity in element order. The per-node
+    // order also fixes the floating-point reduction order in Gather.
+    void build_adjacency() {
+        constexpr auto limit = std::numeric_limits<int>::max();
+        if (X0.size()>=limit || nodes.size()>limit || nodes.size()%8)
+            throw std::invalid_argument("Invalid Hex8 connectivity size");
+        const int nn=node_count(), ne=element_count();
+        node_corner_ptr.assign(X0.size()+1,0);
+        for (int n : nodes) {
+            if (n<0 || n>=nn) throw std::invalid_argument("Invalid Hex8 node index");
+            ++node_corner_ptr[n+1];
+        }
+        for (int n=0; n<nn; ++n) node_corner_ptr[n+1] += node_corner_ptr[n];
+        auto cursor = node_corner_ptr;
+        node_corner_idx.resize(nodes.size());
+        for (int e=0; e<ne; ++e) {
+            for (int a=0; a<8; ++a) {
+                const int slot = a*ne+e;
+                node_corner_idx[cursor[nodes[slot]]++] = slot;
+            }
+        }
+    }
+
     void validate() const {
         const auto nn = X0.size();
         if (!nn || Y0.size() != nn || Z0.size() != nn || bc.size() != nn ||
@@ -61,8 +84,6 @@ Mesh<T> make_bar(const Grid& grid) {
     m.X0.resize(nn); m.Y0.resize(nn); m.Z0.resize(nn);
     m.bc.resize(nn);
     m.nodes.resize(8*ne);
-    m.node_corner_ptr.resize(nn+1);
-    m.node_corner_idx.resize(8*ne);
 
     // Odd subdivisions use the lower of the two nearest grid lines.
     const int cx = nx/2, cy = ny/2, cz = nz/2;
@@ -93,19 +114,11 @@ Mesh<T> make_bar(const Grid& grid) {
                 for (int a = 0; a < 8; ++a) {
                     const int n = id(i,j,k) + offset[a];
                     m.nodes[a*ne + e] = n;
-                    ++m.node_corner_ptr[n+1];
                 }
             }
         }
     }
-    for (int n = 0; n < nn; ++n) m.node_corner_ptr[n+1] += m.node_corner_ptr[n];
-    auto cursor = m.node_corner_ptr;
-    for (int e = 0; e < ne; ++e) {
-        for (int a = 0; a < 8; ++a) {
-            const int slot = a*ne + e;
-            m.node_corner_idx[cursor[m.nodes[slot]]++] = slot;
-        }
-    }
+    m.build_adjacency();
     return m;
 }
 

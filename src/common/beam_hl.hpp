@@ -310,6 +310,27 @@ bool read_axes(BeamState<T>& s, const double* ax) {
     return false;
 }
 
+// Shared by the standalone dynain overlay and the streaming keyword reader.
+// The caller supplies the reference frame reconstructed from the element chord.
+template<class T>
+const char* import_state(BeamState<T>& s, const double* data) {
+    if (!beam_detail::read_axes(s,data+48)) return "Invalid beam end directors";
+    const auto& q = s.frame;
+    for (int k = 0; k < 4; ++k) {
+        const auto v = data+12*k;
+        if (v[6] < 0) return "Negative effective plastic strain";
+        T sigma[] = {T(v[0]),T(v[1]),T(v[2]),T(v[3]),T(v[4]),T(v[5])};
+        T alpha[] = {T(v[7]),T(v[8]),T(-v[7]-v[8]),T(v[9]),T(v[10]),T(v[11])};
+        rotate_tensor(sigma,q.x,q.y,q.z);
+        rotate_tensor(alpha,q.x,q.y,q.z);
+        for (int j = 0; j < 6; ++j)
+            if (!std::isfinite(sigma[j]) || !std::isfinite(alpha[j]) || !std::isfinite(T(v[6])))
+                return "Beam state exceeds selected precision";
+        s.fiber[k] = {{sigma[0],sigma[3],sigma[5]},{alpha[0],alpha[3],alpha[5]},T(v[6])};
+    }
+    return nullptr;
+}
+
 } // namespace beam_detail
 
 // Import a complete beam set from a mixed dynain. Coordinates in beam_x
@@ -365,27 +386,15 @@ void apply_dynain_beam_state(std::vector<BeamState<T>>& state,
             used = 0;
             continue;
         }
-        const int n = beam_detail::card(line,data+used,12-used%12,false);
+        // Continuous 5F16 rows may straddle two 12-value fiber records.
+        const int n = beam_detail::card(line,data+used,60-used,false);
         if (n < 1) throw invalid("Invalid beam field count or number");
         used += n;
         if (used != 60) continue;
         const auto& b = beams[e];
         auto& s = next[e];
         s = make_beam_state(b,beam_x.at(b.b)-beam_x.at(b.a));
-        if (!beam_detail::read_axes(s,data+48)) throw invalid("Invalid beam end directors");
-        const auto& q = s.frame;
-        for (int k = 0; k < 4; ++k) {
-            const auto v = data+12*k;
-            if (v[6] < 0) throw invalid("Negative effective plastic strain");
-            T sigma[] = {T(v[0]),T(v[1]),T(v[2]),T(v[3]),T(v[4]),T(v[5])};
-            T alpha[] = {T(v[7]),T(v[8]),T(-v[7]-v[8]),T(v[9]),T(v[10]),T(v[11])};
-            rotate_tensor(sigma,q.x,q.y,q.z);
-            rotate_tensor(alpha,q.x,q.y,q.z);
-            for (int j = 0; j < 6; ++j)
-                if (!std::isfinite(sigma[j]) || !std::isfinite(alpha[j]) || !std::isfinite(T(v[6])))
-                    throw invalid("Beam state exceeds selected precision");
-            s.fiber[k] = {{sigma[0],sigma[3],sigma[5]},{alpha[0],alpha[3],alpha[5]},T(v[6])};
-        }
+        if (const auto* error = beam_detail::import_state(s,data)) throw invalid(error);
         e = -1;
     }
     if (in.bad() || e >= 0 || !pending.empty()) throw invalid("Incomplete *INITIAL_STRESS_BEAM");

@@ -44,7 +44,7 @@ struct Curve {
 };
 
 struct Dofs {
-    unsigned char mask = 0;
+    unsigned char mask = 0, velocity = 0;
     Curve curve[6]{};
 };
 
@@ -56,6 +56,7 @@ struct Control {
     Step step{};
     Kick first{}, second{};
     double start = 0;
+    double peak_normal_force = 0;
     int active = 1, failed = 0, slot = -1, count = 0;
 };
 
@@ -84,7 +85,8 @@ struct Nodes {
             // The supplied reference coordinates define the initial zero.
             // A nonzero displacement at t=0 is imposed in the first drift.
             const double previous = c.start==0 ? 0 : f.value(p,c.start);
-            const T speed = T((f.value(p,c.step.time)-previous)/c.step.dt);
+            const T speed = T(((bc[i].velocity & (1 << (offset+k)))
+                ? f.integral(p,c.start,c.step.time) : f.value(p,c.step.time)-previous)/c.step.dt);
             (k==0 ? vel.x : k==1 ? vel.y : vel.z) = speed;
         }
     }
@@ -93,7 +95,9 @@ struct Nodes {
         auto disp = u[i]+v[i]*T(c.step.dt);
         for (int k=0; k<3; ++k) {
             if (!(bc[i].mask & (1 << k))) continue;
-            (k==0 ? disp.x : k==1 ? disp.y : disp.z) = T(bc[i].curve[k].value(p,c.step.time));
+            const Curve f = bc[i].curve[k];
+            (k==0 ? disp.x : k==1 ? disp.y : disp.z) = T((bc[i].velocity & (1<<k))
+                ? f.integral(p,0,c.step.time) : f.value(p,c.step.time));
         }
         u[i] = disp;
     }
@@ -385,6 +389,8 @@ struct View {
                 contact.sum_hits(i);
             } else if constexpr (P==Phase::PlateResult) {
                 contact.finish_resultant();
+                const double fn = contact.plate->normal_force;
+                if (clock->step.step>0 && fn>clock->peak_normal_force) clock->peak_normal_force = fn;
             } else if constexpr (P==Phase::Record) {
                 record(i);
             }
