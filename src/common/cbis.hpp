@@ -5,7 +5,8 @@
 #include "structural_atomic.hpp"
 #include <array>
 #include <cfloat>
-#include <map>
+#include <cstdint>
+#include <unordered_map>
 
 namespace fhy {
 
