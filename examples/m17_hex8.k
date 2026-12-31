@@ -1,0 +1,19 @@
+*KEYWORD
+*TITLE
+M17 explicit steel cantilever under a ramped 18 kN tip load (SI)
+*INCLUDE
+m12_cantilever.inc
+*CONTROL_TIMESTEP
+2.5e-6
+*CONTROL_TERMINATION
+.002
+*DEFINE_CURVE
+1
+0,0
+.001,1
+.002,1
+*LOAD_NODE_SET
+2,3,1,-2000
+*DATABASE_BINARY_D3PLOT
+.00025
+*END

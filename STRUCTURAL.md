@@ -1,8 +1,8 @@
 # OpenExplicit structural solver
 
-The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
+The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit Hex8 subset](#m17-apple-silicon-metal). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
-## v2.0.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.1.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -477,7 +477,7 @@ NSBS, CNSTN, FORM, DTEXP, KFAIL, KCYCLE, TDYBUR, IRATE, EIGMTH, SHFSCL and BCKMT
 * [Assembly](src/implicit/tangent_assembly.hpp) uses the common constitutive return maps and midpoint spatial gradients. The force integrates the trial Cauchy stress on the current geometry. Hex8 form 2 uses eight deviatoric points with center dilatation on both sides of the stiffness operator. Form 1 includes the projected stiffness hourglass modes. Tet4 form 13 projects dilatation in separate material patches. The solid J2 tangent differentiates radial return at the evaluated rate factor and the active hardening slope. The K&C post-peak envelope and irreversible CSCM tensile/compressive damage scale the elastic tangent. A small positive floor applies to retained material. Eroded elements supply no stiffness.
 * Shell and beam forces use the shared element operators. Yielding fibers and shell layers use local directional differences. CBIS uses a penalty based on reinforcement stiffness. Contact uses a symmetric active normal tangent with frozen projection and normal, including tied directions for tied contacts. The method omits a full friction and follower-load Jacobian. Check equilibrium and step sensitivity when contact sets or damage change rapidly.
 * [Newton and BFGS](src/implicit/nonlinear_implicit.hpp) evaluate each trial from the last converged histories. BFGS applies inverse secant updates with a backtracking line search. Convergence checks use displacement correction divided by displacement, absolute incremental residual work divided by initial work, and residual force divided by the maximum of applied force norm, resisting force norm and one. HHT uses the weighted end and start net forces with mass damping. The effective tangent is `(1+α)(K + γC/(βΔt)) + M/(βΔt²)`. Lumped mass is the default. The API can select `consistent_mass=true`.
-* The default linear solver uses sparse symmetric LDLᵀ with minimum-degree ordering, symbolic reach and small-pivot perturbation plus refinement. Above 18,000 free DOFs, translational systems use PCG with block Jacobi and a two-level unsmoothed aggregation correction. Automatic selection returns to LDLᵀ on detected nonpositive curvature. `--implicit-solver ldl|pcg` overrides equilibrium solves. Shifted and buckling factorizations always use LDLᵀ. With `--backend gpu` the PCG matrix stays on the device in CSR or 3×3 BSR form. CUDA computes the matrix product and curvature reduction. Assembly, vector updates, preconditioning, direct solves and eigenanalysis run on the host.
+* The default linear solver uses sparse symmetric LDLᵀ with minimum-degree ordering, symbolic reach and small-pivot perturbation plus refinement. Above 18,000 free DOFs, translational systems use PCG with block Jacobi and a two-level unsmoothed aggregation correction. Automatic selection returns to LDLᵀ on detected nonpositive curvature. `--implicit-solver ldl|pcg` overrides equilibrium solves. Shifted and buckling factorizations always use LDLᵀ. With `--backend cuda` the PCG matrix stays on the device in CSR or 3×3 BSR form. CUDA computes the matrix product and curvature reduction. Assembly, vector updates, preconditioning, direct solves and eigenanalysis run on the host.
 * [Block shift-invert Lanczos](src/implicit/eigen_solver.hpp) uses repeated orthogonalization, a small symmetric Ritz solve and thick restarts. Vibration uses `(K−σM)⁻¹M` and unit modal mass. Translation and rotation participation factors are `φᵀ M R`, with rotations about the deck origin. Their squares give effective masses. Buckling solves a linear reference step and then uses `K⁻¹(−Kg)` in the elastic energy inner product. Modes have unit elastic norm and positive load factors.
 
 ### Files, restart and residual modes
@@ -1184,15 +1184,15 @@ ctest --test-dir portable -C Release -R test_m16_hardware_plugin --output-on-fai
 ./portable/openexplicit --peek-lines examples/m9_impact.k:42:2
 ```
 
-Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. With no toolkit, the same dynamic configuration produces a CPU CLI that can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. With Python available the CTest inventory is 20 CPU tests, plus `cuda_smoke` on CUDA builds. Run the entire CUDA suite only with a usable device.
+Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. Without the toolkit, dynamic builds for Linux and Windows can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. CTest registers 20 base tests, plus `cuda_smoke` on CUDA builds or `test_m17_metal_gpu` on Metal builds. Run the entire CUDA suite only with a usable device.
 
 ### Loader and inventory
 
 The [loader](src/gpu/cuda_plugin_loader.cpp) probes the system NVIDIA driver and initializes the driver API before opening a module. Linux looks for `libcuda.so.1` and a sibling `libopenexplicit_cuda.so`. Windows uses the system `nvcuda.dll` and sibling `openexplicit_cuda.dll`. macOS reports no CUDA backend. Set `OPENEXPLICIT_CUDA_PLUGIN_PATH` to the exact trusted module or its directory to override the sibling lookup. An invalid override suppresses the sibling lookup. A CPU solve needs no driver probe.
 
-The portable executable links only the host solver and platform loader. The shared module links the CUDA runtime statically. The [C ABI table](src/gpu/cuda_plugin_api.hpp) returned by `openexplicit_cuda_api` contains a version, inventory function, FP32 and FP64 bar and structural entry points and implicit GPU operations. The loader checks the version and every function slot. Solver inputs and results are opaque C++ objects. **Distribute the CLI and plugin from the same build** with matching layouts, compiler, STL and runtime. Solver exceptions become bounded error strings at the module boundary.
+The portable executable has no direct CUDA library dependency. The shared module links the CUDA runtime statically. The [C ABI table](src/gpu/cuda_plugin_api.hpp) returned by `openexplicit_cuda_api` contains a version, inventory function, FP32 and FP64 bar and structural entry points and implicit GPU operations. The loader checks the version and every function slot. Solver inputs and results are opaque C++ objects. **Distribute the CLI and plugin from the same build** with matching layouts, compiler, STL and runtime. Solver exceptions become bounded error strings at the module boundary.
 
-A missing driver, unusable device, absent module or invalid table makes a dynamic `--backend gpu` request select CPU before the solve starts. A warning goes to stderr. An explicit thread count is retained, otherwise the pool uses hardware concurrency. The run summary records the actual backend. Errors during an active GPU solve propagate to the caller. Retrying a partially written run automatically could duplicate output.
+Without a usable CUDA or Metal device, the dynamic build falls back to CPU for `--backend gpu` before the solve starts. A warning goes to stderr. An explicit thread count is retained, otherwise the pool uses hardware concurrency. The run summary records the actual backend. Errors during an active GPU solve propagate to the caller. Retrying a partially written run automatically could duplicate output.
 
 | Hardware JSON field | Interpretation |
 |---|---|
@@ -1200,8 +1200,10 @@ A missing driver, unusable device, absent module or invalid table makes a dynami
 | `ram_total_mb`, `ram_available_mb` | Physical memory and estimated available memory in MiB. macOS uses free plus inactive pages. |
 | `cuda_driver_available` | Driver library opened. Driver initialization and device enumeration may still fail. |
 | `cuda_plugin_loaded` | A valid dynamic module reported a usable device. Always false with static linkage. |
-| `cuda_available` | This build has a usable GPU backend. Desktop uses this flag to enable GPU execution. |
-| `gpus` | Array of `index`, `name`, `vram_total_mb`, `vram_free_mb` and `compute_cap` (e.g. `"8.9"`). The driver can enumerate hardware even without the plugin. Free capacity may be zero when a device context cannot be queried. |
+| `cuda_available` | The solver can use CUDA. The driver may enumerate hardware even without the plugin. |
+| `metal_available` | The solver found a supported Apple GPU with unified memory. |
+| `gpus` | Combined device list. Each entry has `backend`, `index`, `name` and `vram_total_mb`. CUDA entries retain `vram_free_mb` and `compute_cap`. Free capacity may be zero when a device context cannot be queried. |
+| `metal_gpus` | The same Metal entries as in `gpus`, including `"backend":"metal"`, `unified_memory` and `max_threads_per_group`. On Metal, `vram_total_mb` is the recommended working set in MiB. The GPU shares physical RAM with the CPU. |
 
 The [M16 CLI test](tests/test_m16_hardware_plugin.cpp) exercises missing-plugin fallback and checks numerical agreement on a GPU-equipped dynamic build. On Linux, `python3 tests/m16_mock_loader.py portable/openexplicit` also checks discovery order, missing symbols and ABI mismatch using test libraries in a temporary directory. The fixtures exercise dispatch only.
 
@@ -1220,3 +1222,57 @@ A MirrorFull-sized planning case with 1,200,000 nodes, 1,200,000 solids and 17,7
 For a blocker pass its reported `file` and one-based physical `line` to `--peek-lines FILE:LINE[:RADIUS]`. It reads the original include before parameter replacement, preserving indentation and blank lines. The default radius is 3, and 0 returns just the selected line. The response contains `file`, `line`, `start_line` and `lines` with `num`, `text` and `highlight`. Missing files and invalid lines return 1.
 
 See the [desktop guide](desktop/README.md) for process isolation, live controls, the 1× preview, restart handoff and SSH output retrieval.
+
+## M17 Apple Silicon Metal
+
+On macOS, CMake enables `OPENEXPLICIT_ENABLE_METAL` by default. The [Objective-C++ implementation](src/gpu/metal_backend.mm) links the system Metal and Foundation frameworks. The first solve compiles the [embedded MSL kernels](src/gpu/metal_kernels.hpp) through `newLibraryWithSource`. No separate GPU SDK, driver installation or offline shader build is required. Other platforms and builds with `-DOPENEXPLICIT_ENABLE_METAL=OFF` omit the Metal target.
+
+```sh
+cmake -S . -B build_metal -DCMAKE_BUILD_TYPE=Release
+cmake --build build_metal --target test_m17_metal_gpu --parallel 4
+./build_metal/openexplicit --backend metal --detect-hardware --json
+./build_metal/openexplicit --backend metal --prec fp32 --mesh s --material j2 \
+  --delta 0.002 --ramp 0.020 --tend 0.010 --save-ckpt j2.bin
+./build_metal/openexplicit --backend cpu --prec fp32 --mesh s --material j2 \
+  --delta 0.002 --ramp 0.020 --tend 0.020 --load-ckpt j2.bin --vtu j2.vtu
+OPENEXPLICIT_REQUIRE_METAL=1 ./build_metal/test_m17_metal_gpu
+```
+
+The [M17 cantilever](examples/m17_hex8.k) uses 40 eight-point Hex8 elements and a transverse nodal load. Keep the included `m12_cantilever.inc` beside it when opening the deck in Desktop.
+
+### Selecting a backend
+
+| `--backend` | Selection |
+|---|---|
+| `cpu` | Default. CPU and CUDA both default to FP64 and accept FP32. |
+| `cuda` | Require a usable CUDA backend. |
+| `metal` | Require Apple Metal and a supported model. Omitted precision selects FP32. An explicit FP64 request fails. |
+| `gpu` | Prefer usable CUDA, then Metal. With only Metal available, explicit FP64 fails. The portable build retains CPU fallback for unavailable hardware or unsupported model features. |
+| `auto` | Try CUDA and then Metal. Fall back to multi-thread CPU for missing hardware, unsupported Metal models or FP64 on a Metal-only system. CPU fallback retains explicit precision and thread settings. With neither specified, it selects FP64 and all logical CPUs. |
+
+### Model limits and numerical behavior
+
+The [C++17 API](src/gpu/metal_backend.hpp) exposes `probe_metal_gpus()`, `metal_gpu_available()`, `solve_metal_bar_fp32` and `solve_metal_structural_fp32`. Call `metal_supports_structural(model, &reason)` on the assembled model to check compatibility. General `--check-deck` success alone cannot establish backend support.
+
+- Explicit Hex8 solids support reduced integration with stiffness hourglass control (`ELFORM=1`, `IHQ=4`) and eight-point integration (`ELFORM=2`). Materials include elastic `MAT_001`, J2 `MAT_003` and `MAT_024` with piecewise and rate options, and K&C `MAT_072R3`. J2 failure strain, native K&C erosion and `MAT_ADD_EROSION` are supported, including partial failure at individual integration points.
+- Supported inputs include SPCs, prescribed motion, nodal and body loads, and global damping. Metal rejects non-Hex8 elements, point masses, rigid bodies, contact, CBIS, segment pressure, blast, non-reflecting boundaries, extended material histories, implicit and modal analysis, and multiphysics. This excludes the built-in RC column presets.
+- `MTLResourceStorageModeShared` buffers hold nodal and element fields and histories. Gather uses a fixed CSR corner order. Atomic uses a compare-and-swap loop for FP32 force additions and can vary in the last bits. Command batches run up to 64 steps, limited by CFL updates, sampling and outputs.
+- The host advances the clock in FP64. GPU fields use FP32 with compensated energy accumulation. Reference coordinates and displacements stay separate. The output writer forms `X0 + u` once at physical scale.
+- CPU and Metal use the same FP32 checkpoint format. Keep the mesh and physical inputs unchanged and raise the cumulative step or time target. Split at a step boundary for direct comparisons. Clipping a step at an intermediate end time can change the subsequent grid. The existing `--ipc-jsonl`, `--control-file`, VTU/PVD, d3plot and binout paths use the common output interfaces.
+
+### Verification
+
+[The M17 test](tests/test_m17_metal_gpu.cpp) checks the CLI inventory and unsupported-model diagnostics. On a live GPU it compares elastic and J2 bars against CPU FP32 at a relative tolerance of `1e-4`, exercises translation and checkpoint restart, and checks K&C compression through softening at `1e-3`. The benchmark reports wall time and `ns/zone-cycle` for 100,000 Hex8 elements over 500 steps, comparing Gather and Atomic on Metal and multi-thread CPU.
+
+When no device is visible, the test prints `METAL_DEVICE_UNAVAILABLE_SKIP`. The test runs the embedded shader bodies with a serial AppleClang harness. It also uses `xcrun metal` if installed. Otherwise it checks pointer address spaces and atomic signatures through AppleClang’s OpenCL C++ frontend. The host checks cannot establish native Metal compilation, GPU numerical agreement or throughput. Set `OPENEXPLICIT_REQUIRE_METAL=1` for hardware acceptance so a missing device fails the test.
+
+**Apple M5 live hardware measurements** (`OPENEXPLICIT_REQUIRE_METAL=1`, 10-core Apple M5, 16 GB unified memory, `12,124 MiB` recommended Metal working set, `100,000` Hex8 × `500` steps = `50,000,000` zone-cycles, `FP32`, solver wall time including setup):
+
+| Case | 10-Thread CPU wall / ns·zc⁻¹ | Apple M5 Metal wall / ns·zc⁻¹ | Speedup |
+|---|---:|---:|---:|
+| Elastic · Gather | `1.585 s` / `31.70 ns` | `0.358 s` / `7.15 ns` | `4.43×` |
+| Elastic · Atomic | `1.663 s` / `33.27 ns` | `0.324 s` / `6.47 ns` | `5.14×` |
+| J2 Plasticity · Gather | `1.748 s` / `34.97 ns` | `0.399 s` / `7.97 ns` | `4.39×` |
+| J2 Plasticity · Atomic | `1.841 s` / `36.82 ns` | `0.366 s` / `7.32 ns` | `5.03×` |
+
+All live accuracy checks pass on Apple M5: M1 Elastic Gather (`+3 m` and `+100 m` exact checkpoint byte identity), M2 mixed-hardening J2 (`< 1e-4` full stress/epsp/backstress L2 error; bit-identical Metal→Metal restart; seamless Metal↔CPU FP32 exchange), M3a K&C concrete softening (`< 1e-3`), and mixed `ELFORM=1/2` + `NUMFIP` partial deletion structural decks.

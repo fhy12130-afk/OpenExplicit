@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.1.0] - 2027-01-01
+
+### Added
+
+- [M17](STRUCTURAL.md#m17-apple-silicon-metal) adds a native macOS Metal backend for FP32 explicit Hex8 bars and solid decks. It supports reduced and full integration, elastic, mixed-hardening J2 and K&C materials, Gather and Atomic assembly, and FP32 checkpoint exchange with CPU.
+- Hardware inventory includes Metal devices and their recommended working sets. [Desktop](desktop/README.md) selects Apple GPU with FP32 locked.
+- [Metal tests](tests/test_m17_metal_gpu.cpp) cover backend selection, unsupported decks, numerical comparisons, restart and a 100,000-element benchmark. Set `OPENEXPLICIT_REQUIRE_METAL=1` to require a live GPU.
+- Verified on real **Apple M5** hardware (`OPENEXPLICIT_REQUIRE_METAL=1`, `12,124 MiB` recommended Metal working set): `100,000` Hex8 × `500` steps (`FP32`, wall time including setup) achieves **`6.47 ns/zone-cycle`** (`5.14×` vs 10-thread Apple M5 CPU `33.27 ns/zone-cycle`) for Elastic Atomic and **`7.32 ns/zone-cycle`** (`5.03×` vs `36.82 ns/zone-cycle`) for J2 Plasticity Atomic, with bit-identical `+3 m`/`+100 m` Gather translation and Metal↔CPU FP32 checkpoint exchange.
+
+### Changed
+
+- The default backend remains CPU. `--backend gpu` prefers CUDA and then Metal. `--backend cuda` and `--backend metal` request a specific backend. `--backend auto` allows CPU fallback.
+- macOS builds enable Metal by default. `-DOPENEXPLICIT_ENABLE_METAL=OFF` omits the Objective-C++ target and framework links.
+
 ## [2.0.0] - 2027-01-01
 
 ### Added

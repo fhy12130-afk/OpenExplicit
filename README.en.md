@@ -8,10 +8,10 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.0.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.1.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
-![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
+![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
 [![CI](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml/badge.svg)](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml)
 
 </div>
@@ -23,6 +23,20 @@
 OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+
+## M17 · Apple Silicon Metal
+
+On macOS, the default build links the system Metal and Foundation frameworks and compiles embedded shaders at runtime. No separate GPU SDK is required. To try the 5,000-element elastic bar on an Apple GPU, run the following from the repository root.
+
+```sh
+cmake -S . -B build_metal -DCMAKE_BUILD_TYPE=Release
+cmake --build build_metal --target openexplicit --parallel 4
+./build_metal/openexplicit --detect-hardware --json
+./build_metal/openexplicit --backend metal --prec fp32 --mesh s --tend 0.020 --vtu bar.vtu
+./build_metal/openexplicit --backend metal --deck examples/m17_hex8.k --pvd beam.pvd
+```
+
+In [Desktop](desktop/README.md), choose **Apple GPU (Metal · FP32)**. The badge shows Metal’s recommended working set in shared RAM. Metal runs explicit Hex8 solid models with elastic, J2 or K&C materials. Use `--backend auto` to allow CPU fallback for unsupported models, including shells, beams, contact and implicit analysis. Explicit Metal requests reject FP64. On a 10-core **Apple M5** (`100,000` Hex8 × `500` steps, `FP32`, wall time including setup), Metal reaches **`6.47 ns/zone-cycle`** (**`5.14×`** vs 10-thread CPU `33.27 ns`) for Elastic Atomic and **`7.32 ns/zone-cycle`** (**`5.03×`**) for J2 Plasticity Atomic, with seamless Metal↔CPU FP32 checkpoint exchange. See [supported features, restart and live GPU tests](STRUCTURAL.md#m17-apple-silicon-metal).
 
 ## M16 · OpenExplicit Desktop and portable CLI
 
@@ -38,9 +52,9 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 ./build_portable/openexplicit --peek-lines examples/m9_impact.k:42:2
 ```
 
-Dynamic loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. If the driver, device or compatible plugin is missing, the portable CLI runs GPU requests on CPU using the specified thread count or all logical CPUs by default. macOS uses CPU. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
+Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.0.0)
+## Architecture & Features (v2.1.0)
 
 ```mermaid
 flowchart TD
@@ -49,8 +63,10 @@ flowchart TD
     IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
+    Core --> Metal["Metal · explicit Hex8<br/>FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>Dynamic restart · JSONL + controls"]
     GPU --> Output
+    Metal --> Output
     Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
     Core <--> Scalars["T · Biot u–p<br/>src/multiphysics"]
     Scalars --> Implicit
@@ -144,7 +160,8 @@ M7 adds quadrilateral and triangular shells, general beam sections, trusses, pre
 
 M6 adds rate-sensitive steel and concrete, MAT_159 CSCM, ConWep pulses, pressure loads, initial velocities, multi-criterion erosion and absorbing boundaries. Start with the [reinforced concrete panel](examples/m6_rc_panel.k) and review the [unit conventions and R12 comparisons](STRUCTURAL.md#m6-dynamic-materials-and-loads).
 
-- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). Mechanical-only explicit cycles stay resident on CUDA. Coupled cycles synchronize at scalar solves and can use CUDA SpMV for PCG.
+- **CPU and CUDA** share the core physics code. The C++17 worker pool (`--threads N|auto`) uses a fixed Gather order across thread counts and lock-free atomic CAS for Atomic assembly. Mechanical-only explicit cycles stay resident on CUDA. Coupled cycles synchronize at scalar solves and can use CUDA SpMV for PCG.
+- **Apple Metal** uses unified memory for nodal fields and element histories. Explicit Hex8 models support Gather and Atomic assembly and FP32 checkpoint exchange with CPU.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
 - **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import and export), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
@@ -246,7 +263,7 @@ The RTX 4080 and Apple M5 measurements below come from earlier releases. The pie
 ### Build & Run Verification Suite (CPU-Only — Linux / macOS / Windows)
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF -DOPENEXPLICIT_ENABLE_METAL=OFF
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure -V
 ```
@@ -254,7 +271,7 @@ ctest --test-dir build -C Release --output-on-failure -V
 ### Build & Run with CUDA GPU Acceleration
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure -V
 ```
@@ -265,17 +282,17 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 
 | Option | Effect |
 |---|---|
-| `--detect-hardware [--json]` | Inspect the CPU, RAM, NVIDIA driver, plugin and device list. |
+| `--detect-hardware [--json]` | Inspect the CPU, RAM, NVIDIA driver, plugin, CUDA and Metal devices. |
 | `--peek-lines FILE:LINE[:RADIUS]` | Read a 1-based source line with context as JSON. The default radius is 3. |
 | `--check-deck PATH.k` | Inspect the deck without solving. Use `--json` for stdout or `--json PATH` for a file. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
 | `--deck PATH.k` | Assemble and solve a structural model, including any `*INCLUDE` files. |
-| `--backend cpu\|gpu` | Select CPU (default) or a CUDA build with an NVIDIA device. |
+| `--backend cpu\|gpu\|cuda\|metal\|auto` | CPU is the default. `gpu` prefers CUDA and then Metal. `auto` allows CPU fallback. |
 | `--implicit-solver auto\|ldl\|pcg` | Choose the implicit equilibrium solver. The default is `auto`. |
 | `--eigout PATH` | Write the eigenvalue and participation tables plus CSV. Defaults to `eigout`. |
 | `--d3eigv PATH` | Write the binary mode family. Defaults to `d3eigv`. |
 | `--post-modal N` | Compare N reference and final frequencies after time integration. |
 | `--threads auto` or `--threads N` | Use hardware concurrency or set the CPU worker count. The default is one. |
-| `--prec fp64\|fp32`, `--assembly gather\|atomic` | Choose field precision and assembly. Defaults are FP64 and deterministic Gather. |
+| `--prec fp64\|fp32`, `--assembly gather\|atomic` | CPU and CUDA default to FP64. Metal requires FP32. Deterministic Gather is the default. |
 | `--d3plot PATH` | Write geometry and numbered volumes at true scale. `--d3plot-prec sp\|dp` defaults to SP. `--d3plot-max-mb N` defaults to 1024 MiB. |
 | `--binout PATH`, `--lsdyna-ascii-dir DIR` | Write LSDA and/or eight ASCII histories plus `d3hsp`. Thermal runs add ASCII `thout`. Both use the CSV database intervals. |
 | `--save-restart-deck DIR` | With `--deck`, export the dynamic state and the new stage's input files. |
@@ -291,14 +308,14 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 # Built-in cratered RC column pushdown using all CPU cores + true 1x-scale VTK export
 ./build/openexplicit --rc-column crater --threads auto --vtk crater_1x.vtk --csv crater.csv --json crater.json
 
-# Generate an LS-DYNA .k deck (intact | pre_damaged | crater) and run it on GPU or multi-core CPU
+# The RC column contains beams and contact. Use CUDA or multi-core CPU.
 python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
 ./build/openexplicit --check-deck rc_predamaged.k --json compatibility.json
-./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
+./build/openexplicit --deck rc_predamaged.k --backend auto --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
-# Stream a million-element engineering .k + dynain deck directly onto GPU with binary checkpointing
-./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
-./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
+# Stream a million-element engineering .k + dynain deck onto CUDA with binary checkpointing
+./build/openexplicit --deck main.k --backend cuda --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
+./build/openexplicit --deck main.k --backend cuda --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
 ```
 
 ---
@@ -320,6 +337,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
 - [x] **M15 / v1.9.0** adds thermal and Biot coupling for solids, with scalar histories and restart.
 - [x] **M16 / v2.0.0** adds the optional CUDA plugin, desktop workbench, hardware inventory, memory estimates and three-platform release workflow.
+- [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 
 ---
 

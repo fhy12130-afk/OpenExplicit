@@ -8,10 +8,10 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.0.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.1.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
-![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
+![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
 [![CI](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml/badge.svg)](https://github.com/fhy12130-afk/OpenExplicit/actions/workflows/ci.yml)
 
 </div>
@@ -23,6 +23,20 @@
 OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DYNA `.k` 的[受支持子集](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+
+## M17 · Apple Silicon 原生 Metal 加速
+
+macOS 默认启用 Metal，使用系统自带的 Metal 和 Foundation 框架，在运行时编译内嵌着色器，无需另装 GPU SDK。在 Apple Silicon 上，可从仓库根目录运行 5,000 个单元的弹性直杆算例。
+
+```sh
+cmake -S . -B build_metal -DCMAKE_BUILD_TYPE=Release
+cmake --build build_metal --target openexplicit --parallel 4
+./build_metal/openexplicit --detect-hardware --json
+./build_metal/openexplicit --backend metal --prec fp32 --mesh s --tend 0.020 --vtu bar.vtu
+./build_metal/openexplicit --backend metal --deck examples/m17_hex8.k --pvd beam.pvd
+```
+
+[桌面工作站](desktop/README.md)选择 **Apple GPU (Metal · FP32)** 后会锁定单精度。顶栏的共享显存数值是 Metal 建议工作集大小。Metal 支持弹性、J2 与 K&C 材料的纯 Hex8 显式模型。指定 Metal 时请求 FP64 会报错。含壳、梁、接触或隐式分析的模型可用 `--backend auto` 回退到多线程 CPU。在 10 核 **Apple M5** 真机实测（100,000 个 Hex8 × 500 步，`FP32`，含初始化总耗时）中，弹性 Atomic 达 **`6.47 ns/zone-cycle`**（相对 10 线程 CPU `33.27 ns` 提速 **`5.14×`**），J2 弹塑性 Atomic 达 **`7.32 ns/zone-cycle`**（提速 **`5.03×`**），且与 CPU `FP32` 检查点无损双向接续。详见[适用范围、跨后端续算与实机测试](STRUCTURAL.md#m17-apple-silicon-metal)。
 
 ## M16 · OpenExplicit Desktop 与便携版求解器
 
@@ -38,9 +52,9 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 ./build_portable/openexplicit --peek-lines examples/m9_impact.k:42:2
 ```
 
-动态选项默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。动态版在缺少驱动、可用设备或兼容插件时将 GPU 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。macOS 使用 CPU。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
+CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.0.0）
+## 核心架构与已落地特性（v2.1.0）
 
 ```mermaid
 flowchart TD
@@ -49,8 +63,10 @@ flowchart TD
     IO --> Core["实体、壳、梁索、离散与刚体<br/>材料、CBIS、接触、载荷<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
+    Core --> Metal["Metal · 显式 Hex8<br/>FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>动态接续 · JSONL 与运行控制"]
     GPU --> Output
+    Metal --> Output
     Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
     Core <--> Scalars["T · Biot u–p<br/>src/multiphysics"]
     Scalars --> Implicit
@@ -144,9 +160,10 @@ M7 增加四边形壳、三角壳、通用截面梁、桁架、预应力索、�
 
 M6 支持 MAT_024 钢材、MAT_159 混凝土、应变率效应、ConWep 爆炸荷载、面压力、初速度、多准则侵蚀和无反射边界。可从[钢筋混凝土板算例](examples/m6_rc_panel.k)开始，参阅[单位约定、R12 对照结果与验证范围](STRUCTURAL.md#m6-dynamic-materials-and-loads)。
 
-### 1. 硬件普惠的双后端：多核 CPU 线程池 + 全驻留 CUDA GPU
+### 1. 多核 CPU、CUDA 与 Apple Metal
 - **零依赖多线程 CPU（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池，单线程零同步开销，多线程下对 `Gather` 采用固定归约顺序，确保 **`1 / 2 / 4 / 8` 线程结果及跨线程断点续算 100% 逐比特全等**；对 `Atomic` 采用跨平台硬件无锁原子累加（通过 TSan / ASan / UBSan 严格并发检验）。
-- **全显存驻留 CUDA GPU（`--backend gpu`）**：纯力学显式时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。热力或孔压耦合时，每步同步场变量，PCG 可调用 CUDA 稀疏矩阵乘法。
+- **全显存驻留 CUDA GPU（`--backend cuda`）** 的纯力学显式时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。热力或孔压耦合时，每步同步场变量，PCG 可调用 CUDA 稀疏矩阵乘法。
+- **Apple GPU（`--backend metal`）** 通过统一内存访问节点、单元与材料历史，支持确定性 Gather 和原子散射 Atomic，可与 CPU 交换 FP32 检查点。
 
 ### 2. 大坐标单精度零吃步（`X0 + u` 参考/增量分离）
 - 在米级结构（如柱顶 $y = 3.0\text{ m}$）的准静态推覆中，`FP32` 的 `1 ULP ≈ 0.238 μm` 会吞噬亚微米级单步位移增量（`~0.117 μm/step`）。OpenExplicit 将参考坐标 `X0` 与位移增量 `u` 严格分离，局部几何由 `(X0_j - X0_0) + (u_j - u_0)` 求取，步进时钟与边界插值全程保持 `FP64`，平移 `--y-offset 3.0` 后数万步 `FP32` 结果逐字节零偏差。
@@ -274,13 +291,13 @@ v1.0.0 本地实测使用 AppleClang 21、macOS arm64、Release 与 4 线程 CPU
 
 ### 环境要求
 - **必选**：`CMake >= 3.24` + 任意支持 `C++17` 的编译器（GCC 9+ / Clang 11+ / AppleClang / MSVC 2019+）
-- **可选**：`CUDA Toolkit >= 11.8`（用于启用 NVIDIA GPU 后端；无 CUDA 时自动构建纯多核 CPU 后端）
+- **可选**　`CUDA Toolkit >= 11.8` 用于启用 NVIDIA GPU 后端。
 - **可选**：`Python >= 3.8`（仅用于运行 `tools/` 下生成对照 `.k` 输入卡的辅助脚本）
 
 ### 1. 纯多核 CPU 编译与自检（Linux / macOS / Windows 通用，无需显卡）
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF -DOPENEXPLICIT_ENABLE_METAL=OFF
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure -V
 ```
@@ -289,7 +306,7 @@ ctest --test-dir build -C Release --output-on-failure -V
 
 ```bash
 # 默认自动识别本机 NVIDIA 显卡架构 (native)，也可显式指定（如 -DCMAKE_CUDA_ARCHITECTURES=89 嵌入 PTX）
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON
 cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure -V
 ```
@@ -306,14 +323,14 @@ Windows 用户可在仓库根目录直接运行 `check.cmd`：脚本自动探测
 # 直接运行内置侧向爆坑 RC 柱推覆（自动调用全部 CPU 核心），导出 1x 真实变形 VTK 与时程 CSV
 ./build/openexplicit --rc-column crater --threads auto --vtk crater_1x.vtk --csv crater.csv --json crater.json
 
-# 生成标准定宽 LS-DYNA .k 输入卡（可选 intact | pre_damaged | crater），再用 CPU 或 GPU 直接读取求解
+# 生成含梁和接触的钢筋混凝土柱输入卡，用 CUDA 或多核 CPU 求解
 python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
 ./build/openexplicit --check-deck rc_predamaged.k --json compatibility.json
-./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
+./build/openexplicit --deck rc_predamaged.k --backend auto --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
-# 直接加载含百万单元与 dynain 初态的真实工程 .k 模型在 GPU 上高速推覆，并支持中途存盘续算
-./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
-./build/openexplicit --deck main.k --backend gpu --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
+# 在 CUDA 上读取含百万单元与 dynain 初态的工程 .k 模型，并在中途存盘续算
+./build/openexplicit --deck main.k --backend cuda --prec fp32 --assembly atomic --steps 50000 --save-ckpt pier_50k.bin
+./build/openexplicit --deck main.k --backend cuda --prec fp32 --assembly atomic --load-ckpt pier_50k.bin --vtk pier_final.vtk
 ```
 
 ### 2. 连续体直杆基准（线弹性 / J2 混合硬化 / K&C 混凝土）
@@ -331,7 +348,7 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--backend cpu\|gpu` | `cpu` | 选择 CPU 或 CUDA 后端。隐式 PCG 可将稀疏矩阵乘法和归约交给 GPU |
+| `--backend cpu\|gpu\|cuda\|metal\|auto` | `cpu` | `gpu` 优先选择 CUDA，其次 Metal。`auto` 允许回退到多线程 CPU |
 | `--implicit-solver auto\|ldl\|pcg` | `auto` | 自动选择或指定隐式平衡方程的线性求解器 |
 | `--eigout PATH` | `eigout` | 写出特征值、参与因子及同名 CSV |
 | `--d3eigv PATH` | `d3eigv` | 写出二进制振型文件族 |
@@ -354,7 +371,7 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | `--db-dt S` | 空 | 统一各表的时间间隔，优先于显式 `--sample-every N` 和卡片 |
 | `--vtk PATH.vtk` | 空 | 导出终态实体（`VTK_HEXAHEDRON`）与钢筋梁（`VTK_LINE`）非结构网格，严格固定 **`1×` 真实变形尺度** |
 | `--mesh s\|l\|custom` | `s` | 结构化直杆网格 `s` (`10×50×10`)、`l` (`50×250×50`) 或 `custom`（配合 `--nx --ny --nz`） |
-| `--prec fp32\|fp64` | `fp64` | 场变量精度（时间步进钟、位移边界插值与能量归约始终保持 `FP64`） |
+| `--prec fp32\|fp64` | CPU/CUDA 为 `fp64`，Metal 为 `fp32` | Metal 只支持 FP32 场变量，使用主机双精度时钟与补偿能量累加 |
 | `--assembly gather\|atomic` | `gather` | `gather` 为确定性 CSR 汇聚；`atomic` 为高吞吐无锁/设备原子散射 |
 | `--material elastic\|j2\|kc` | `elastic` | 线弹性、混合硬化 J2 弹塑性或 K&C `40.43 MPa` 三强度面损伤混凝土 + 压实 EOS |
 | `--voleps --mxeps --no-erosion` | `1.5 0.8 0` | K&C 混凝土对数体积应变、最大主应变侵蚀阈值与侵蚀开关 |
@@ -414,8 +431,8 @@ OpenExplicit/
 │   ├── multiphysics/                # 实体热传导、塑性生热、Biot 孔压与排水
 │   ├── implicit/                    # 稀疏求解、切线装配、隐式积分、特征值与阶段切换
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
-│   └── gpu/                         # CUDA 显式求解器和隐式 PCG 稀疏矩阵运算
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 19 项 / CUDA 20 项)
+│   └── gpu/                         # CUDA 显式求解与隐式 PCG、Metal 显式求解和内嵌着色器
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 20 项，CUDA 或 Metal 各加 1 项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -443,6 +460,7 @@ OpenExplicit/
 - [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
 - [x] **M15 / v1.9.0** 支持实体热力双向耦合、饱和土有效应力、孔压消散与场变量续算。
 - [x] **M16 / v2.0.0** 增加可选 CUDA 插件、桌面工作站、硬件探测、内存估算和三平台发布流程。
+- [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 
 ---
 

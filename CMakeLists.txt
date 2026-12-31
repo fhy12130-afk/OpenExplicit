@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.0.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +8,7 @@ enable_testing()
 set(OPENEXPLICIT_TEST_TIMEOUT 180 CACHE STRING "Per-test timeout in seconds (raise for sanitizer builds)")
 
 include(CheckLanguage)
+option(OPENEXPLICIT_ENABLE_METAL "Enable Apple Silicon Metal GPU backend on macOS" ON)
 option(OPENEXPLICIT_ENABLE_CUDA "Probe for and enable the CUDA backend" ON)
 option(OPENEXPLICIT_DYNAMIC_CUDA_PLUGIN "Load CUDA from an optional sibling plugin in the CLI" OFF)
 if(DEFINED FHY_ENABLE_CUDA)
@@ -57,7 +58,7 @@ if(OPENEXPLICIT_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
         target_sources(fhy_gpu PRIVATE src/gpu/cuda_plugin.cu)
     endif()
 else()
-    message(STATUS "OpenExplicit: building CPU backend only (no CUDA required)")
+    message(STATUS "OpenExplicit: CUDA backend disabled or unavailable")
 endif()
 
 add_library(fhy_cuda_loader STATIC src/gpu/cuda_plugin_loader.cpp)
@@ -88,11 +89,33 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
               test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin)
+if(APPLE AND OPENEXPLICIT_ENABLE_METAL)
+    enable_language(OBJCXX)
+    add_library(fhy_metal STATIC src/gpu/metal_backend.mm)
+    set_target_properties(fhy_metal PROPERTIES OBJCXX_STANDARD 17 OBJCXX_STANDARD_REQUIRED ON
+        OBJCXX_EXTENSIONS OFF)
+    target_compile_options(fhy_metal PRIVATE -fobjc-arc -Wall -Wextra -Wpedantic -ffp-contract=off)
+    target_link_libraries(fhy_metal PUBLIC fhy_cpu PRIVATE "-framework Metal" "-framework Foundation")
+    target_compile_definitions(fhy_metal PUBLIC FHY_HAS_METAL=1)
+    list(APPEND fhy_tests test_m17_metal_gpu)
+endif()
+
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})
     set_tests_properties(${test} PROPERTIES TIMEOUT "${OPENEXPLICIT_TEST_TIMEOUT}")
 endforeach()
+
+if(TARGET fhy_metal)
+    foreach(target IN ITEMS openexplicit fhy_gpufem_bench test_m17_metal_gpu)
+        target_link_libraries(${target} PRIVATE fhy_metal)
+    endforeach()
+    add_dependencies(test_m17_metal_gpu openexplicit)
+    include(tests/m17_shader_host.cmake)
+    target_compile_definitions(test_m17_metal_gpu PRIVATE
+        M17_CLI="$<TARGET_FILE:openexplicit>" M17_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
+    set_tests_properties(test_m17_metal_gpu PROPERTIES TIMEOUT 1500)
+endif()
 
 add_dependencies(test_m16_hardware_plugin openexplicit)
 target_compile_definitions(test_m16_hardware_plugin PRIVATE

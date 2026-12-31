@@ -1,6 +1,7 @@
 import { Box, Cpu, FilePlus2, FolderPlus, Import, Moon, Settings2, Sun } from "lucide-react";
 import { preview } from "../api/tauri";
-import { useText } from "../locale";
+import { metalLabel, useText } from "../locale";
+import { metalGpus } from "../queue";
 import type { HardwareInfo, Settings } from "../types";
 
 export default function TopBar({hardware, settings, update, add, configure, bridge, busy}: {
@@ -8,15 +9,18 @@ export default function TopBar({hardware, settings, update, add, configure, brid
   add: (folder: boolean) => void; configure: () => void; bridge: () => void; busy: boolean;
 }) {
   const t = useText();
+  const metal = metalGpus(hardware)[0];
+  const badge = metal ? metalLabel(metal, t)
+    : hardware ? hardware.cpu_cores + " CPU" + (hardware.cuda_available ? " · CUDA" : "") : t("硬件", "Hardware");
   return <header className="topbar row">
-    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.0</span></div>
+    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.1</span></div>
     <button onClick={() => add(false)}><FilePlus2/>{t("添加 .k", "Add .k")}</button>
     <button onClick={() => add(true)}><FolderPlus/>{t("批量导入", "Batch folder")}</button>
     <button onClick={bridge} disabled={busy}><Import/>{t("导入 d3dump", "Import d3dump")}</button>
     <div className="grow"/>
     {preview && <strong className="warning">{t("模拟预览", "Simulation demo")}</strong>}
-    <button className="ghost hw" onClick={configure}>
-      <Cpu/>{hardware ? hardware.cpu_cores + " CPU" + (hardware.cuda_available ? " · CUDA" : "") : t("硬件", "Hardware")}
+    <button className="ghost hw" onClick={configure} title={badge}>
+      <Cpu/><span className="truncate">{badge}</span>
     </button>
     <button className="icon" title="中文 / English" onClick={() => update({lang: settings.lang === "zh" ? "en" : "zh"})}>
       {t("EN", "中")}

@@ -90,7 +90,11 @@ pub fn query(exe: &Path, args: &[&str]) -> io::Result<Value> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    serde_json::from_slice(&output.stdout)
+    parse_report(exe, &output.stdout)
+}
+
+fn parse_report(exe: &Path, stdout: &[u8]) -> io::Result<Value> {
+    serde_json::from_slice(stdout)
         .map_err(|e| io::Error::other(format!("{}: invalid CLI JSON ({e})", exe.display())))
 }
 
@@ -129,13 +133,18 @@ fn option(s: Option<&str>) -> Option<&str> {
 impl RunRequest {
     fn args(&self, deck: &Path, remote: bool) -> io::Result<Vec<String>> {
         let solver = self.implicit_solver.as_deref().unwrap_or("auto");
-        if (!remote && !matches!(self.backend.as_str(), "cpu" | "gpu"))
+        if (!remote && !matches!(self.backend.as_str(), "cpu" | "gpu" | "metal"))
             || (remote && self.backend != "ssh")
             || !matches!(self.precision.as_str(), "fp32" | "fp64")
             || !matches!(self.assembly.as_str(), "gather" | "atomic")
             || !matches!(solver, "auto" | "ldl" | "pcg")
         {
             return Err(io::Error::other("Invalid solver settings"));
+        }
+        if self.backend == "metal" && (self.precision != "fp32" || self.post_modal.is_some()) {
+            return Err(io::Error::other(
+                "Apple Metal requires FP32 explicit analysis without post-modal modes",
+            ));
         }
         let mut args = Vec::new();
         let mut pair = |key: &str, value: &str| {
@@ -447,6 +456,33 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_hardware_json_and_fp32_launch() -> io::Result<()> {
+        let report = parse_report(
+            Path::new("openexplicit"),
+            br#"{"cuda_available":false,"metal_available":true,"gpus":[
+                {"index":0,"backend":"metal","name":"Apple M5","vram_total_mb":10923,
+                 "unified_memory":true,"max_threads_per_group":1024}]}"#,
+        )?;
+        let gpu = &report["gpus"][0];
+        assert_eq!(report["metal_available"], true);
+        assert_eq!(gpu["unified_memory"], true);
+        assert_eq!(gpu["max_threads_per_group"], 1024);
+        assert_eq!(gpu["vram_total_mb"], 10923);
+        let mut request: RunRequest = serde_json::from_value(json!({
+            "id":"m17","deck":"hex8.k","solver":"","backend":gpu["backend"],
+            "precision":"fp32","assembly":"atomic","threads":0,"outputs":[]
+        }))?;
+        let deck = Path::new("hex8.k");
+        let args = request.args(deck, false)?;
+        assert!(args.windows(2).any(|p| p == ["--backend", "metal"]));
+        assert!(args.windows(2).any(|p| p == ["--prec", "fp32"]));
+        assert!(request.args(deck, true).is_err());
+        request.precision = "fp64".into();
+        assert!(request.args(deck, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn atomic_switches_are_exclusive_and_claimable() -> io::Result<()> {

@@ -4,7 +4,11 @@ import type { CheckReport, HardwareInfo, IpcEvent, RunRequest, Sense, SolverEven
 export const hardware: HardwareInfo = {
   cpu_cores: 12, ram_available_mb: 21743, ram_total_mb: 32768, os: "Preview", arch: "x86_64",
   cuda_driver_available: true, cuda_plugin_loaded: true, cuda_available: true,
-  gpus: [{index: 0, name: "NVIDIA RTX 4070", vram_total_mb: 12288, vram_free_mb: 9810, compute_cap: "8.9"}],
+  metal_available: true,
+  gpus: [
+    {backend: "cuda", index: 0, name: "NVIDIA RTX 4070", vram_total_mb: 12288, vram_free_mb: 9810, compute_cap: "8.9"},
+    {backend: "metal", index: 0, name: "Apple M5", vram_total_mb: 10923, unified_memory: true, max_threads_per_group: 1024},
+  ],
 };
 export const samples = ["impact_assembly.k", "column_thermal.k", "unsupported.k"].map(f => "demo/" + f);
 export function report(deck: string): CheckReport {

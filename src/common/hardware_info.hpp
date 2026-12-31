@@ -1,6 +1,10 @@
 #pragma once
 
 #include "io/k_preprocessor.hpp"
+#ifdef FHY_HAS_METAL
+#include "gpu/metal_backend.hpp"
+#include <vector>
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
@@ -28,6 +32,10 @@ namespace fhy {
 struct HardwareInfo {
     unsigned cpu_cores = std::max(1u, std::thread::hardware_concurrency());
     std::uint64_t ram_total_mb = 0, ram_available_mb = 0;
+    bool metal_available = false;
+#ifdef FHY_HAS_METAL
+    std::vector<MetalDeviceSummary> metal_gpus;
+#endif
 #if defined(_WIN32)
     const char* os = "Windows";
 #elif defined(__APPLE__)
@@ -94,6 +102,10 @@ inline HardwareInfo hardware_info() {
     if (!have_available) h.ram_available_mb = pages_mb(_SC_AVPHYS_PAGES);
 #endif
     h.ram_available_mb = std::min(h.ram_available_mb, h.ram_total_mb);
+#ifdef FHY_HAS_METAL
+    h.metal_gpus = probe_metal_gpus();
+    h.metal_available = !h.metal_gpus.empty();
+#endif
     return h;
 }
 

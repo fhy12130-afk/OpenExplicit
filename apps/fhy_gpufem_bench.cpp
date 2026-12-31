@@ -8,6 +8,9 @@
 #include "io/output_writer.hpp"
 #include "common/hardware_info.hpp"
 #include "gpu/cuda_plugin_loader.hpp"
+#ifdef FHY_HAS_METAL
+#include "gpu/metal_backend.hpp"
+#endif
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
 #include "gpu/structural_gpu.hpp"
@@ -29,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -36,20 +40,22 @@ namespace {
 using namespace fhy;
 
 constexpr char usage_body[] = R"( [options]
-  --detect-hardware [--json]   CPU, memory and NVIDIA availability
+  --detect-hardware [--json]   CPU, RAM, CUDA and Apple Metal availability
   --peek-lines FILE:LINE[:RADIUS]  Raw source context as JSON (1-based line, default radius 3)
   --check-deck PATH.k [--json [PATH]]  Preflight, exit 2 for blockers; bare --json writes stdout
   --deck PATH.k                Structural run from a supported LS-DYNA keyword deck
   --rc-column PRESET           intact, pre_damaged or crater (4 mm stroke in 0.015 s)
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
   --nx N --ny N --nz N         Required for custom; y is the axial direction
-  --backend cpu|gpu            Default cpu
+  --backend cpu|gpu|cuda|metal|auto
+                               Default cpu. gpu prefers CUDA, then Metal.
+                               auto permits fallback to multi-thread CPU.
   --implicit-solver auto|ldl|pcg  Linear solves for implicit equilibrium (default auto)
   --eigout PATH                Modal/buckling tables and PATH.csv (default eigout)
   --d3eigv PATH                Binary mode shapes at 1x (default d3eigv)
   --post-modal N               Compare N intact and final modes (default JSON at eigout.json)
   --threads N|auto             CPU threads (default 1, auto or 0 uses hardware concurrency)
-  --prec fp32|fp64             Default fp64
+  --prec fp32|fp64             Default fp64. Apple Metal uses fp32 only.
   --assembly gather|atomic     Default gather
   --material elastic|j2|kc     Default elastic, kc uses K&C 40.43 MPa concrete
   --sigy S --etan ET --beta B  J2 yield (2e7 Pa), tangent (3e9 Pa), isotropic fraction (0.5)
@@ -90,7 +96,7 @@ constexpr char usage_body[] = R"( [options]
 struct Options {
     Grid grid;
     SolverConfig config;
-    std::string mesh = "s", backend = "cpu", precision = "fp64";
+    std::string mesh = "s", requested_backend = "cpu", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
     std::string deck, check_deck, rc_column, vtk, vtu;
     std::string implicit_solver="auto", eigout, d3eigv;
@@ -100,7 +106,59 @@ struct Options {
     std::set<std::string> supplied;
     bool has(const char* flag) const { return supplied.count(flag)!=0; }
     bool structural() const { return !deck.empty() || !rc_column.empty(); }
+    bool uses_cuda() const { return backend=="cuda" || backend=="gpu"; }
 };
+
+void fallback_to_cpu(Options& o, const std::string& reason) {
+    bool allowed = o.requested_backend=="auto";
+#ifdef FHY_DYNAMIC_CUDA_PLUGIN
+    // Preserve the portable CLI's fallback when the optional plugin is absent.
+    allowed = allowed || o.requested_backend=="gpu";
+#endif
+    if (!allowed) throw std::invalid_argument(reason);
+    std::cerr << reason << ". Falling back to CPU\n";
+    o.backend = "cpu";
+    if (!o.has("--prec")) o.precision = "fp64";
+    // Also override the default thread count of models loaded from decks.
+    if (o.supplied.insert("--threads").second) o.config.threads = 0;
+}
+
+void select_backend(Options& o) {
+    const auto& request = o.requested_backend;
+    if (request=="cpu") return;
+    if (request!="metal" && cuda_backend(CudaProbe::FirstUsable).available()) {
+        // Keep the existing "gpu" label in CUDA summaries for that alias.
+        o.backend = request=="gpu" ? "gpu" : "cuda";
+        return;
+    }
+    if (request=="cuda")
+        throw std::invalid_argument("CUDA backend unavailable. Check the CUDA build, driver and device");
+#ifdef FHY_HAS_METAL
+    if (request=="metal" || metal_gpu_available()) {
+        if (o.has("--prec") && o.precision!="fp32") {
+            const char* reason = "Metal supports FP32 only. Use --prec fp32 or --backend cpu for FP64";
+            if (request=="auto") return fallback_to_cpu(o,reason);
+            throw std::invalid_argument(reason);
+        }
+        o.backend = "metal";
+        o.precision = "fp32";
+        if (o.post_modal) return fallback_to_cpu(o,"Metal v1 does not support --post-modal");
+        // Structural support depends on the assembled model. Validate it
+        // before loading checkpoints or opening any output files.
+        if (!o.structural()) {
+            std::string reason;
+            if (!metal_supports_bar(o.config,&reason)) return fallback_to_cpu(o,reason);
+            if (request=="metal" && !metal_gpu_available())
+                throw std::runtime_error("No Apple Silicon Metal GPU is available");
+        }
+        return;
+    }
+#else
+    if (request=="metal")
+        throw std::invalid_argument("This build has no Metal backend. Enable OPENEXPLICIT_ENABLE_METAL on macOS");
+#endif
+    fallback_to_cpu(o,"No usable GPU backend is available");
+}
 
 bool same_path(const std::string& a, const std::string& b) {
     if (a.empty() || b.empty()) return false;
@@ -118,6 +176,7 @@ Options parse(int argc, char** argv) {
     for (int i = 1; i < argc;) {
         const std::string key = argv[i++];
         o.supplied.insert(key);
+        if (key=="--detect-hardware") continue;
         if (key=="--json" && (i==argc || std::string(argv[i]).find("--")==0)) {
             o.json_stdout=true;
             continue;
@@ -186,7 +245,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--nx") g.nx = integer(1);
         else if (key == "--ny") g.ny = integer(1);
         else if (key == "--nz") g.nz = integer(1);
-        else if (key == "--backend" && (value == "cpu" || value == "gpu")) o.backend = value;
+        else if (key == "--backend" && (value=="cpu" || value=="gpu" || value=="cuda" ||
+                                        value=="metal" || value=="auto")) o.requested_backend = value;
         else if (key == "--prec" && (value == "fp32" || value == "fp64")) o.precision = value;
         else if (key == "--assembly" && value == "gather") c.assembly = AssemblyMode::Gather;
         else if (key == "--assembly" && value == "atomic") c.assembly = AssemblyMode::Atomic;
@@ -222,6 +282,12 @@ Options parse(int argc, char** argv) {
         else if (key == "--load-dynain") o.load_dynain = value;
         else if (key == "--save-dynain") o.save_dynain = value;
         else throw invalid();
+    }
+    if (o.has("--detect-hardware")) {
+        for (const auto& flag : o.supplied)
+            if (!o.json.empty() || (flag!="--detect-hardware" && flag!="--json" && flag!="--backend"))
+                throw std::invalid_argument("Expected [--backend NAME] --detect-hardware [--json]");
+        return o; // Report the complete inventory even when the requested backend is absent.
     }
     if (o.json_stdout && (o.check_deck.empty() || !o.json.empty()))
         throw std::invalid_argument("Bare --json requires --check-deck or --detect-hardware");
@@ -285,16 +351,7 @@ Options parse(int argc, char** argv) {
     }
     if (!o.has("--sample-every") && !o.csv.empty()) c.sample_every = 100;
     if (!o.structural()) c.validate();
-#ifdef FHY_DYNAMIC_CUDA_PLUGIN
-    if (o.backend == "gpu" && !cuda_backend(CudaProbe::FirstUsable).available()) {
-        std::cerr << "CUDA backend unavailable; falling back to CPU\n";
-        o.backend = "cpu";
-        // The structural path also needs to override the deck's thread count.
-        if (o.supplied.insert("--threads").second) c.threads = 0;
-    }
-#elif !defined(FHY_HAS_CUDA)
-    if (o.backend == "gpu") throw std::invalid_argument("This build has no CUDA backend");
-#endif
+    select_backend(o);
     return o;
 }
 
@@ -407,9 +464,13 @@ BarResult run(const Options& o) {
     BarWriter<Real> writer(bar,o.output);
     auto solve = solve_cpu_stream<Real>;
 #ifdef FHY_DYNAMIC_CUDA_PLUGIN
-    if (o.backend == "gpu") solve = solve_plugin_bar<Real>;
+    if (o.uses_cuda()) solve = solve_plugin_bar<Real>;
 #elif defined(FHY_HAS_CUDA)
-    if (o.backend == "gpu") solve = solve_gpu_stream<Real>;
+    if (o.uses_cuda()) solve = solve_gpu_stream<Real>;
+#endif
+#ifdef FHY_HAS_METAL
+    if constexpr (std::is_same_v<Real,float>)
+        if (o.backend=="metal") solve = solve_metal_bar_fp32;
 #endif
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
     const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty() || !o.vtu.empty() ||
@@ -630,11 +691,19 @@ void report_hardware(bool json) {
                   << h.ram_available_mb << " / " << h.ram_total_mb << " MiB available\n"
                   << "CUDA driver: " << (cuda.driver_available ? "found" : "unavailable")
                   << ", plugin: " << (cuda.plugin_loaded ? "loaded" : "not loaded")
-                  << ", GPU backend: " << (cuda.available() ? "ready" : "unavailable") << '\n';
+                  << ", CUDA backend: " << (cuda.available() ? "ready" : "unavailable") << '\n';
         for (const auto& gpu : cuda.devices)
             std::cout << '[' << gpu.index << "] " << gpu.name << " | VRAM " << gpu.vram_free_mb
                       << " / " << gpu.vram_total_mb << " MiB free | SM " << gpu.compute_major
                       << '.' << gpu.compute_minor << '\n';
+#ifdef FHY_HAS_METAL
+        std::cout << "Metal backend: " << (h.metal_available ? "ready" : "unavailable") << '\n';
+        for (const auto& gpu : h.metal_gpus)
+            std::cout << '[' << gpu.index << "] " << gpu.name << " | Metal FP32 | "
+                      << gpu.recommended_working_set_mb << " MiB recommended working set"
+                      << (gpu.unified_memory ? " (unified)" : "") << " | "
+                      << gpu.max_threads_per_group << " threads/group\n";
+#endif
         return;
     }
     std::cout << "{\"cpu_cores\":" << h.cpu_cores << ",\"ram_total_mb\":" << h.ram_total_mb
@@ -642,15 +711,33 @@ void report_hardware(bool json) {
               << ",\"arch\":" << json_string(h.arch) << std::boolalpha
               << ",\"cuda_driver_available\":" << cuda.driver_available
               << ",\"cuda_plugin_loaded\":" << cuda.plugin_loaded
-              << ",\"cuda_available\":" << cuda.available() << ",\"gpus\":[";
+              << ",\"cuda_available\":" << cuda.available()
+              << ",\"metal_available\":" << h.metal_available << ",\"gpus\":[";
     bool first = true;
     for (const auto& gpu : cuda.devices) {
         std::cout << (first ? "" : ",") << "{\"index\":" << gpu.index << ",\"name\":" << json_string(gpu.name)
-                  << ",\"vram_total_mb\":" << gpu.vram_total_mb << ",\"vram_free_mb\":" << gpu.vram_free_mb
+                  << ",\"backend\":\"cuda\",\"vram_total_mb\":" << gpu.vram_total_mb
+                  << ",\"vram_free_mb\":" << gpu.vram_free_mb
                   << ",\"compute_cap\":\"" << gpu.compute_major << '.' << gpu.compute_minor << "\"}";
         first = false;
     }
-    std::cout << "]}\n";
+    // A shared working-set recommendation is not an allocation of dedicated
+    // VRAM. Leave CUDA-specific free VRAM and compute capability absent.
+    std::string metal;
+#ifdef FHY_HAS_METAL
+    std::ostringstream list;
+    for (std::size_t i=0; i<h.metal_gpus.size(); ++i) {
+        const auto& gpu = h.metal_gpus[i];
+        if (i) list << ',';
+        list << "{\"index\":" << gpu.index << ",\"name\":" << json_string(gpu.name)
+             << ",\"backend\":\"metal\",\"vram_total_mb\":" << gpu.recommended_working_set_mb
+             << ",\"unified_memory\":" << std::boolalpha << gpu.unified_memory
+             << ",\"max_threads_per_group\":" << gpu.max_threads_per_group << '}';
+    }
+    metal = list.str();
+#endif
+    if (!first && !metal.empty()) std::cout << ',';
+    std::cout << metal << "],\"metal_gpus\":[" << metal << "]}\n";
 }
 
 void peek_lines(std::string path) {
@@ -1047,7 +1134,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
 }
 
 template<class T>
-void run_structural(const Options& o) {
+void run_structural(Options o) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     auto elapsed = [&] { return std::chrono::duration<double>(Clock::now()-start).count(); };
@@ -1088,6 +1175,24 @@ void run_structural(const Options& o) {
     c.validate();
 
     configure_implicit(o,m.implicit);
+#ifdef FHY_HAS_METAL
+    if constexpr (std::is_same_v<T,float>) {
+        if (o.backend=="metal") {
+            std::string reason;
+            if (!metal_supports_structural(m,&reason)) {
+                fallback_to_cpu(o,reason);
+                if (o.precision=="fp64") {
+                    // Parse again at CPU precision rather than widening FP32 input.
+                    m = {};
+                    return run_structural<double>(std::move(o));
+                }
+                c.threads = o.config.threads;
+            } else if (o.requested_backend=="metal" && !metal_gpu_available()) {
+                throw std::runtime_error("No Apple Silicon Metal GPU is available");
+            }
+        }
+    }
+#endif
     const std::string dynain=m.springback && o.save_dynain.empty() ? "dynain" : o.save_dynain;
     check_outputs(o,dynain,m.implicit,info.input_files);
     StructuralState<T> initial;
@@ -1095,9 +1200,13 @@ void run_structural(const Options& o) {
     StructuralWriter<T> writer(m,o.output);
     auto solve = solve_structural_cpu_stream<T>;
 #ifdef FHY_DYNAMIC_CUDA_PLUGIN
-    if (o.backend=="gpu") solve = solve_plugin_structural<T>;
+    if (o.uses_cuda()) solve = solve_plugin_structural<T>;
 #elif defined(FHY_HAS_CUDA)
-    if (o.backend=="gpu") solve = solve_structural_gpu_stream<T>;
+    if (o.uses_cuda()) solve = solve_structural_gpu_stream<T>;
+#endif
+#ifdef FHY_HAS_METAL
+    if constexpr (std::is_same_v<T,float>)
+        if (o.backend=="metal") solve = solve_metal_structural_fp32;
 #endif
     auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,(writer.schedule.enabled || writer.control) ? &writer : nullptr);
     if (!dynain.empty()) write_structural_dynain(dynain,m,result.state);
@@ -1120,17 +1229,15 @@ int main(int argc, char** argv) {
             std::cout << "Usage: " << prog << usage_body;
             return 0;
         }
-        if (argc >= 2 && std::string(argv[1]) == "--detect-hardware") {
-            if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--json"))
-                throw std::invalid_argument("Expected --detect-hardware [--json]");
-            report_hardware(argc == 3);
-            return 0;
-        }
         if (argc == 3 && std::string(argv[1]) == "--peek-lines") {
             peek_lines(argv[2]);
             return 0;
         }
         const auto options = parse(argc, argv);
+        if (options.has("--detect-hardware")) {
+            report_hardware(options.json_stdout);
+            return 0;
+        }
         if (!options.check_deck.empty()) return report_deck(options);
         if (options.structural()) {
             if (options.precision=="fp32") run_structural<float>(options);

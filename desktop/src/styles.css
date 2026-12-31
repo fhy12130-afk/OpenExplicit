@@ -209,7 +209,10 @@ progress::-moz-progress-bar { background: currentColor; }
 .segments button[aria-pressed=true], .file-list button[aria-pressed=true] {
   color: var(--accent); background: var(--tint); border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
 }
-.devices button:nth-child(2) { flex: 1.65; }
+.devices { flex-wrap: wrap; }
+.devices button { flex: 1 0 auto; }
+.devices button.metal { flex-basis: 100%; white-space: normal; }
+.devices .metal small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
 .formats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 9px; padding: 8px 0; }
 .formats label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .advanced { border-top: 1px solid var(--line); }

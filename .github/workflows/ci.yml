@@ -15,8 +15,9 @@ jobs:
           - name: Linux (GCC 13 · C++17 Multi-Thread CPU)
             os: ubuntu-24.04
             compiler: -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CXX_FLAGS=-Werror
-          - name: macOS (Apple Silicon · Clang C++17 Multi-Thread CPU)
+          - name: macOS (Apple Silicon · AppleClang CPU + Metal)
             os: macos-latest
+            compiler: -DCMAKE_CXX_FLAGS=-Werror -DCMAKE_OBJCXX_FLAGS=-Werror
           - name: Windows (MSVC · C++17 Multi-Thread CPU)
             os: windows-latest
 
@@ -24,14 +25,29 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configure CMake (CPU-only zero-dependency build)
+      - name: Configure CMake (no CUDA, default Metal on macOS)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF ${{ matrix.compiler }}
 
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M16)
+      - name: Run full CTest suite (M1–M17 on macOS)
         run: ctest --test-dir build -C Release --output-on-failure -V
+
+      - name: Check Metal target and hardware inventory
+        if: runner.os == 'macOS'
+        run: |
+          ctest --test-dir build -N -R '^test_m17_metal_gpu$' | grep 'Total Tests: 1'
+          ./build/openexplicit --backend metal --detect-hardware --json > build/metal.json
+          python3 - <<'PY'
+          import json
+          h = json.load(open("build/metal.json"))
+          assert h["metal_available"] is bool(h["metal_gpus"])
+          assert [d for d in h["gpus"] if d["backend"] == "metal"] == h["metal_gpus"]
+          for d in h["metal_gpus"]:
+              assert d["name"] and d["unified_memory"] and d["vram_total_mb"] > 0
+              assert d["max_threads_per_group"] > 0
+          PY
 
       - name: CLI smoke test (decks, native databases, live control and restart)
         shell: bash
@@ -248,9 +264,12 @@ jobs:
           "$BIN" --deck ci_crater.k --threads 4 --steps 800 --load-ckpt ci_rc.bin --vtk ci_crater.vtk --json ci_crater.json
 
   cuda-compile:
-    name: CUDA 12.1 (compile and link)
+    name: CUDA ${{ matrix.cuda }} (compile and link)
+    strategy:
+      matrix:
+        cuda: ["12.1.1", "12.8.1"]
     runs-on: ubuntu-24.04
-    container: nvidia/cuda:12.1.1-devel-ubuntu22.04
+    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
@@ -317,10 +336,11 @@ jobs:
         sanitizer: ["address,undefined", "thread"]
     steps:
       - uses: actions/checkout@v4
-      - name: Configure instrumented CPU build
+      - name: Configure instrumented CPU and Metal build
         run: |
           cmake -S . -B build -DOPENEXPLICIT_ENABLE_CUDA=OFF -DOPENEXPLICIT_TEST_TIMEOUT=1500 \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OBJCXX_FLAGS_RELEASE="-O2 -gline-tables-only -DNDEBUG -fno-omit-frame-pointer -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all" \
             -DCMAKE_CXX_FLAGS_RELEASE="-O2 -gline-tables-only -DNDEBUG -fno-omit-frame-pointer -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all"
       - name: Build
         run: cmake --build build --parallel 4

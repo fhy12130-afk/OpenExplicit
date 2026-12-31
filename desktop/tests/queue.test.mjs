@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendEvents, createJob, nextJob, validConfig } from "../src/queue.ts";
+import { appendEvents, createJob, metalGpus, nextJob, validConfig } from "../src/queue.ts";
 
 const settings = { sshHost: "" };
 const ready = name => ({...createJob(name), status: "ready"});
@@ -51,4 +51,20 @@ test("streaming preserves origin, latest telemetry and bounded log history", () 
   const resumed = appendEvents(live, [{ipc:{step:10000, sense_switch:"resume"}}, {source:"stderr", line:"solver"}]);
   assert.equal(resumed.status, "running");
   assert.equal(resumed.logs.at(-1), "[stderr] solver");
+});
+
+test("Metal scheduling requires a live device and explicit FP32 settings", () => {
+  const job = ready("hex8.k");
+  const gpu = {backend:"metal", index:0, name:"Apple M5", vram_total_mb:10923, unified_memory:true, max_threads_per_group:1024};
+  const hw = {cuda_available:false, metal_available:true, gpus:[gpu], metal_gpus:[gpu]};
+  assert.deepEqual(metalGpus(hw), [gpu]);
+  assert.deepEqual(metalGpus({metal_available:true, metal_gpus:[gpu]}), [gpu]);
+  assert.deepEqual(metalGpus({gpus:[{index:0}, gpu]}), [gpu]);
+  job.config.backend = "metal";
+  assert.equal(nextJob([job], "all", settings, hw), undefined); // CPU default is FP64.
+  job.config.precision = "fp32";
+  assert.equal(nextJob([job], "all", settings, hw), job);
+  assert.equal(nextJob([job], "all", settings, {...hw, metal_available:false}), undefined);
+  assert.ok(!validConfig(job.config, settings, {cuda_available:true, gpus:[{index:0}]}));
+  assert.ok(!validConfig({...job.config, postModal:1}, settings, hw));
 });

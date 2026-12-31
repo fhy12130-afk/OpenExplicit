@@ -3,22 +3,25 @@ import {
   Gauge, Layers3, Network, RefreshCw, Settings2, SlidersHorizontal,
 } from "lucide-react";
 import { useState } from "react";
-import { validConfig } from "../queue";
+import { metalGpus, validConfig } from "../queue";
 import { peekLines } from "../api/tauri";
-import { memory, useText } from "../locale";
+import { memory, metalLabel, useText } from "../locale";
 import { basename, busy, formats, type Blocker, type Config, type HardwareInfo, type Job, type Settings, type Snippet } from "../types";
 import { Modal, PathField } from "./Shared";
 
-function Usage({label, estimate, free, total}: {label: string; estimate: number; free?: number; total?: number}) {
+function Usage({label, estimate, free, total, recommended}: {
+  label: string; estimate: number; free?: number; total?: number; recommended?: number;
+}) {
   const t = useText();
-  const over = free !== undefined && estimate > free;
+  const over = free !== undefined && estimate > free || recommended !== undefined && estimate > recommended;
   return <div className={over ? "usage warning" : "usage"}>
     <div className="row between"><b>{label}</b>
       <span className="mono">{memory(estimate)} / {free === undefined ? "—" : memory(free)}</span>
     </div>
     <progress value={free === undefined ? 0 : Math.min(estimate, free || 1)} max={free || 1}/>
-    <div className="row between small"><span>{over && <><AlertTriangle/>{t("预计超过可用容量", "Exceeds available capacity")}</>}</span>
-      <span className="muted">{total === undefined ? t("无本机容量数据", "Local capacity unavailable") : t("总容量 ", "Total ") + memory(total)}</span>
+    <div className="row between small"><span>{over && <><AlertTriangle/>{t("预计超出预算", "Over budget")}</>}</span>
+      <span className="muted">{recommended !== undefined ? t("建议工作集 ", "Recommended working set ") + memory(recommended)
+        : total === undefined ? t("无本机容量数据", "Local capacity unavailable") : t("总容量 ", "Total ") + memory(total)}</span>
     </div>
   </div>;
 }
@@ -52,13 +55,13 @@ function SourceModal({blocker, close, snippet, error}: {
   </Modal>;
 }
 
-function Choice<T extends string>({label, options, value, change}: {
-  label: string; options: T[]; value: T; change: (v: T) => void;
+function Choice<T extends string>({label, options, value, change, lockReason}: {
+  label: string; options: T[]; value: T; change: (v: T) => void; lockReason?: string;
 }) {
-  return <div className="field">
+  return <div className="field" title={lockReason}>
     <span>{label}</span>
     <div className="segments">
-      {options.map(v => <button key={v} aria-pressed={value === v} onClick={() => change(v)}>{v}</button>)}
+      {options.map(v => <button key={v} aria-pressed={value === v} disabled={!!lockReason && value !== v} onClick={() => change(v)}>{v}</button>)}
     </div>
   </div>;
 }
@@ -79,7 +82,10 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
   const {report: r, config: c} = job;
   const set = (patch: Partial<Config>) => update({...c, ...patch});
   const blockers = r?.unsupported_blockers ?? [];
-  const gpu = hardware?.gpus[0];
+  const cuda = hardware?.gpus?.find(g => g.backend !== "metal");
+  const metal = metalGpus(hardware)[0];
+  const useMetal = c.backend === "metal";
+  const showMetal = metal && (useMetal || !cuda);
   const remote = c.backend === "ssh";
   const automatic = t("按模型", "Deck");
   const optionalNumber = (text: string) => text === "" ? undefined : Number(text);
@@ -114,8 +120,12 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
         </div>
         <div className="card memory stack">
           <Usage label="CPU RAM" estimate={r.estimated_cpu_ram_mb} free={hardware?.ram_available_mb} total={hardware?.ram_total_mb}/>
-          <Usage label={"VRAM · " + c.precision.toUpperCase()} estimate={c.precision === "fp32" ? r.estimated_gpu_vram_fp32_mb : r.estimated_gpu_vram_fp64_mb} free={gpu?.vram_free_mb} total={gpu?.vram_total_mb}/>
-          <div className="muted small">{gpu ? "#" + gpu.index + " · " + gpu.name : t("未检测到可用 NVIDIA GPU", "No available NVIDIA GPU")}</div>
+          {showMetal ? <Usage label={"Metal · FP32 · " + t("共享内存", "shared RAM")} estimate={r.estimated_gpu_vram_fp32_mb}
+            free={hardware?.ram_available_mb} recommended={metal.vram_total_mb}/> : <>
+            <Usage label={"VRAM · " + c.precision.toUpperCase()} estimate={c.precision === "fp32" ? r.estimated_gpu_vram_fp32_mb : r.estimated_gpu_vram_fp64_mb}
+              free={cuda?.vram_free_mb} total={cuda?.vram_total_mb}/>
+            <div className="muted small">{cuda ? "#" + cuda.index + " · " + cuda.name : t("未检测到可用 GPU", "No available GPU")}</div>
+          </>}
         </div>
       </>}
     </section>
@@ -126,9 +136,17 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
           <span>{t("计算设备", "Compute device")}</span>
           <div className="segments devices">
             <button onClick={() => set({backend: "cpu"})} aria-pressed={c.backend === "cpu"}><Cpu/>CPU</button>
-            <button disabled={!hardware?.cuda_available} title={gpu?.name ?? t("CUDA 不可用", "CUDA unavailable")}
-              onClick={() => set({backend: "gpu"})} aria-pressed={c.backend === "gpu"}><Layers3/>NVIDIA GPU</button>
+            {(!metal || hardware?.cuda_available || c.backend === "gpu") &&
+              <button disabled={!hardware?.cuda_available} title={cuda?.name ?? t("CUDA 不可用", "CUDA unavailable")}
+                onClick={() => set({backend: "gpu"})} aria-pressed={c.backend === "gpu"}><Layers3/>NVIDIA GPU</button>}
             <button onClick={() => set({backend: "ssh"})} aria-pressed={remote}><Network/>SSH</button>
+            {(metal || useMetal) && <button className="metal" disabled={!metal} aria-pressed={useMetal}
+              title={t("仅适用于显式 Hex8 实体。含壳、梁或接触的模型请选 CPU。", "Explicit Hex8 solids only. Choose CPU for shells, beams or contact.")}
+              onClick={() => set({backend: "metal", precision: "fp32"})}>
+              <Layers3/><span>Apple GPU (Metal · FP32)
+                <small>{metal ? metalLabel(metal, t) : t("Metal 不可用", "Metal unavailable")}</small>
+              </span>
+            </button>}
           </div>
         </div>
         {remote ? <div className="info stack">
@@ -141,7 +159,9 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
             {Array.from({length: hardware?.cpu_cores || 16}, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
           </select>
         </label>}
-        <Choice label={t("计算精度", "Precision")} options={["FP32", "FP64"]} value={c.precision.toUpperCase()} change={v => set({precision: v === "FP32" ? "fp32" : "fp64"})}/>
+        <Choice label={t("计算精度", "Precision")} options={["FP32", "FP64"]} value={c.precision.toUpperCase()}
+          lockReason={useMetal ? t("Apple Metal 硬件原生支持 FP32", "Apple Metal supports FP32 natively") : undefined}
+          change={v => set({precision: v === "FP32" ? "fp32" : "fp64"})}/>
         <Choice label={t("装配方式", "Assembly")} options={["Gather", "Atomic"]} value={c.assembly === "gather" ? "Gather" : "Atomic"} change={v => set({assembly: v === "Gather" ? "gather" : "atomic"})}/>
         <div className="field">
           <div className="row"><Database/>{remote ? t("输出并下载", "Write and fetch") : t("输出格式", "Outputs")}</div>
@@ -175,7 +195,9 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
             <PathField label={t("串联前一阶段 dynain", "Chain previous dynain")} value={c.dynain ?? ""} change={v => set({dynain: v || undefined})}/>
           </div>
         </details>
-        {!validConfig(c, settings, hardware) && <p className="warning">{t("请检查计算设备、路径和正数参数。", "Check device, paths and positive numeric values.")}</p>}
+        {useMetal && c.postModal !== undefined
+          ? <p className="warning">{t("Metal 不支持后模态分析。请在高级设置中清空后模态阶数或改用 CPU。", "Clear post-modal modes in Advanced settings or switch to CPU. Metal supports explicit analysis only.")}</p>
+          : !validConfig(c, settings, hardware) && <p className="warning">{t("请检查计算设备、路径和正数参数。", "Check device, paths and positive numeric values.")}</p>}
       </fieldset>
     </section>
     {source && <SourceModal {...source} close={() => setSource(undefined)}/>}

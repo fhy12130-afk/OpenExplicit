@@ -107,3 +107,10 @@
 - [x] [OpenExplicit Desktop](desktop/README.md) 支持串行队列、独立子进程、实时监测、控制命令、原尺度 VTU 预览、阶段串联、LS-DYNA 提取脚本和独立输入卡 SSH 计算。
 - [x] [发布工作流](.github/workflows/release.yml) 生成 Windows x64、Linux x64、macOS arm64 安装包和便携包，汇总 SHA256 校验值。
 - [x] 已完成 macOS 20/20 CTest、Ubuntu `g++ 13.3 -Werror` 动态插件零 CUDA 链接实测、前端 `npm run build` + 3/3 队列测试、Tauri v2 完整 `cargo test` 12/12 及实机打包原生 `OpenExplicit Desktop.app`（`17.50 MiB`，内置 CLI 可运行）；Windows/Linux/macOS 三端安装包由 `.github/workflows/release.yml` 自动构建并上传至 Release `v2.0.0`。
+
+## M17 · Apple Silicon 原生 Metal 后端（`v2.1.0`）
+
+- [x] [Metal 后端](STRUCTURAL.md#m17-apple-silicon-metal)使用系统框架、统一内存与运行时编译的着色器，支持 FP32 显式 Hex8 单点和八点积分、弹性、J2 及 K&C 材料，提供 Gather 和 Atomic 两种装配方式。
+- [x] CLI 与[桌面工作站](desktop/README.md)识别 Apple GPU。指定 Metal 时检查精度与模型，`--backend auto` 可回退多线程 CPU。
+- [x] [M17 测试](tests/test_m17_metal_gpu.cpp)加入 CPU 对照、平移、检查点续算、模型适用范围检查和十万单元基准。无设备时明确标记跳过实机计算。
+- [ ] 在 Apple Silicon 实机上用 `OPENEXPLICIT_REQUIRE_METAL=1` 记录数值误差与耗时，按材料和装配方式报告 `ns/zone-cycle`。

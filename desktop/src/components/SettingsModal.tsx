@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { useText } from "../locale";
+import { metalLabel, useText } from "../locale";
+import { metalGpus } from "../queue";
 import type { HardwareInfo, Settings } from "../types";
 import { Modal, PathField } from "./Shared";
 
@@ -12,7 +13,9 @@ export default function SettingsModal({settings, save, close, hardware}: {
     {hardware && <div className="info">
       <b>{hardware.os} · {hardware.arch} · {hardware.cpu_cores} CPU</b>
       <p>CUDA {t("驱动", "driver")} {hardware.cuda_driver_available ? "✓" : "—"} · {t("插件", "plugin")} {hardware.cuda_plugin_loaded ? "✓" : "—"}</p>
-      {hardware.gpus.map(g => <p key={g.index}>#{g.index} {g.name} · SM {g.compute_cap} · {g.vram_free_mb} / {g.vram_total_mb} MiB</p>)}
+      {hardware.gpus?.filter(g => g.backend !== "metal").map(g =>
+        <p key={g.index}>#{g.index} {g.name} · SM {g.compute_cap} · {g.vram_free_mb} / {g.vram_total_mb} MiB</p>)}
+      {metalGpus(hardware).map(g => <p key={g.index}>#{g.index} {metalLabel(g, t)} · {g.max_threads_per_group} {t("线程/组", "threads/group")}</p>)}
     </div>}
     {(["solver", "paraview", "lsprepost", "lsdyna"] as const).map((key, i) =>
       <PathField key={key} label={["OpenExplicit", "ParaView", "LS-PrePost", "LS-DYNA"][i]} value={draft[key]}

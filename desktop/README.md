@@ -1,4 +1,4 @@
-# OpenExplicit Desktop 2.0.0
+# OpenExplicit Desktop 2.1.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
@@ -7,9 +7,15 @@
 1. 安装对应平台的桌面包，或完整解压 Windows 便携包。界面默认中文，右上角可切换 EN 与明暗主题。设置保存在本机，队列仅保留在当前窗口。
 2. 拖入 [m9_impact.k](../examples/m9_impact.k) 或包含模型的目录。目录会递归导入每个 `.k`，包括子模型。请移除只用于 `*INCLUDE` 的片段。导入顺序按路径排列，预检一次处理一份文件。
 3. 展开支持和兼容忽略列表。红色项会阻止运行，点击可查看源文件中的原始行和上下文。修改输入后重新检查。预检不组装网格，不能保证求解收敛或所有引用有效。
-4. 选 CPU 线程数、NVIDIA GPU 或 SSH，再选精度、装配和输出。内存栏按所选精度对比**本机**最近一次探测的可用量，黄色表示估算值超出余量。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
+4. 选 CPU、NVIDIA GPU、Apple GPU 或 SSH，再选精度、装配和输出。内存栏显示**本机**最近一次探测的可用量，黄色表示估算值超出预算。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
 5. 运行单个作业或启动队列。队列按顺序等待预检、跳过阻塞和失败项。暂停派发只影响后续作业。切换到实时监测可暂停当前求解。进度按累计步数或终止时间计算，ETA 为按运行进度外推的估计。
 6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览仅提供模拟数据。
+
+## Apple GPU (Metal · FP32)
+
+在 Apple Silicon 上，选中 **Apple GPU (Metal · FP32)** 后精度锁定为 FP32。顶栏的共享显存数值表示 Metal 建议工作集大小，CPU 与 GPU 共用系统内存。预检会同时对照可用内存和建议工作集。Metal 适用于受支持的纯 Hex8 显式模型。含壳、梁、接触或隐式分析的模型请选 CPU。若选项未出现，请在设置中检查求解器路径，并刷新硬件。
+
+The workbench reads `--detect-hardware --json` from the selected sidecar. Choosing Apple GPU sends `--backend metal --prec fp32`. The badge shows Metal’s recommended working set. The GPU shares the system RAM shown in preflight. Use CPU for FP64, shells, beams, contact and implicit analyses. An unsupported deck selected for Metal produces a solver diagnostic in the console.
 
 ## Controls, files and restart
 
@@ -49,7 +55,7 @@ Supply an OpenSSH alias or `user@host` with working noninteractive authenticatio
 
 ## Build from source
 
-Use Node 22.13+ in the 22.x line, npm, current stable Rust, CMake 3.24+, C++17 and the [Tauri v2 platform prerequisites](https://v2.tauri.app/start/prerequisites/). Run from the repository root on macOS or Linux.
+Use Node 22.13+ in the 22.x line, npm, current stable Rust, CMake 3.24+, C++17 and the [Tauri v2 platform prerequisites](https://v2.tauri.app/start/prerequisites/). Run from the repository root on macOS or Linux. On macOS the sidecar includes Metal by default. Set `-DOPENEXPLICIT_ENABLE_METAL=OFF` for a build without it.
 
 ```sh
 cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON

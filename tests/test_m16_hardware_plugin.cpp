@@ -54,10 +54,16 @@ void hardware() {
     std::ofstream("schema.py") << R"PY(import json, pathlib, subprocess, sys
 h = json.load(open("hardware.json"))
 assert h["os"] and h["arch"] and isinstance(h["gpus"], list)
-assert all(isinstance(h[k], bool) for k in ("cuda_plugin_loaded","cuda_driver_available","cuda_available"))
+assert all(isinstance(h[k], bool) for k in ("cuda_plugin_loaded","cuda_driver_available","cuda_available","metal_available"))
+assert h["metal_gpus"] == [d for d in h["gpus"] if d["backend"] == "metal"]
+assert h["metal_available"] == bool(h["metal_gpus"])
 for d in h["gpus"]:
-    assert d["name"] and d["index"] >= 0 and float(d["compute_cap"]) > 0
-    assert 0 <= d["vram_free_mb"] <= d["vram_total_mb"]
+    assert d["name"] and d["index"] >= 0
+    if d["backend"] == "metal":
+        assert d["unified_memory"] is True and d["vram_total_mb"] > 0 and d["max_threads_per_group"] > 0
+    else:
+        assert d["backend"] == "cuda" and float(d["compute_cap"]) > 0
+        assert 0 <= d["vram_free_mb"] <= d["vram_total_mb"]
 p = json.load(open("peek.json"))
 assert [l["highlight"] for l in p["lines"]] == [False,True,False] and p["lines"][1]["text"] == "*MAT_999"
 c = json.load(open("blocked.json"))

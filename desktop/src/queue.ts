@@ -33,6 +33,12 @@ export function appendEvents(job: Job, batch: SolverEvent[]): Job {
   return next;
 }
 
+// A probe can expose the same Metal devices in the combined and dedicated lists.
+export function metalGpus(hw?: HardwareInfo) {
+  if (!hw || hw.metal_available === false) return [];
+  return hw.metal_gpus?.length ? hw.metal_gpus : hw.gpus?.filter(g => g.backend === "metal") ?? [];
+}
+
 export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo): boolean {
   const whole = (n: number) => Number.isInteger(n) && n > 0 && n <= 2147483647;
   return (cfg.threads === 0 || whole(cfg.threads))
@@ -40,6 +46,7 @@ export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo):
     && (cfg.tend === undefined || Number.isFinite(cfg.tend) && cfg.tend > 0)
     && (cfg.postModal === undefined || whole(cfg.postModal))
     && (cfg.backend !== "gpu" || !!hw?.cuda_available)
+    && (cfg.backend !== "metal" || cfg.precision === "fp32" && cfg.postModal === undefined && metalGpus(hw).length > 0)
     && (cfg.backend !== "ssh" || !!settings.sshHost && !cfg.dynain && !cfg.checkpoint);
 }
 

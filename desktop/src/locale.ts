@@ -1,5 +1,5 @@
 import { createContext, useContext } from "react";
-import type { Lang, Status } from "./types";
+import type { Lang, MetalGpu, Status } from "./types";
 
 export const Locale = createContext<Lang>("zh");
 export function useText() {
@@ -21,4 +21,7 @@ export function duration(seconds: number) {
 }
 export function memory(mb: number) {
   return mb < 1024 ? Math.ceil(mb) + " MiB" : (mb / 1024).toFixed(1) + " GiB";
+}
+export function metalLabel(gpu: MetalGpu, t: ReturnType<typeof useText>) {
+  return `${gpu.name} (Metal · ${memory(gpu.vram_total_mb)} ${t("共享显存", "shared")})`;
 }

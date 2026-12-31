@@ -8,6 +8,21 @@ export type Settings = {
   lsdyna: string;
   sshHost: string;
 };
+interface Gpu {
+  index: number;
+  name: string;
+  vram_total_mb: number;
+}
+interface CudaGpu extends Gpu {
+  backend?: "cuda"; // 2.0 sidecars returned untagged CUDA entries.
+  vram_free_mb: number;
+  compute_cap: string;
+}
+export interface MetalGpu extends Gpu {
+  backend: "metal";
+  unified_memory: boolean;
+  max_threads_per_group: number;
+}
 export interface HardwareInfo {
   cpu_cores: number;
   ram_total_mb: number;
@@ -17,9 +32,9 @@ export interface HardwareInfo {
   cuda_driver_available: boolean;
   cuda_plugin_loaded: boolean;
   cuda_available: boolean;
-  gpus: {
-    index: number; name: string; vram_total_mb: number; vram_free_mb: number; compute_cap: string;
-  }[];
+  gpus?: (CudaGpu | MetalGpu)[];
+  metal_available?: boolean;
+  metal_gpus?: MetalGpu[];
 }
 export interface Blocker { keyword: string; file: string; line: number; reason: string }
 export interface CheckReport {
@@ -39,7 +54,7 @@ export interface Snippet {
 export const formats = ["d3plot", "binout", "ascii", "vtu", "csv", "dynain"] as const;
 export type Format = typeof formats[number];
 export type Config = {
-  backend: "cpu" | "gpu" | "ssh";
+  backend: "cpu" | "gpu" | "metal" | "ssh";
   threads: number;
   precision: "fp32" | "fp64";
   assembly: "gather" | "atomic";
