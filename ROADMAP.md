@@ -55,7 +55,10 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
 - [x] 矩形/圆管/工字形/箱形与截面合力梁（`ELFORM=1,2` + `*INTEGRATION_BEAM`）、三维轴力桁架（`ELFORM=3`）、只拉预应力钢束索（`ELFORM=6` + `*MAT_071`）、离散弹簧/粘滞与非线性滞回阻尼器（`*ELEMENT_DISCRETE` `S01/S02/S04/S05/S08`）及集中节点质量（`*ELEMENT_MASS[_NODE_SET]`）。
 - [x] 跨实体-板壳-梁索-离散-刚体共用物理节点 6-DOF 统一耦合装配、`1×` 真实变形尺度原生壳/线单元 VTK 导出、向后兼容 v1–v3 的 v4 无损断点续算，以及全平台多线程 CPU 与 NVIDIA RTX 4080 CUDA GPU 对照验证（参阅[混合结构算例](examples/m7_mixed.k)与[验证记录](STRUCTURAL.md#m7-verification)）。
 
-## v0.8 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式子集演进计划
-- [ ] **M8 (`v0.8.0`) · GPU `LBVH` 通用三维多体接触层**：可变形体-可变形体 / 刚体-可变形体 `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE`、`NODES_TO_SURFACE`、`AUTOMATIC_SINGLE_SURFACE` 自接触、`ERODING_SURFACE_TO_SURFACE` 侵蚀实时外表面重构与 `TIED` 异构网格绑定接触。
+## M8 · 三维空间哈希通用多体摩擦接触、单面自接触、侵蚀暴露面重构与异构网格绑定（已完成 · `v0.8.0`）
+- [x] CPU 与 CUDA 全驻留同源三维空间哈希宽相（含超大面片溢出链表）+ 双线性 `Quad4` Newton/边界约束与 `Tri3` 重心窄相投影：统一支持 `*CONTACT_[AUTOMATIC_]SURFACE_TO_SURFACE`、`*CONTACT_[AUTOMATIC_]NODES_TO_SURFACE`、`*CONTACT_AUTOMATIC_SINGLE_SURFACE` 单面屈曲折叠自接触、`*CONTACT_ERODING_*` 侵蚀实时外表面重构及 `*CONTACT_TIED_*` 非匹配异构网格绑定（保留原有 M3c `+Y` 刚板快速路径兼容）。
+- [x] `SOFT=0/1` 接触罚刚度与异质模量折减、速度相关库仑粘滑摩擦弹簧、有限间隙力偶矩精确平衡（自由碰撞线动量与空间角动量漂移 `< 1e-10`）、6-DOF 刚体接触力螺旋耦合、按接口三向接触合力输出及向后兼容的 v5 无损断点续算（参见[斜向落锤算例](examples/m8_oblique_drop.k)与[四组 R12 对照记录](STRUCTURAL.md#m8-verification)）。
+
+## v0.9 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式子集演进计划
 - [ ] **M9 (`v0.9.0`) · 现代二进制场与双向重启动生态**：零依赖二进制 XML `.vtu` + `.pvd` 严格 `1×` 真实变形尺度时间序列动画、LS-DYNA 兼容 `glstat/matsum/spcforc/rcforc/rbdout/nodout/secforc/elout` 时程 CSV 与完整双向 `dynain` 导出接棒。
 - [ ] **M10 (`v1.0.0`) · 12 工况跨领域工程盲测验证矩阵与 `v1.0.0` 正式版发布**。

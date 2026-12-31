@@ -254,7 +254,7 @@ class Reader {
     std::vector<Velocity> velocities;
     Table<Card> boxes;
     std::vector<std::pair<bool,Card>> node_loads;
-    Table<std::vector<int>> node_sets, part_sets, beam_sets;
+    Table<std::vector<int>> node_sets, part_sets, beam_sets, shell_sets;
     std::vector<BoundaryCard> boundaries;
     Table<int> solid_sections;
     Table<std::vector<int>> solid_sets;
@@ -264,8 +264,7 @@ class Reader {
     DeckLocation gravity_source{};
     std::vector<Card> rigid_loads, rigid_merges, extra_nodes, extra_sets, section_planes;
     std::vector<std::pair<Card,Card>> cnrbs;
-    bool has_contact = false;
-    Card contact_pair{};
+    std::vector<DeckLocation> contact_sources;
     std::vector<SolidHistory> early_stress;
     std::vector<BeamHistory> early_beam_stress;
 
@@ -882,24 +881,56 @@ class Reader {
         }
     }
 
-    void read_contact() {
-        if (has_contact) throw std::runtime_error("Multiple contact interfaces are unsupported");
-        has_contact = true;
-        auto& plate = model.plate;
-        contact_pair = card(2);
-        const auto v = card(5);
-        plate.mu = T(v[0]);
-        plate.vdc = T(v[4]);
-        if (data()) card(1); // SFS/SFM
-        // SOFT/SOFSCL follow the basic cards. Also accept a filler card.
-        if (data()) {
-            auto soft = card(2);
-            if (data()) {
-                const auto fifth = card(2);
-                if ((!soft[0] && !soft[1]) || (fifth[0]==1 || fifth[0]==2)) soft = fifth;
-            }
-            plate.sofscl = soft[1]>0 ? T(soft[1]) : T(.1);
+    void read_contact(const std::string& key, int id) {
+        auto& c=model.contacts.emplace_back();
+        c.id=id;
+        c.automatic=key.find("_AUTOMATIC_")!=std::string::npos;
+        c.eroding=key.find("_ERODING_")!=std::string::npos;
+        if (key=="*CONTACT_TIED_SHELL_EDGE_TO_SURFACE") c.kind=ContactKind::TiedEdge;
+        else if (key=="*CONTACT_TIED_NODES_TO_SURFACE") c.kind=ContactKind::TiedNodes;
+        else if (key=="*CONTACT_TIED_SURFACE_TO_SURFACE") c.kind=ContactKind::TiedSurface;
+        else if (key.find("_NODES_TO_SURFACE")!=std::string::npos) c.kind=ContactKind::Nodes;
+        else if (key.find("_SINGLE_SURFACE")!=std::string::npos) c.kind=ContactKind::Single;
+        const bool single=c.kind==ContactKind::Single;
+        const bool nodal=c.kind==ContactKind::Nodes || c.kind==ContactKind::TiedNodes;
+        line.resize(rtrim(line).size()); // legacy two-field PID pair with fixed-width padding
+        const auto a=card(8,single ? 1 : 2);
+        contact_sources.push_back(a.source);
+        c.ssid=integer(a[0]); c.msid=integer(a[1]);
+        c.sstyp=a.count>=3 ? integer(a[2]) : nodal ? 4 : 3;
+        c.mstyp=a.count>=4 ? integer(a[3]) : 3;
+        if (single && c.ssid==0) c.sstyp=5;
+        c.sboxid=integer(a[4]); c.mboxid=integer(a[5]);
+        c.spr=integer(a[6]); c.mpr=integer(a[7]);
+        if (c.sstyp<0 || c.sstyp>5 || (c.sstyp==4 && !nodal && c.kind!=ContactKind::TiedEdge) ||
+            (!single && (c.mstyp<0 || c.mstyp>5 || c.mstyp==4))) {
+            where=a.source;
+            throw std::runtime_error("Unsupported contact SSTYP or MSTYP");
         }
+        if (data()) {
+            const auto b=card();
+            c.fs=b[0]; c.fd=b[1]; c.dc=b[2]; c.vc=b[3]; c.vdc=b[4];
+            c.penchk=b[5]; c.bt=b[6]; if (b[7]>0) c.dt=b[7];
+        }
+        if (data()) {
+            const auto d=card();
+            c.sfs=scale(d[0]); c.sfm=scale(d[1]); c.sst=d[2]; c.mst=d[3];
+            c.sfst=scale(d[4]); c.sfmt=scale(d[5]); c.fsf=scale(d[6]); c.vsf=scale(d[7]);
+        }
+        if (!data()) return;
+        auto soft=card();
+        if (c.eroding && soft[1]==std::trunc(soft[1]) && soft[2]==std::trunc(soft[2]) &&
+            !soft[3] && !soft[4] && !soft[5] && !soft[6] && !soft[7]) {
+            c.isym=integer(soft[0]); c.erosop=integer(soft[1]); c.iadj=integer(soft[2]);
+            if (!data()) return;
+            soft=card();
+        } else if (!c.eroding && !soft[0] && !soft[1] && data()) {
+            // Legacy plate decks may insert an empty filler before Card A.
+            const auto fifth=card(2);
+            if (fifth[0]==1 || fifth[0]==2) soft=fifth;
+        }
+        c.soft=integer(soft[0]);
+        if (soft[1]>0) c.sofscl=soft[1];
     }
 
     void classify(const std::string& key, KeywordSupport support, const std::string& reason={}) {
@@ -1033,7 +1064,7 @@ class Reader {
         } else if (key=="*SET_SEGMENT" || key=="*SET_SEGMENT_LIST") {
             auto& faces=segment_sets[integer(card(1)[0])];
             require_data();
-            while (data()) faces.push_back(card(4,3));
+            while (data()) faces.push_back(card(4,2)); // tied edges may contain just two NIDs
         } else if (key=="*LOAD_BLAST_ENHANCED") read_blast(key,header);
         else if (key=="*LOAD_BLAST_SEGMENT" || key=="*LOAD_BLAST_SEGMENT_SET") {
             const bool set=key=="*LOAD_BLAST_SEGMENT_SET";
@@ -1045,8 +1076,9 @@ class Reader {
             while (data()) face_cards.push_back({SurfaceLoad::Kind::Impedance,true,card(3)});
         } else if (key=="*LOAD_NODE_POINT" || key=="*LOAD_NODE_SET") {
             while (data()) node_loads.emplace_back(key=="*LOAD_NODE_SET",card(8,3));
-        } else if (key=="*SET_NODE_LIST") read_set(node_sets);
-        else if (key=="*SET_PART_LIST") read_set(part_sets);
+        } else if (key=="*SET_NODE_LIST" || key=="*SET_NODE") read_set(node_sets);
+        else if (key=="*SET_PART_LIST" || key=="*SET_PART") read_set(part_sets);
+        else if (key=="*SET_SHELL_LIST" || key=="*SET_SHELL") read_set(shell_sets);
         else if (key=="*SET_BEAM_LIST") read_set(beam_sets);
         else if (key=="*SET_SOLID") read_set(solid_sets);
         else if (key=="*DELETE_PART") read_delete(deleted_parts);
@@ -1094,8 +1126,7 @@ class Reader {
             const auto a = card(7);
             model.cbis = true;
             model.ncoup = a[6]>0 ? integer(a[6]) : 2;
-        } else if (key=="*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE") read_contact();
-        else if (key=="*DATABASE_CROSS_SECTION_PLANE") {
+        } else if (key=="*DATABASE_CROSS_SECTION_PLANE") {
             section_planes.push_back(card(7,7));
         }
     }
@@ -1132,6 +1163,14 @@ class Reader {
             const auto header = where;
             next(name=="*INITIAL_STRESS_SOLID");
             if (support==KeywordSupport::Supported && name!="*KEYWORD") {
+                const bool contact=name.find("*CONTACT_")==0;
+                int cid=0;
+                if (data() && key.heading && contact) {
+                    // Both _ID and _TITLE consume exactly one heading. CID
+                    // may touch the title in I10 format, or be absent.
+                    const Text field=trim(Text(line).substr(0,10));
+                    if (!number(field.substr(0,field.find_first_of(", \t")),cid)) cid=0;
+                }
                 if (data() && (key.heading || (name=="*PART" && !part_data())))
                     next(name=="*INITIAL_STRESS_SOLID");
                 if (!data() || header.file!=where.file) {
@@ -1147,7 +1186,8 @@ class Reader {
                     for (; data(); next()) source.add_path(line,where,name=="*INCLUDE_PATH_RELATIVE");
                 } else if (name=="*PARAMETER" || name=="*PARAMETER_EXPRESSION") {
                     for (; data(); next()) source.variables.define(line,name=="*PARAMETER_EXPRESSION",key.local);
-                } else block(name,header);
+                } else if (contact) read_contact(name,cid);
+                else block(name,header);
             }
             while (data()) next(); // Compat, blocker payloads and optional tails.
         }
@@ -1371,6 +1411,58 @@ class Reader {
         info.mass_count=model.point_masses.size();
     }
 
+    // M3c searches only the upper skin of the entire deformable solid mesh.
+    // Restrict that shortcut to its original rectangular +Y platen and Y
+    // actuator. A free drop, mixed pair, or another interface needs 3D search.
+    int legacy_plate(const std::set<int>& rigid_pids, PlateMesh& plate) {
+        if (model.contacts.size()!=1 || rigid_pids.size()!=1 || rigid_solids.empty() ||
+            !rigid_shells.empty() || !rigid_beams.empty() || !cnrbs.empty() ||
+            !velocities.empty() || solids.empty() || !shells.empty()) return 0;
+        const auto& c=model.contacts.front();
+        if (!c.automatic || c.kind!=ContactKind::Surface || c.bt>0 || c.dt<model.cfg.tend ||
+            c.sst || c.mst || c.dc || c.sfs!=1 || c.sfm!=1 || c.sboxid || c.mboxid) return 0;
+        const int pid=*rigid_pids.begin();
+        auto only=[&](int id,int type,int part) {
+            if (type==3) return id==part;
+            if (type!=2) return false;
+            const auto it=part_sets.find(id);
+            return it!=part_sets.end() && it->second.size()==1 && it->second.front()==part;
+        };
+        const int target=solids.front().pid;
+        if (!((only(c.ssid,c.sstyp,pid) && only(c.msid,c.mstyp,target)) ||
+              (only(c.msid,c.mstyp,pid) && only(c.ssid,c.sstyp,target)))) return 0;
+        bool push=false;
+        for (const auto& bc : boundaries) {
+            const auto& a=bc.data;
+            if (!bc.rigid || a[0]!=pid) continue;
+            if (a[1]==2) push=true;
+            else {
+                const auto& motion=lookup(curves,integer(a[3]),"plate curve");
+                for (auto p : motion) if (p.value!=0) return 0;
+            }
+        }
+        for (const auto& a : rigid_loads) if (a[0]==pid) {
+            if (a[1]==2) push=true;
+            else if (a[1]<4) return 0;
+        }
+        if (!push) return 0;
+        for (const auto& e : rigid_solids) {
+            if (solid_corners(e.form)!=8) return 0;
+            Vec<double> p[8]{};
+            for (int a=0; a<8; ++a) p[a]=nodes[e.n[a]].x;
+            plate.add(p);
+        }
+        const auto size=plate.hi-plate.lo;
+        if (std::abs(size.x*size.y*size.z-plate.volume)>1.e-6*plate.volume) return 0;
+        const double eps=1.e-6*std::max(size.x,std::max(size.y,size.z));
+        for (const auto& e : solids) {
+            if (e.pid!=target) return 0;
+            for (int a=0; a<solid_corners(e.form); ++a)
+                if (nodes[e.n[a]].x.y>plate.lo.y+eps) return 0;
+        }
+        return pid;
+    }
+
     int partition() {
         for (const auto& h : early_beam_stress) {
             where=h.source;
@@ -1468,36 +1560,26 @@ class Reader {
             shells.empty() && rigid_shells.empty() && discretes.empty() && model.point_masses.empty())
             throw std::runtime_error("No active elements");
 
-        int plate_pid=0;
+        PlateMesh plate;
+        const int plate_pid=legacy_plate(rigid_pids,plate);
         bool coupled=false;
-        if (has_contact) {
-            where=contact_pair.source;
-            std::set<int> candidates;
-            for (const auto& e : rigid_solids) candidates.insert(e.pid);
-            if (candidates.size()==1) plate_pid=*candidates.begin();
-            else for (int k=0; k<2; ++k) {
-                const int pid=integer(contact_pair[k]);
-                if (candidates.count(pid)) plate_pid=pid;
-            }
-            if (!plate_pid || solids.empty()) throw std::runtime_error("Expected rigid contact plate");
+        if (plate_pid) {
+            where=contact_sources.front();
+            const auto& c=model.contacts.front();
+            model.plate.mu=T(c.fs);
+            model.plate.vdc=T(c.vdc);
+            model.plate.sofscl=T(c.sofscl);
+            plate.finish(model.plate,materials.at(parts.at(plate_pid).mid));
+            model.contact=true;
+            model.contacts.clear();
             // Keep the existing plate integrator for its supported Y/RZ
             // contact problem. Never discard other forces or attachments.
-            PlateMesh plate;
-            for (const auto& e : rigid_solids) if (e.pid==plate_pid) {
-                where=e.source;
-                if (solid_corners(e.form)!=8) throw std::runtime_error("Expected Hex8 contact plate");
-                Vec<double> p[8];
+            for (const auto& e : rigid_solids) {
                 for (int a=0; a<8; ++a) {
                     const auto& node=nodes[e.n[a]];
                     if (node.solid>=0 || node.beam>=0) coupled=true;
-                    p[a]=node.x;
                 }
-                plate.add(p);
             }
-            model.contact=true;
-            plate.finish(model.plate,materials.at(parts.at(plate_pid).mid));
-            for (const auto& a : rigid_merges)
-                if (a[0]==plate_pid || a[1]==plate_pid) coupled=true;
             for (const auto& a : rigid_loads) if (a[0]==plate_pid) coupled=true;
             for (const auto& a : extra_nodes) if (a[0]==plate_pid) coupled=true;
             for (const auto& a : extra_sets) if (a[0]==plate_pid) coupled=true;
@@ -1505,12 +1587,8 @@ class Reader {
                 const auto& a=bc.data;
                 if (!bc.rigid || a[0]!=plate_pid) continue;
                 if (a[2]==1 || a[7]>0 || (a[6]>0 && a[6]<model.cfg.tend)) coupled=true;
-                if (a[1]!=2) {
-                    const auto& c=lookup(curves,integer(a[3]),"plate curve");
-                    for (auto point : c) if (point.value!=0) coupled=true;
-                }
             }
-            if (!node_loads.empty() || !velocities.empty() || !face_cards.empty()) coupled=true;
+            if (!node_loads.empty() || !face_cards.empty()) coupled=true;
             if (!coupled) rigid_pids.erase(plate_pid);
         }
         for (const auto& c : cnrbs) {
@@ -1831,6 +1909,13 @@ class Reader {
         return dof<4 ? dof-1 : dof-2;
     }
 
+    double rigid_volume(const Solid& e) const {
+        Vec<double> p[8]{};
+        for (int j=0; j<solid_corners(e.form); ++j)
+            p[j]=nodes[e.n[j]].x-nodes[e.n[0]].x;
+        return solid_geometry(e.form,p).volume;
+    }
+
     void make_rigid(int plate_pid) {
         const auto nbody=model.rigid_bodies.size();
         members.resize(nbody);
@@ -1860,10 +1945,8 @@ class Reader {
             if (e.pid==plate_pid) continue;
             where=e.source;
             const int i=body(e.pid), count=solid_corners(e.form);
-            Vec<double> p[8];
-            for (int j=0; j<count; ++j) p[j]=nodes[e.n[j]].x-nodes[e.n[0]].x;
             const double rho=materials.at(parts.at(e.pid).mid).a[1];
-            const double dm=solid_geometry(e.form,p).volume*rho/count;
+            const double dm=rigid_volume(e)*rho/count;
             if (!(dm>0 && std::isfinite(dm))) throw std::runtime_error("Invalid rigid mass");
             for (int a=0; a<count; ++a) add_point(i,e.pid,e.n[a],dm);
         }
@@ -1938,6 +2021,162 @@ class Reader {
         }
     }
 
+    ContactPoint contact_point(int n) const {
+        const auto& p=nodes[n];
+        if (p.rigid>=0) return {p.point,p.rigid};
+        if (p.solid>=0) return {p.solid,-1};
+        if (p.beam>=0) return {p.beam,-2};
+        throw std::runtime_error("Contact node has no active degree of freedom");
+    }
+
+    double contact_bulk(int pid) const {
+        const auto& a=materials.at(parts.at(pid).mid).a;
+        return a[2]>0 && a[3]<.5 ? a[2]/(3*(1-2*a[3])) : 0.;
+    }
+
+    ContactFace contact_shell(const Shell& e,int index) const {
+        ContactFace face;
+        face.shell=index;
+        face.thickness=thickness(e,shell_sections.at(parts.at(e.pid).section));
+        face.bulk=contact_bulk(e.pid);
+        face.count=e.count;
+        for (int j=0; j<4; ++j) face.p[j]=index<0 ?
+            contact_point(e.n[j]) : ContactPoint{nodes[e.n[j]].beam,-2};
+        return face;
+    }
+
+    void rigid_contact_skin() {
+        // Corner-point masses alone lose both element connectivity and
+        // original PIDs after *CONSTRAINED_RIGID_BODIES merges.
+        std::set<std::pair<int,int>> points;
+        std::map<std::array<int,4>,std::pair<int,ContactFace>> skin;
+        for (const auto& e : rigid_solids) {
+            const int count=solid_corners(e.form);
+            const auto* faces=contact_faces(count);
+            const int nf=count==8 ? 6 : count==6 ? 5 : 4;
+            const double bulk=contact_bulk(e.pid), volume=rigid_volume(e);
+            for (int a=0; a<count; ++a) points.emplace(e.pid,e.n[a]);
+            for (int i=0; i<nf; ++i) {
+                std::array<int,4> key{};
+                ContactFace face;
+                face.bulk=bulk;
+                face.volume=volume;
+                for (int j=0; j<4; ++j) {
+                    key[j]=e.n[faces[i][j]];
+                    face.p[j]=contact_point(key[j]);
+                }
+                if (key[2]==key[3]) { face.count=3; key[3]=-1; }
+                std::sort(key.begin(),key.end());
+                const auto entry=skin.try_emplace(key,e.pid,face);
+                if (!entry.second) skin.erase(entry.first); // paired internal face
+            }
+        }
+        for (const auto& item : skin) model.rigid_contact_faces.push_back(item.second);
+        for (const auto& e : rigid_shells) {
+            for (int j=0; j<e.count; ++j) points.emplace(e.pid,e.n[j]);
+            model.rigid_contact_faces.emplace_back(e.pid,contact_shell(e,-1));
+        }
+        for (const auto& e : rigid_beams) {
+            points.emplace(e.pid,e.a);
+            points.emplace(e.pid,e.b);
+        }
+        for (const auto& p : points)
+            model.rigid_contact_nodes.emplace_back(p.first,contact_point(p.second));
+    }
+
+    void make_contacts() {
+        if (model.contacts.empty()) return;
+        rigid_contact_skin();
+        // Resolve set IDs after element sorting, NID compaction and body
+        // merges. Part and part-set selectors stay symbolic until setup.
+        const auto uses=[&](int type) {
+            return std::any_of(model.contacts.begin(),model.contacts.end(),[&](const ContactSpec& c) {
+                return c.sstyp==type || (c.kind!=ContactKind::Single && c.mstyp==type);
+            });
+        };
+        const bool segments=uses(0);
+        Table<ContactFace> shell_by_id;
+        Table<std::vector<int>> shell_at;
+        Table<std::vector<const Solid*>> rigid_at;
+        if (segments || uses(1)) {
+            auto add=[&](const Shell& e,int index) {
+                shell_by_id.emplace(e.eid,contact_shell(e,index));
+                if (segments)
+                    for (int j=0; j<e.count; ++j) shell_at[e.n[j]].push_back(e.eid);
+            };
+            for (int i=0; i<int(shells.size()); ++i) add(shells[i],i);
+            for (const auto& e : rigid_shells) add(e,-1);
+            if (segments) for (const auto& e : rigid_solids)
+                for (int j=0; j<solid_corners(e.form); ++j) rigid_at[e.n[j]].push_back(&e);
+        }
+        auto side=[&](ContactSpec& c,bool slave) {
+            const int type=slave ? c.sstyp : c.mstyp, id=slave ? c.ssid : c.msid;
+            if (type==5) return;
+            if (type==2) { lookup(part_sets,id,"contact part set"); return; }
+            if (type==3) { lookup(parts,id,"contact part"); return; }
+            (slave ? c.explicit_slave : c.explicit_master)=true;
+            auto& points=slave ? c.slave_nodes : c.master_nodes;
+            auto& faces=slave ? c.slave_faces : c.master_faces;
+            if (type==4) {
+                for (int n : lookup(node_sets,id,"contact node set"))
+                    points.push_back(contact_point(lookup(node_ids,n,"contact node")));
+            } else if (type==1) {
+                for (int eid : lookup(shell_sets,id,"contact shell set"))
+                    faces.push_back(lookup(shell_by_id,eid,"contact shell"));
+            } else for (const auto& row : lookup(segment_sets,id,"contact segment set")) {
+                where=row.source;
+                int n[4]{}, count=0;
+                for (int j=0; j<4; ++j) if (row[j]) {
+                    const int index=lookup(node_ids,integer(row[j]),"contact segment node");
+                    if (std::find(n,n+count,index)==n+count) n[count++]=index;
+                }
+                if (count==2 && slave && c.kind==ContactKind::TiedEdge) {
+                    points.push_back(contact_point(n[0]));
+                    points.push_back(contact_point(n[1]));
+                    continue;
+                }
+                if (count<3) throw std::runtime_error("Contact segment requires three or four nodes");
+                if (count==3) n[3]=n[2];
+                ContactFace face;
+                const auto it=shell_at.find(n[0]);
+                if (it!=shell_at.end()) for (int eid : it->second) {
+                    const auto& candidate=shell_by_id.at(eid);
+                    bool match=true;
+                    for (int j=1; j<count; ++j) {
+                        const auto adj=shell_at.find(n[j]);
+                        if (adj==shell_at.end() ||
+                            std::find(adj->second.begin(),adj->second.end(),eid)==adj->second.end())
+                            match=false;
+                    }
+                    if (match) { face=candidate; break; }
+                }
+                const auto rigid=rigid_at.find(n[0]);
+                if (!face.thickness && rigid!=rigid_at.end()) for (const auto* e : rigid->second) {
+                    const auto* end=e->n+solid_corners(e->form);
+                    if (std::all_of(n+1,n+count,[&](int k) {
+                            return std::find(e->n,end,k)!=end;
+                        })) {
+                        face.bulk=contact_bulk(e->pid);
+                        face.volume=rigid_volume(*e);
+                        break;
+                    }
+                }
+                face.count=count;
+                // Keep the supplied winding, even for a reversed or split shell.
+                for (int j=0; j<4; ++j) face.p[j]=face.shell>=0 ?
+                    ContactPoint{nodes[n[j]].beam,-2} : contact_point(n[j]);
+                faces.push_back(face);
+            }
+        };
+        for (std::size_t i=0; i<model.contacts.size(); ++i) {
+            auto& c=model.contacts[i];
+            where=contact_sources[i];
+            side(c,true);
+            where=contact_sources[i];
+            if (c.kind!=ContactKind::Single) side(c,false);
+        }
+    }
+
     void make_sections() {
         // M4 emits paired concrete and rebar cuts at the same Y. Coalesce
         // only those pairs covering the whole domain into the legacy output.
@@ -2005,6 +2244,7 @@ class Reader {
         model.load_body_psid=gravity_psid;
         make_sections();
         make_rigid(model.contact_body>=0 ? 0 : rigid_pid);
+        make_contacts();
         make_velocities();
         make_loads();
         model.part_sets=std::move(part_sets);

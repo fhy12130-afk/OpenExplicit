@@ -457,6 +457,13 @@ void structural_fields(const StructuralSample<T>& s, Emit emit) {
     emit("applied_fz",s.applied_force.z);
     emit("probe_ux_m",s.beam_u.x); emit("probe_uy_m",s.beam_u.y); emit("probe_uz_m",s.beam_u.z);
     emit("probe_fx_n",s.beam_force.x); emit("probe_fy_n",s.beam_force.y); emit("probe_fz_n",s.beam_force.z);
+    for (std::size_t i=0; i<s.contact_resultants.size(); ++i) {
+        const auto prefix="contact_"+std::to_string(i+1);
+        const auto f=s.contact_resultants[i];
+        emit((prefix+"_fx_n").c_str(),f.x);
+        emit((prefix+"_fy_n").c_str(),f.y);
+        emit((prefix+"_fz_n").c_str(),f.z);
+    }
 }
 
 template<class T>
@@ -495,6 +502,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     items(m.discrete.size(),"discrete element","discrete elements");
     items(m.point_masses.size(),"point mass","point masses");
     items(m.rigid_bodies.size(),"rigid body","rigid bodies");
+    items(m.contacts.size(),"contact interface","contact interfaces");
     if (o.backend=="cpu") std::cout << " | " << ThreadPool::resolve(c.threads) << " threads";
     std::cout << "\n| steps | t (s) | plate_uy (mm) | plate_rz (rad) | plate_Fn (kN) | peak_Fn (kN) "
                  "| conc_mid (kN) | rebar_mid (kN) | eroded_solids | failed_beams | added_mass (kg) "
@@ -509,6 +517,16 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
               << " | " << r.device_bytes << " |";
     if (!o.deck.empty()) std::cout << ' ' << parse_s << " |";
     std::cout << '\n';
+
+    if (!m.contacts.empty()) {
+        std::cout << "| interface | CID | Fx (N) | Fy (N) | Fz (N) | peak abs Fx | peak abs Fy | peak abs Fz |\n"
+                     "|---:|---:|---:|---:|---:|---:|---:|---:|\n";
+        for (std::size_t i=0; i<m.contacts.size(); ++i) {
+            const auto f=s.contact_resultants[i], peak=r.peak_contact_force[i];
+            std::cout << "| " << i+1 << " | " << m.contacts[i].id << " | " << f.x << " | " << f.y
+                      << " | " << f.z << " | " << peak.x << " | " << peak.y << " | " << peak.z << " |\n";
+        }
+    }
 
     if (!o.csv.empty()) {
         auto out = output_file(o.csv);
@@ -569,7 +587,17 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("qm",c.qm); emit("q1",c.q1); emit("q2",c.q2);
     emit("damping",c.damping);
     emit("cbis",m.cbis); emit("ncoup",m.ncoup);
-    emit("contact",m.contact);
+    emit("contact",m.contact || !m.contacts.empty());
+    if (!m.contacts.empty()) {
+        emit("contact_interfaces","[");
+        for (std::size_t i=0; i<m.contacts.size(); ++i) {
+            const auto& f=r.peak_contact_force[i];
+            out << (i ? "," : "") << "{\"index\":" << i+1 << ",\"id\":" << m.contacts[i].id
+                << ",\"peak_abs_n\":[" << f.x << ',' << f.y << ',' << f.z << "]"
+                << ",\"hit_exposed_face\":" << (r.exposed_contacts[i]!=0) << "}";
+        }
+        out << ']';
+    }
     if (m.contact) {
         auto point = [&](const char* name, Vec<T> x) {
             emit(name,"[");

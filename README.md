@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.7.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.8.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -33,7 +33,9 @@
 
 ---
 
-## 核心架构与已落地特性（v0.7.0）
+## 核心架构与已落地特性（v0.8.0）
+
+M8 增加三维空间哈希接触、六自由度刚体碰撞、自接触、侵蚀后的表面更新和非匹配网格绑定。可运行[斜向落锤算例](examples/m8_oblique_drop.k)，查看[接口合力输出、算法范围和 R12 对照](STRUCTURAL.md#m8-general-3d-contact)。
 
 M7 增加四边形壳、三角壳、通用截面梁、桁架、预应力索、离散弹簧和阻尼器。可直接运行[混合结构算例](examples/m7_mixed.k)和[单自由度振子](examples/m7_sdof.k)。[验证记录](STRUCTURAL.md#m7-verification)列出了加载曲线采样对反力的影响，以及 25 ms 位移与给定 R12 数据的差异。
 
@@ -48,7 +50,7 @@ flowchart LR
 
 ### 1. 硬件普惠的双后端：多核 CPU 线程池 + 全驻留 CUDA GPU
 - **零依赖多线程 CPU（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池，单线程零同步开销，多线程下对 `Gather` 采用固定归约顺序，确保 **`1 / 2 / 4 / 8` 线程结果及跨线程断点续算 100% 逐比特全等**；对 `Atomic` 采用跨平台硬件无锁原子累加（通过 TSan / ASan / UBSan 严格并发检验）。
-- **全显存驻留 CUDA GPU（`--backend gpu`）**：整个时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
+- **全显存驻留 CUDA GPU（`--backend gpu`）**：整个时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
 
 ### 2. 大坐标单精度零吃步（`X0 + u` 参考/增量分离）
 - 在米级结构（如柱顶 $y = 3.0\text{ m}$）的准静态推覆中，`FP32` 的 `1 ULP ≈ 0.238 μm` 会吞噬亚微米级单步位移增量（`~0.117 μm/step`）。OpenExplicit 将参考坐标 `X0` 与位移增量 `u` 严格分离，局部几何由 `(X0_j - X0_0) + (u_j - u_0)` 求取，步进时钟与边界插值全程保持 `FP64`，平移 `--y-offset 3.0` 后数万步 `FP32` 结果逐字节零偏差。
@@ -230,6 +232,7 @@ OpenExplicit/
 │   │   ├── dynain_io.hpp            # 15 槽 *INITIAL_STRESS_SOLID ASCII 初态场双向无损读写
 │   │   ├── beam_hl.hpp              # 6-DOF 4-IP 圆形截面 Hughes-Liu 抗弯钢筋梁与梁初态导入
 │   │   ├── cbis.hpp                 # 浸入式梁-固 (Beam-in-Solid) 动量耦合与宿主侵蚀自动解绑
+│   │   ├── contact_3d.hpp           # 三维空间哈希接触、侵蚀边界、绑定和合力归约
 │   │   ├── rigid_contact.hpp        # 二维分桶 + 高度剔除 RZ 铰支刚板双向罚函数库仑摩擦接触
 │   │   ├── rc_column.hpp            # 参数化完好 / 预损 / 侧向爆坑钢筋混凝土柱模型生成器
 │   │   ├── checkpoint.hpp           # 连续体二进制无损快照 (64-bit FNV-1a 校验)

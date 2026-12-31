@@ -111,6 +111,13 @@ void download_state(StructuralResult<T>& r, const View<T>& v) {
     read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive);
     read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
     read(r.solid_mass,v.solid.mass); read(r.beam_mass,v.beam.mass);
+    if (v.interfaces.nl) {
+        read(s.contact_springs,v.interfaces.history);
+        read(s.rigid_contact,v.interfaces.rigid);
+        read(s.contact_resultants,v.interfaces.resultants);
+        read(r.peak_contact_force,v.interfaces.peak);
+        read(r.exposed_contacts,v.interfaces.exposed);
+    }
     if (v.contact.plate) {
         read(s.contact_force,v.external);
         read(&s.contact.plate,v.contact.plate);
@@ -150,6 +157,7 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
             read(w.frames.data(),v.output,w.clock.count);
             read(w.sections.data(),v.sections,std::size_t(w.clock.count)*v.nplanes);
             read(w.rigid.samples.data(),v.rigid.samples,std::size_t(w.clock.count)*v.rigid.count);
+            read(w.interfaces.samples.data(),v.interfaces.samples,std::size_t(w.clock.count)*v.interfaces.nl);
             w.collect();
         }
     }

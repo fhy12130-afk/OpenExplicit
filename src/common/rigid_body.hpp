@@ -296,6 +296,10 @@ struct RigidView {
         const double from = first ? c.start : mid, to = first ? mid : c.step.time;
         const auto applied=v.applied.on_body(i,s.q,b.center,v.curves,first ? c.start : c.step.time);
         V f = k.gravity*b.grav_mass+applied.force, torque=applied.torque;
+        if (v.interfaces.rigid) {
+            f=f+v.interfaces.rigid[i].force;
+            torque=torque+v.interfaces.rigid[i].torque;
+        }
         if (v.contact.body_index==i) {
             f=f+fp64(v.contact.plate->force);
             torque=torque+s.contact_moment;

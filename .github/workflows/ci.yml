@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M7)
+      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M8)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
@@ -47,6 +47,10 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          "$BIN" --check-deck examples/m8_oblique_drop.k --json ci_m8_check.json
+          "$BIN" --deck examples/m8_oblique_drop.k --steps 72 --save-ckpt ci_m8.bin
+          "$BIN" --deck examples/m8_oblique_drop.k --threads 4 --load-ckpt ci_m8.bin --sample-every 1 --csv ci_m8.csv --json ci_m8.json
+          "$PY" -c 'import json; c=json.load(open("ci_m8.json"))["contact_interfaces"][0]; assert c["id"] == 19 and c["peak_abs_n"][2] > 0'
           "$BIN" --check-deck examples/m7_mixed.k --json ci_m7_check.json
           "$BIN" --deck examples/m7_mixed.k --steps 47 --save-ckpt ci_m7.bin
           "$BIN" --deck examples/m7_mixed.k --threads 4 --load-ckpt ci_m7.bin --vtk ci_m7.vtk

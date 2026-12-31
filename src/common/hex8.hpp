@@ -16,8 +16,8 @@ struct Geometry {
 // p x q + (p x w)*u + (w x q)*v. The four weights have integral 1/4
 // and first moments about the center of +/-1/24, even on warped faces.
 template<class T>
-FHY_HD inline void face(const Vec<T>* x, Vec<T>* b, int a, int j, int k,
-                        int m, T& max_area2) {
+FHY_HD inline void quad_face(const Vec<T>* x, Vec<T>* b, int a, int j, int k,
+                             int m, T& max_area2) {
     const Vec<T> p = x[j] - x[a];
     const Vec<T> q = x[m] - x[a];
     const Vec<T> w = (x[k] - x[m]) - p;
@@ -37,12 +37,12 @@ template<class T>
 FHY_HD inline Geometry<T> geometry(const Vec<T>* x) {
     Geometry<T> g{};
     T a2 = 0;
-    face(x, g.grad, 0,3,2,1, a2);
-    face(x, g.grad, 4,5,6,7, a2);
-    face(x, g.grad, 0,1,5,4, a2);
-    face(x, g.grad, 3,7,6,2, a2);
-    face(x, g.grad, 0,4,7,3, a2);
-    face(x, g.grad, 1,2,6,5, a2);
+    quad_face(x, g.grad, 0,3,2,1, a2);
+    quad_face(x, g.grad, 4,5,6,7, a2);
+    quad_face(x, g.grad, 0,1,5,4, a2);
+    quad_face(x, g.grad, 3,7,6,2, a2);
+    quad_face(x, g.grad, 0,4,7,3, a2);
+    quad_face(x, g.grad, 1,2,6,5, a2);
     T trace = 0;
     for (int i = 0; i < 8; ++i) trace += dot(x[i], g.grad[i]);
     g.volume = trace / T(3);

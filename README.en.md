@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.7.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.8.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -33,7 +33,9 @@ High-fidelity explicit structural simulations — impact, post-blast residual ca
 
 ---
 
-## Architecture & Features (v0.7.0)
+## Architecture & Features (v0.8.0)
+
+M8 adds 3D spatial hashing for multiple contact interfaces, rigid impacts, self-contact, eroding surfaces and tied meshes. Try the [oblique hammer](examples/m8_oblique_drop.k) and see [contact output, limitations and R12 comparisons](STRUCTURAL.md#m8-general-3d-contact).
 
 M7 adds quadrilateral and triangular shells, general beam sections, trusses, prestressed cables, discrete springs, dampers and point masses. Try the [mixed model](examples/m7_mixed.k) or the [oscillator](examples/m7_sdof.k). The [verification notes](STRUCTURAL.md#m7-verification) cover load-curve sensitivity and the open 25 ms R12 displacement discrepancy.
 

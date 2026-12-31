@@ -79,6 +79,7 @@ struct Workspace {
     RigidWorkspace rigid;
     CBIS<T> cbis;
     ContactData<T> contact;
+    contact3d::Workspace<T> interfaces;
     std::vector<int> cut_ptr;
     std::vector<Cut> cuts;
     std::vector<Frame<T>> frames;
@@ -439,6 +440,7 @@ struct Workspace {
         if (!initial) for (const auto pair : m.shared_nodes) s.solid_v[pair.solid]=s.beam_v[pair.beam];
         for (const auto& body : m.rigid_bodies)
             for (const auto& point : body.points) result.physical_mass+=point.mass;
+        interfaces.setup(m,result,capacity,initial!=nullptr);
         clock.step = s.step;
         if (m.cbis) cbis = make_cbis(mesh,m.beam_x,m.beams,beam_part,m.ncoup);
         // Partition by reference position. A cut through a layer of nodes
@@ -534,7 +536,8 @@ struct Workspace {
                 int(m.shells.size()),int(m.discrete.size()),int(m.shared_nodes.size()),
                 map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),
                 map(s.shell_alive),map(s.shell_scale),map(shell_part),map(point_mass),
-                map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt};
+                map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt,
+                interfaces.view(map,result)};
     }
 
     void collect() {
@@ -544,8 +547,11 @@ struct Workspace {
             const auto& f = frames[i];
             const auto begin = sections.begin()+i*n;
             const auto rb=rigid.samples.begin()+i*nr;
+            const auto nc=model.contacts.size();
+            const auto force=interfaces.samples.begin()+i*nc;
             result.samples.push_back({f.step.step,f.step.time,f.step.dt,convert(f.u),
-                                      convert(f.force),convert(f.moment),f.plate,{begin,begin+n},f.applied_force,{rb,rb+nr}});
+                                      convert(f.force),convert(f.moment),f.plate,{begin,begin+n},f.applied_force,
+                                      {rb,rb+nr},{force,force+nc}});
         }
     }
 

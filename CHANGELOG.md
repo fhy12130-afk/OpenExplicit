@@ -2,6 +2,18 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [0.8.0] - 2026-12-31
+
+### Added
+- **General 3D Multi-Body, Single-Surface, Eroding & Tied Contact Engine (`src/common/contact_3d.hpp`, `src/common/contact_geometry.hpp`, `src/common/contact_setup.hpp`, `src/common/contact_types.hpp`)**:
+  - Preallocated zero-dependency 3D spatial-hash broad phase (with oversized-segment spill list) and bilinear `Quad4` Newton + constrained-edge / `Tri3` barycentric narrow-phase projection shared identically across multi-threaded CPU (`Gather` & `Atomic`) and full-resident CUDA GPU (`FP64` & `FP32`).
+  - Supports `*CONTACT_[AUTOMATIC_]SURFACE_TO_SURFACE`, `*CONTACT_[AUTOMATIC_]NODES_TO_SURFACE`, `*CONTACT_AUTOMATIC_SINGLE_SURFACE` (one-ring topological self-exclusion with two-sided shell thickness offsets), `*CONTACT_ERODING_{SURFACE_TO_SURFACE,NODES_TO_SURFACE,SINGLE_SURFACE}` (device-resident live exterior facet orientation & exposure rebuild upon element deletion + `EROSOP` free-node retention), and `*CONTACT_TIED_{SURFACE_TO_SURFACE,NODES_TO_SURFACE,SHELL_EDGE_TO_SURFACE}` (`0.66%` vs LS-DYNA R12 across non-matching `2×2` to `3×3` shear interfaces).
+  - `SOFT=0` bulk-modulus/area penalty (with dissimilar-modulus geometric-to-arithmetic scaling) and `SOFT=1` nodal-mass stability penalty (`0.45 m_eff / dt^2` CFL cap), velocity-dependent Coulomb stick-slip friction (`mu = FD + (FS - FD) exp(-DC |vt|)` + `VC` shear limit; `0.28%` vs R12 tangential momentum transfer), `VDC` critical viscous damping, `BT/DT` birth-death gating, reciprocal-basis gap-couple moment balance (`< 1e-10` linear & angular momentum drift), and 6-DOF rigid-body contact wrench coupling (`3.3%` vs R12 eroding striker deceleration).
+- **Per-Interface Contact Resultants & Checkpoint v5 (`src/common/structural_checkpoint.hpp`, `apps/fhy_gpufem_bench.cpp`)**: Reports per-interface world-frame `(Fx, Fy, Fz)` time histories (`contact_k_fx_n`), componentwise absolute peaks, and interior-face erosion exposure flags; checkpoint v5 persists tangential friction springs, active host facets, and rigid contact wrenches while retaining v1–v4 read compatibility (`test_m8_contact_3d`, [`examples/m8_oblique_drop.k`](examples/m8_oblique_drop.k)).
+
+### Changed
+- **Automatic Platen vs General 3D Contact Routing (`src/io/k_reader.hpp`)**: Preserves the legacy M3c `+Y` platen fast path for single-platen `+Y` solid pushdown models (`test_m3c`, `test_m3d`, `MirrorFull`) while routing general 3D rigid-deformable impactors, multi-interface decks, shells, beams/trusses/cables, self-contact, eroding contact, and tied contact to the 3D engine; accepts `*INTERFACE_SPRINGBACK_LSDYNA` in deck preflight.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

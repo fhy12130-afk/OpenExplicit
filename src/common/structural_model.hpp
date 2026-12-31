@@ -5,6 +5,7 @@
 #include "shell.hpp"
 #include "cbis.hpp"
 #include "rigid_contact.hpp"
+#include "contact_types.hpp"
 #include "dynain_io.hpp"
 #include "rigid_body.hpp"
 #include "surface_load.hpp"
@@ -81,6 +82,10 @@ struct StructuralModel {
     std::vector<RigidBodySpec> rigid_bodies;
     int contact_body = -1; // optional index into rigid_bodies, otherwise the M3 plate
 
+    std::vector<ContactSpec> contacts;
+    std::vector<std::pair<int,ContactFace>> rigid_contact_faces;
+    std::vector<std::pair<int,ContactPoint>> rigid_contact_nodes;
+
     const SolverConfig& material(int e) const {
         if (solid_materials.empty()) return cfg;
         return solid_materials.at(solid_material_id.empty() ? 0 : solid_material_id.at(e));
@@ -108,6 +113,9 @@ struct StructuralState {
     // Effective / physical mass per element. Retained on erosion and restart.
     std::vector<double> solid_scale, beam_scale, shell_scale;
     ContactHistory<T> contact;
+    std::vector<ContactSpring<T>> contact_springs;
+    std::vector<ContactWrench> rigid_contact;
+    std::vector<Vec<double>> contact_resultants;
     std::vector<State<T>> solid_ip_state; // compact, only multi-point elements
     std::vector<RigidBodyState> rigid_bodies;
 };
@@ -124,6 +132,7 @@ struct StructuralSample {
     std::vector<SectionForce> sections;
     Vec<double> applied_force{};
     std::vector<RigidBodyState> rigid_bodies;
+    std::vector<Vec<double>> contact_resultants;
 };
 
 template<class T>
@@ -134,6 +143,8 @@ struct StructuralResult {
     std::vector<T> solid_mass, beam_mass; // final effective lumped nodal masses
     std::size_t device_bytes = 0;
     double loop_seconds = 0;
+    std::vector<Vec<double>> peak_contact_force;
+    std::vector<int> exposed_contacts;
     double peak_normal_force = 0; // over all cycles of this invocation
 };
 

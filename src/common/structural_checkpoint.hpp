@@ -1,5 +1,6 @@
 #pragma once
 #include "structural_model.hpp"
+#include "contact_setup.hpp"
 #include "mixed_solid.hpp"
 #include <cmath>
 #include <cstring>
@@ -110,6 +111,33 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
         for (const auto& n : a.nodes) { add(n.node); add(n.axis); add(n.history); add(n.scale); }
     }
     hash_rigid(h,m.rigid_bodies);
+    if (!m.contacts.empty()) {
+        add('C'); add(std::uint64_t(m.contacts.size()));
+        field(m.solid_part_id); field(m.shell_part_id); field(m.beam_part_id);
+        auto face=[&](const ContactFace& f) {
+            add(f.count); add(f.thickness); add(f.shell); add(f.bulk); add(f.volume);
+            for (const auto& p : f.p) { add(p.node); add(p.body); }
+        };
+        for (const auto& c : m.contacts) {
+            add(c.kind); add(c.automatic); add(c.eroding); add(c.id); add(c.ssid); add(c.msid);
+            add(c.sstyp); add(c.mstyp); add(c.sboxid); add(c.mboxid); add(c.spr); add(c.mpr);
+            add(c.fs); add(c.fd); add(c.dc); add(c.vc); add(c.vdc); add(c.penchk); add(c.bt); add(c.dt);
+            add(c.sfs); add(c.sfm); add(c.sst); add(c.mst); add(c.sfst); add(c.sfmt); add(c.fsf); add(c.vsf);
+            add(c.isym); add(c.erosop); add(c.iadj); add(c.soft); add(c.sofscl);
+            add(c.explicit_slave); add(c.explicit_master);
+            if (c.sstyp==2) field(m.part_sets.at(c.ssid));
+            if (c.mstyp==2 && c.kind!=ContactKind::Single) field(m.part_sets.at(c.msid));
+            field(c.slave_nodes); field(c.master_nodes);
+            add(std::uint64_t(c.slave_faces.size()));
+            for (const auto& f : c.slave_faces) face(f);
+            add(std::uint64_t(c.master_faces.size()));
+            for (const auto& f : c.master_faces) face(f);
+        }
+        add(std::uint64_t(m.rigid_contact_faces.size()));
+        for (const auto& f : m.rigid_contact_faces) { add(f.first); face(f.second); }
+        add(std::uint64_t(m.rigid_contact_nodes.size()));
+        for (const auto& p : m.rigid_contact_nodes) { add(p.first); add(p.second); }
+    }
     add(m.contact);
     if (m.contact_body>=0) { add('P'); add(m.contact_body); add(m.plate.bottom_y); }
     if (m.contact) {
@@ -177,7 +205,10 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
               std::isfinite(pulse.arrival) && std::isfinite(pulse.duration) &&
               std::isfinite(pulse.pr) && std::isfinite(pulse.ps) && std::abs(pulse.cosine)<=1))
             throw std::runtime_error("Invalid blast pulse in restart");
-    if (s.blast_pulses.size()!=pulse_count(m.applied) ||
+    if (s.contact_resultants.size()!=m.contacts.size() ||
+        s.rigid_contact.size()!=(m.contacts.empty()?0:m.rigid_bodies.size()) ||
+        (m.contacts.empty() && !s.contact_springs.empty()) ||
+        s.blast_pulses.size()!=pulse_count(m.applied) ||
         s.setup_hash != fingerprint(m) || s.solid_u.size()!=ns || s.solid_v.size()!=ns ||
         s.solid_ip_state.size()!=ip_count(m.solid) || s.rigid_bodies.size()!=m.rigid_bodies.size() ||
         s.solid_force.size()!=ns || s.contact_force.size()!=(m.contact ? ns : 0) ||
@@ -209,7 +240,7 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
 // Native, little-endian POD records. Length prefixes are checked against
 // model-derived extents before reading any field, never used for allocation.
 template<class S, class IO>
-void payload(S& s, IO io, int version=4) {
+void payload(S& s, IO io, int version=5) {
     auto field = [&](auto& v) {
         using U = typename std::decay_t<decltype(v)>::value_type;
         static_assert(std::is_trivially_copyable<U>::value,"Checkpoint field must be POD");
@@ -243,6 +274,9 @@ void payload(S& s, IO io, int version=4) {
     if (version>=4) {
         field(s.shell_state); field(s.shell_alive); field(s.shell_scale); field(s.discrete_state);
     }
+    if (version>=5) {
+        field(s.contact_springs); field(s.rigid_contact); field(s.contact_resultants);
+    }
 }
 
 } // namespace structural_detail
@@ -255,8 +289,8 @@ void save_structural_checkpoint(const std::string& path, const StructuralState<T
         h.add(p,bytes);
         out.write(static_cast<const char*>(p),std::streamsize(bytes));
     };
-    const std::uint64_t header[] = {4,sizeof(T),state.setup_hash};
-    write("FHYSTR04",8); write(header,sizeof(header));
+    const std::uint64_t header[] = {5,sizeof(T),state.setup_hash};
+    write("FHYSTR05",8); write(header,sizeof(header));
     structural_detail::payload(state,write);
     out.write(reinterpret_cast<const char*>(&h.value),sizeof(h.value));
     out.close();
@@ -275,7 +309,7 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
     char magic[8];
     std::uint64_t header[3];
     read(magic,8); read(header,sizeof(header));
-    if (header[0]<1 || header[0]>4 || std::memcmp(magic,"FHYSTR0",7) ||
+    if (header[0]<1 || header[0]>5 || (header[0]<5 && !m.contacts.empty()) || std::memcmp(magic,"FHYSTR0",7) ||
         magic[7]!='0'+int(header[0]) || header[1]!=sizeof(T) ||
         (header[0]==1 && (structural_detail::ip_count(m.solid) || !m.rigid_bodies.empty())) ||
         header[2]!=structural_detail::fingerprint(m,header[0]<3,header[0]<4))
@@ -285,6 +319,13 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
     structural_detail::resize_state(s,m);
     if (m.contact)
         make_contact(m.solid,m.plate,m.has_concrete()).init(s.contact);
+    if (!m.contacts.empty()) {
+        contact3d::Workspace<T> topology;
+        topology.build(m);
+        s.contact_springs.resize(topology.queries.size());
+        s.rigid_contact.resize(m.rigid_bodies.size());
+        s.contact_resultants.resize(m.contacts.size());
+    }
     const auto count = s.contact.friction.size();
     structural_detail::payload(s,read,int(header[0]));
     if (header[0]<4) {

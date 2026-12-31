@@ -2,6 +2,64 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
+## M8 general 3D contact
+
+Run the [oblique hammer](examples/m8_oblique_drop.k) to exercise an off-center rigid impact. The hammer starts 40 µm above the block and moves at (1, 0, −10) m/s. The contact force produces both translation and rotation. The deck also exercises the compatibility reader for `*INTERFACE_SPRINGBACK_LSDYNA`. That card produces no springback file in M8.
+
+```sh
+./build/openexplicit --check-deck examples/m8_oblique_drop.k
+./build/openexplicit --deck examples/m8_oblique_drop.k --threads 4 --sample-every 1 --csv contact.csv --json drop.json
+ctest --test-dir build -R test_m8_contact_3d -V
+```
+
+### Interface selection
+
+The reader consumes an optional `_ID` or `_TITLE` heading, then the selection, friction and penalty cards. General interfaces appear in deck order in `StructuralModel::contacts`. Each side can use segment sets (0), shell element sets (1), part sets (2), part IDs (3) or all parts (5). A node-set slave uses type 4. Solid segments should face outward. Shell contact is two-sided. Beam, truss and cable nodes participate as node slaves.
+
+| Keyword after `*CONTACT_` | Search |
+|---|---|
+| `AUTOMATIC_SURFACE_TO_SURFACE`, `SURFACE_TO_SURFACE` | Automatic uses both directions at half weight. The plain form uses the specified slave side. |
+| `AUTOMATIC_NODES_TO_SURFACE`, `NODES_TO_SURFACE` | Slave nodes against master facets, with full master reaction |
+| `AUTOMATIC_SINGLE_SURFACE` | Exterior nodes against non-neighbor facets of the selected surface. SSID 0 selects all parts. |
+| `ERODING_SURFACE_TO_SURFACE`, `ERODING_NODES_TO_SURFACE`, `ERODING_SINGLE_SURFACE` | Live faces and nodes update in the deletion step. Nonzero EROSOP retains detached nodes. |
+| `TIED_SURFACE_TO_SURFACE`, `TIED_NODES_TO_SURFACE`, `TIED_SHELL_EDGE_TO_SURFACE` | Reference projection of slave surface nodes, selected nodes or free shell edges |
+
+The existing M3 plate path remains available via `model.contact`. For a single rectangular upper platen pushing on the solid mesh along Y, the reader preserves the legacy plate state, two-dimensional search, sampling and optional rigid-body coupling. Free impactors, general directions and multiple interfaces use the 3D path.
+
+### Formulation and limits
+
+[Reference setup](src/common/contact_setup.hpp) creates face ownership, canonical shared nodes and CSR incidence once. A face with two solid owners is exposed when exactly one survives. Its orientation and stiffness follow the survivor. A quad bordering two tetrahedra is split across their common diagonal. Self-contact excludes incident facets and their one-ring neighbors. A tie stores its facet, natural coordinates, interpolation weights and initial gap within a tolerance of the larger of 5% of the segment length and the contact skin. It uses a mass-weighted penalty with damping and transports the offset in the segment frame. A finite displacement jump is possible. Unmatched nodes remain free.
+
+The [shared CPU and CUDA phases](src/common/contact_3d.hpp) hash expanded facet boxes in three dimensions. Oversized facets use a spill list. Each slave in a search pass selects one host with continuity across steps and deterministic tie breaking. Each contact card maintains separate history. Triangles use closest barycentric coordinates. Quads use bilinear Newton projection, constrained edge minima and a triangle fallback for folded or collapsed parameterizations. Search is discrete in time. Resolve travel across a facet with multiple steps for fast impacts.
+
+* SOFT 0 uses the tributary share of `0.1 K A²/V` per facet corner. SOFT 1 uses `SOFSCL m_eff/Δt²`. The default uses the mass law for single surfaces. For other untied contacts it scales the bulk penalty by the geometric-to-arithmetic mean ratio of the two moduli when available. The step uses SFS or SFM and caps the local stiffness at `0.45 m_eff/Δt²`. Contact uses the unclipped integration step for stiffness.
+* Shell skins default to half the section thickness on each side. SST/MST override full thickness. SFST/SFMT scale the default. BT and DT gate the interface. VDC sets the percentage of critical damping with an impulse cap. The friction spring rotates with the master and is limited by Coulomb friction with `μ = FD + (FS − FD) exp(−DC |v_t|)`. VC can cap the shear traction.
+* Shape functions distribute the master reaction. A zero-net-force couple balances the moment of the finite gap. Rigid points contribute a resultant and a moment about the moving center of mass. Gather orders hit lists by slave index before nodal summation. Atomic scatters directly. All time-loop buffers are preallocated. The CUDA path updates the deletion flag, active faces, hash and histories on device.
+* M8 reads SBOXID, MBOXID, SPR, MPR, PENCHK, VSF, ISYM and IADJ as metadata. It does not implement LS-DYNA box filtering, print selection or all optional card controls. The erosion surface pair uses two passes. M8 supports the bulk and mass penalty laws, without a separate LS-DYNA SOFT 2 segment-to-segment algorithm.
+
+### Output and restart
+
+`StructuralSample::contact_resultants` and `StructuralState::contact_resultants` hold world-frame forces in deck order. Reverse contributions are signed onto the declared slave side. For a single surface the sum over querying nodes may cancel. `StructuralResult::peak_contact_force` stores componentwise absolute peaks over the invocation. `exposed_contacts` flags interfaces with a nonzero hit on a previously internal face. CSV columns start at `contact_1_fx_n`, `contact_1_fy_n`, `contact_1_fz_n`. JSON `contact_interfaces` maps these one-based indices to deck IDs. Legacy plate columns keep their original meaning.
+
+Structural checkpoint v5 adds friction springs, host IDs, rigid contact wrenches and interface forces. Deformable resisting forces include the contact contribution. The reader rebuilds static ties from the reference mesh and the active surface from saved deletion flags. It accepts compatible v1–v4 histories for models without general contact.
+
+### M8 verification
+
+[The CTest fixtures](tests/test_m8_contact_3d.cpp) reconstruct the four supplied R12 comparisons in SI with ELFORM 2 and 1 µs steps. The displacement tests use half-cosine ramps over 10 ms. The striker starts 0.5 mm above its target. The table reports CPU FP64 Gather results. Reference values and acceptance intervals came from the engineering brief. No R12 executable was run here.
+
+| Measurement | Supplied comparison | OpenExplicit |
+|---|---:|---:|
+| Bar 1 / 2 final axial speed (m/s) | 0.205 / 9.795 | 0.115 / 9.885 |
+| Bar 1 / 2 final transverse speed (m/s) | 1.644 / 0.356 | 1.643 / 0.357 |
+| Peak axial force (kN) | 225.67, accepted 180–290 | 263.80 |
+| Lower arm tip, minimum gap (mm) | tip below −0.30, gap ≥ −0.20 | −4.023, +0.023 |
+| Combined root reaction / single-arm reaction | > 1.7 | 1.753 |
+| Tied / monolithic root force (kN) | −153.90 / −153.49 | −152.89 / −154.45 |
+| Largest tie displacement jump | continuous interface | 7.35 µm at 2 mm stroke |
+| Striker final axial speed (m/s) | −13.22, accepted −25 to +15 | −12.78 |
+
+The tests check free-body linear and angular momentum, both precisions, 1/4-thread Gather equality, Atomic, a frictional restart at 80 µs and an erosion restart at 500 µs. They inspect second-layer hosts directly after all 16 top-layer cells erode. Additional fixtures cover two rigid bodies, simultaneous shell and truss impacts, tie selection, both mixed-face diagonals, free-node retention and 289 nodes hitting a single large face. CUDA-enabled builds run backend comparisons. The local Apple Silicon results above cover CPU execution only.
+
 ## M7 structural elements
 
 The [mixed example](examples/m7_mixed.k) combines shell skins, a solid, a frame, a truss, a cable, a rigid top and a discrete foundation. The [oscillator](examples/m7_sdof.k) needs only two nodes. Run both from the repository root.
@@ -35,7 +93,7 @@ The automatic step takes the minimum over wave speeds and the discrete stiffness
 
 The [shell kernel](src/common/shell.hpp) works in the current center frame. It transfers corner velocity through each signed warp arm and applies the transpose correction to moments. Edge shear gaps, projected quad hourglass modes and a penalty on drill rotation relative to membrane spin stabilize the element. Each layer has its own plane-stress state. MAT_003 and MAT_024 use a normal-strain Newton correction and support rate dependence. A failed point loses stress. Failure of every point removes the shell resistance and its pressure and blast loads. Mass is retained. The layer, tangent rank, bending patch and [twisted cantilever](https://help.altair.com/hwsolvers/os/topics/solvers/os/twisted_cantilever_beam_verification_r.htm) checks are in [m7_shell.hpp](tests/m7_shell.hpp).
 
-Checkpoint v4 saves layer histories, stabilization terms, deletion and scaling, section fibers, axial reference lengths, discrete history and the existing contact, blast and rigid states. It accepts compatible v1–v3 files with the same topology and precision. A deck that previously split one physical NID into independent solid and beam nodes must be restarted from a new initial state. VTK merges shared points at `X0 + u`. Solids precede beam and discrete lines, then quads and triangles. A rigid-only deck exports its moving mass points as vertices. The CSV `probe_ux_m` and corresponding force columns refer to the first active six-DOF node by default. The force columns store internal resistance.
+Checkpoint v4 saves layer histories, stabilization terms, deletion and scaling, section fibers, axial reference lengths, discrete history and the existing contact, blast and rigid states. It accepts compatible v1–v3 files with the same topology and precision. A deck that previously split one physical NID into independent solid and beam nodes must be restarted from a new initial state. VTK merges shared points at `X0 + u`. Solids precede beam and discrete lines, then quads and triangles. A rigid-only deck exports its moving mass points as vertices. The CSV `probe_ux_m` and corresponding force columns refer to the first active six-DOF node by default. The force columns store resistance including M8 contact reactions.
 
 ### M7 verification
 
@@ -180,7 +238,7 @@ Two details matter when importing other decks.
 ./build/openexplicit --deck rc_crater.k --load-ckpt split.bin --threads 4 --json final.json --vtk final.vtk
 ```
 
-The reader uses SI units. A third beam node supplies a director. Contact and beam-in-solid coupling operate on the corresponding domain. The implementation has one top plate contact interface. The model can contain other independent rigid bodies.
+The reader uses SI units. A third beam node supplies a director. Contact and beam-in-solid coupling operate on the corresponding domain. The legacy top plate uses a dedicated interface. General contact cards use the [M8 interface list](#m8-general-3d-contact).
 
 The reader accepts comma-separated and fixed-width cards, delayed references and noncontiguous external IDs. Supply topology and materials alongside any `*INITIAL_STRESS_SOLID` or `*INITIAL_STRESS_BEAM` records. Omitted records start unstressed. In-memory histories are indexed in deformable element order and participate in the checkpoint fingerprint. The separate file-based history API below still expects complete records.
 
@@ -227,7 +285,7 @@ int main() {
 }
 ```
 
-Use zero-based solid and beam indices in `solid_nodes` and `beam_nodes`. Standalone point entries take a position, mass and optional gravity-participating mass. Body loads and motions use global axes 0–2 for translations and 3–5 for rotations. The corresponding deck DOFs are 1–3 and 5–7. For [global SPC codes](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=935), `rigid_locks(CON1,CON2)` translates the two direction codes into a bit mask. The example locks X, Z and all rotations. The dedicated M3 contact plate retains its Y/RZ integrator and card conventions. For a plate with shared nodes, rigid loads, attachments, a merge or general motion, the reader sets `contact_body` to the body's index. The contact search then follows the quaternion and transfers the force and full moment about the body center.
+Use zero-based solid and beam indices in `solid_nodes` and `beam_nodes`. Standalone point entries take a position, mass and optional gravity-participating mass. Body loads and motions use global axes 0–2 for translations and 3–5 for rotations. The corresponding deck DOFs are 1–3 and 5–7. For [global SPC codes](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=935), `rigid_locks(CON1,CON2)` translates the two direction codes into a bit mask. The example locks X, Z and all rotations. The dedicated M3 contact plate retains its Y/RZ integrator and card conventions. For a legacy plate coupled to rigid loads or attachments, the reader sets `contact_body` to the body's index. The contact search then follows the quaternion and transfers the force and full moment about the body center.
 
 `RigidMotion{axis,vad,curve,birth,death}` prescribes velocity (0), acceleration (1) or displacement (2). The motion overrides the axis lock during its active interval. Steps end at each birth and death even with a fixed nominal timestep. When the motion ends, a locked axis holds position and a free axis resumes force-driven motion. For a purely rigid model with no element CFL limit, the default nominal step is `cfg.tend / 1000`. Set `cfg.dt` explicitly for timestep refinement.
 
@@ -283,7 +341,7 @@ For CUDA include `gpu/structural_gpu.hpp` and call `solve_structural_gpu`. Refer
 - Curves use strictly increasing times, linear interpolation and constant extrapolation. A velocity-only plate curve is integrated to obtain its displacement. If both plate curves are given, displacement controls geometry and velocity controls relative rates. `damping_global` overrides `cfg.damping`. Gravity multiplies physical nodal mass. Physical mass includes rigid point masses and the deformable domain. Added mass is reported for the deformable domain. The prescribed plate has its own mass and Izz.
 - With automatic stepping, each live element updates its CFL estimate every step. A negative `dt2ms` increases an element's retained mass ratio to at least `(|dt2ms| / dt_element)^2`. The automatic step is at least `cfg.tssfac * |dt2ms|` except when clipped to the end time. A positive `cfg.dt` explicitly selects a fixed step. Deleted elements retain nodal inertia.
 - CBIS uses each unique end node plus `ncoup` equally spaced interior points per element (default 2). Half-segment tributaries at the endpoints share the physical beam mass without changing the mass matrix. A shared face uses the lowest containing EID. Deletion removes that host permanently. A shared beam node retains only surviving incident tributaries.
-- Contact uses reference upward faces and their current positions. Erosion exposes underlying faces. Plate `nx,nz` count bottom sampling intervals. `plate.force` is the world resultant, `plate.normal_force` the scalar normal reaction and `plate.friction_force` the world tangential vector. The Coulomb bound applies to that vector. A tilted normal contributes to the total horizontal force. `theta_z` is in radians and `omega_z` is staggered at the half step.
+- The M3 plate uses reference upward faces and their current positions. Erosion exposes underlying faces. Plate `nx,nz` count bottom sampling intervals. `plate.force` is the world resultant, `plate.normal_force` the scalar normal reaction and `plate.friction_force` the world tangential vector. The Coulomb bound applies to that vector. A tilted normal contributes to the total horizontal force. `theta_z` is in radians and `omega_z` is staggered at the half step.
 - A cut projects the resisting forces at the positive-side nodes of each intersected element onto the normal and negates their sum, giving positive compression. A node exactly on the plane belongs to the lower side. The values include the solid's viscosity and hourglass resistance. Use interior cuts. An oblique element is treated as a discrete cut through its connectivity.
 - Set `initial_stress_solid` for M3a K&C cards and `initial_stress_beam` for [R12 beam cards](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=2601). They may name the same file. Supply exported coordinates and one record per element. Beam EIDs default to index + 1 or use `beam_ids`. The beam reader supports RULE 2, NPTS 4, LOCAL 0, LARGE 1, NHISV 5, NAXES 12. It reconstructs the trace-free backstress and accepts two transverse directors per end in node-major or director-major order. Tests use synthetic fixed-width and free-format records. A native R12 export still needs verification.
 - Binary restart uses the same precision and native little-endian record layout. It restores forces, deletion flags, mass ratios, beam directors and fibers, all solid history, plate motion and tangential springs. Reference bindings are reconstructed from the checked input model. `cfg.steps` or `cfg.tend` is an absolute target. Use a step boundary for exact splits. A time-clipped partial run can have a different integration grid. Probes, cadence and assembly mode may change. Gather uses fixed summation order. CUDA Atomic summation can vary in the last bits.

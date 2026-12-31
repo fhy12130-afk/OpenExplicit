@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structural_model.hpp"
+#include "contact_3d.hpp"
 #include "structural_atomic.hpp"
 #include "nodal_pressure.hpp"
 #include <algorithm>
@@ -80,7 +81,8 @@ enum class Phase {
     Plan, LoadsFirst, LoadsSecond, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
     Drift, ClearAssembly, Solids, Beams, Assemble, RestoreMass, BinClear, BinBuild, Contact, ContactApply,
     PartialPlate, PlateResult, Record, ClearPressure, ProjectPressure, FinishPressure,
-    RigidFirst, RigidDrift, RigidSecond, Shells, Discrete, Join, JoinMass, Sync
+    RigidFirst, RigidDrift, RigidSecond, Shells, Discrete, Join, JoinMass, Sync,
+    Prepare3D, Clear3D, Build3D, Detect3D, Order3D, Apply3D, Rigid3D, Subtotal3D, Sum3D
 };
 
 template<class T>
@@ -134,6 +136,7 @@ struct View {
     const SharedNode* shared;
     const int *to_solid, *to_beam;
     double discrete_dt;
+    contact3d::Engine<T> interfaces;
 
     int wave_count() const { return es+eb+nh; }
 
@@ -247,9 +250,9 @@ struct View {
         const auto& mat=materials[material_id ? material_id[e] : 0];
         const auto kind=form(e);
         const int count=solid_corners(kind);
-        Vec<T> x[8], v[8], f[8]{};
+        Vec<T> x[8]{}, v[8]{}, f[8]{};
         const int r = corners[e];
-        for (int a=0; a<count; ++a) {
+        for (int a=0; a<8; ++a) if (a<count) {
             const int i = corners[a*es+e];
             x[a] = (solid.x[i]-solid.x[r]) + (solid.u[i]-solid.u[r]);
             v[a] = solid.v[i];
@@ -258,10 +261,10 @@ struct View {
         auto& h = hex[e];
         if (alive[e]) {
             const auto g = solid_geometry(kind,x);
-            Vec<T> ref[8];
+            Vec<T> ref[8]{};
             const bool check=mat.check_failure();
             if (mat.enable_erosion || check)
-                for (int a=0; a<count; ++a) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
+                for (int a=0; a<8; ++a) if (a<count) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
             if (mat.enable_erosion) {
                 if (solid_erodes(kind,x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
                     alive[e] = 0;
@@ -286,6 +289,7 @@ struct View {
                     } else if (speed>0) dt=double(g.length)/speed;
                 }
             }
+            if (interfaces.nl && !alive[e]) contact3d::exchange(interfaces.dirty,1);
         }
         stable[e] = scaled(dt,solid_scale[e]);
         for (int a=0; a<count; ++a) {
@@ -334,7 +338,9 @@ struct View {
             v[a]=beam.v[i]; w[a]=omega[i];
         }
         ShellForces<T> f{};
+        const bool live=shell_alive[e]!=0;
         const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves);
+        if (interfaces.nl && live && !shell_alive[e]) contact3d::exchange(interfaces.dirty,1);
         stable[es+eb+e]=scaled(dt,shell_scale[e]);
         if (shell_force) shell_force[e]=f;
         if (atomic) for (int a=0; a<4; ++a) if (a<h.count) {
@@ -527,6 +533,28 @@ struct View {
                 contact.finish_resultant();
                 const double fn = contact.plate->normal_force;
                 if (clock->step.step>0 && fn>clock->peak_normal_force) clock->peak_normal_force = fn;
+            } else if constexpr (P==Phase::Prepare3D) {
+                interfaces.prepare(*this,i);
+            } else if constexpr (P==Phase::Clear3D) {
+                interfaces.heads[i]=-1;
+            } else if constexpr (P==Phase::Build3D) {
+                interfaces.insert(i,alive,shell_alive);
+            } else if constexpr (P==Phase::Detect3D) {
+                if (!i) *interfaces.dirty=0;
+                const double dt=cfg.dt>0 ? cfg.dt : cfg.tssfac*fmin(discrete_dt,clock->step.stable_dt);
+                interfaces.evaluate(i,clock->step.time,dt,clock->step.dt,
+                                    interfaces.active(*this,interfaces.queries[i]));
+                interfaces.scatter(i,atomic);
+            } else if constexpr (P==Phase::Order3D) {
+                interfaces.order(i);
+            } else if constexpr (P==Phase::Apply3D) {
+                interfaces.apply(*this,i);
+            } else if constexpr (P==Phase::Rigid3D) {
+                interfaces.wrench(*this,i);
+            } else if constexpr (P==Phase::Subtotal3D) {
+                interfaces.subtotal(i);
+            } else if constexpr (P==Phase::Sum3D) {
+                interfaces.reduce(i,clock->slot);
             } else if constexpr (P==Phase::Record) {
                 record(i);
             }
@@ -578,6 +606,18 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         b.template launch<Phase::ContactApply>(v.atomic ? c.npoint : c.nforward);
         b.template launch<Phase::PartialPlate>(c.npartial);
         b.template launch<Phase::PlateResult>(1);
+    }
+    const auto& general=v.interfaces;
+    if (general.nl) {
+        b.template launch<Phase::Prepare3D>(general.nn);
+        b.template launch<Phase::Clear3D>(general.buckets+1);
+        b.template launch<Phase::Build3D>(general.nf);
+        b.template launch<Phase::Detect3D>(general.nq);
+        if (!v.atomic) b.template launch<Phase::Order3D>(general.nf);
+        b.template launch<Phase::Apply3D>(general.nn);
+        if (nr) b.template launch<Phase::Rigid3D>(nr);
+        b.template launch<Phase::Subtotal3D>(general.np);
+        b.template launch<Phase::Sum3D>(general.nl);
     }
     if (!initial) {
         if (v.applied.count) b.template launch<Phase::LoadsSecond>(v.applied.count);

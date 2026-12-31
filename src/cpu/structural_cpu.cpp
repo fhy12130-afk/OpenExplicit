@@ -28,7 +28,9 @@ struct Cpu {
         // than the work on the verification column. Constitutive updates
         // are expensive enough to distribute even on a small mesh.
         constexpr int threshold = P==Phase::Solids || P==Phase::Beams ||
-                                  P==Phase::Shells || P==Phase::Discrete ? 2 : 512;
+                                  P==Phase::Shells || P==Phase::Discrete ? 2 :
+                                  P==Phase::Build3D || P==Phase::Detect3D ||
+                                  P==Phase::Apply3D || P==Phase::Order3D ? 128 : 512;
         if (count < threshold) {
             for (int i=0; i<count; ++i) v.template run<P>(i,reset);
         } else {
