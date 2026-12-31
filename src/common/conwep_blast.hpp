@@ -47,7 +47,7 @@ struct BlastPulse {
 
 namespace conwep_detail {
 
-struct Units { double kg, metre, second, pascal; };
+struct Units { double kg, metre, second, pa; };
 
 inline Units units(const Blast& b) {
     constexpr double psi = 6894.757293168361;
@@ -271,7 +271,7 @@ inline BlastPulse make_blast_pulse(const Blast& b, Vec<double> centroid, Vec<dou
     if (b.mode==1 ? !(z>=.06 && z<=40) : !(ft>=.37 && ft<=100))
         throw std::invalid_argument("Blast segment outside scaled-distance range");
     const auto a = b.mode==1 ? conwep_detail::surface(z) : conwep_detail::free_air(ft);
-    const double t = scale*.001/u.second, p = 1000/u.pascal;
+    const double t = scale*.001/u.second, p = 1000/u.pa;
     const double c = dot(normal,r)/(distance*norm);
     return {b.tbo+a.arrival*t,a.duration*t,b.death,a.reflected*p,a.incident*p,
             conwep_detail::decay(a.iref/(a.reflected*a.duration)),
