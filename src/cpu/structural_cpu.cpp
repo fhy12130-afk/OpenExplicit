@@ -1,4 +1,5 @@
 #include "io/runtime_control.hpp"
+#include "implicit/unified_solver.hpp"
 #include "structural_cpu.hpp"
 #include <algorithm>
 #include "thread_pool.hpp"
@@ -56,14 +57,24 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
+    if (m.implicit.enabled || m.implicit.post_modal) {
+        return solve_unified(m,initial,output,solve_structural_cpu_stream<T>,nullptr);
+    }
+    const bool handoff=initial && initial->unified.phase!=UnifiedState::Phase::Explicit;
     Workspace<T> w(m,initial,1);
-    const unsigned first=output ? output->schedule.enabled & (initial ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u) : 0;
+    if (handoff) {
+        // Reassemble the explicit forces and CFL with zero history increment.
+        w.clock.step.dt=0;
+        w.result.state.unified.phase=UnifiedState::Phase::Explicit;
+        w.result.state.unified.acceleration.clear();
+    }
+    const unsigned first=output && !handoff ? output->schedule.enabled & (initial ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u) : 0;
     if (output) w.clock.schedule=output->schedule;
     if (first&OutputSchedule::databases) w.clock.slot=0;
     Host host;
     const auto v = w.view(host);
     Cpu<T> cpu{v,m.cfg.threads};
-    if (initial) {
+    if (initial && !handoff) {
         cpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) cpu.template launch<Phase::JoinMass>(v.shared_count);
     } else cycle(cpu,v,true,false);

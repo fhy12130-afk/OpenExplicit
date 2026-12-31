@@ -231,7 +231,7 @@ class D3plotWriter {
         const std::int64_t nn=std::int64_t(nodes.size()), ns=std::int64_t(solids.size());
         const std::int64_t nb=std::int64_t(beams.size()), nq=std::int64_t(shells.size());
         const auto np=std::int64_t(parts.size()), n=nn+ns+nb+nq, global=6+7*np;
-        auto title=m.title.empty() ? std::string("OpenExplicit 1.1.0") : m.title;
+        auto title=m.title.empty() ? std::string("OpenExplicit 1.3.0") : m.title;
         for (char& c : title) if (c<32 || static_cast<unsigned char>(c)>126) c='?';
         nv2d=7*layers+12; // no shell strain block (ISTRN=0)
         stride=std::uint64_t(1+global+9*nn+7*ns+6*nb+nv2d*nq+ns+nb+nq);
@@ -292,7 +292,7 @@ class D3plotWriter {
         for (auto p : parts) out.real(en.parts[p.first].hg);
     }
 
-    void nodal(const StructuralState<T>& s) {
+    void nodal(const StructuralState<T>& s,bool eigenmode) {
         using database_detail::fp64;
         const auto& db=s.dynamics;
         std::vector<V> v(nodes.size()), a(nodes.size());
@@ -304,18 +304,28 @@ class D3plotWriter {
                 const bool solid=n.domain==-1;
                 motion=solid ? PointMotion{fp64(s.solid_u[i]),fp64(s.solid_v[i])}
                              : PointMotion{fp64(s.beam_u[i]),fp64(s.beam_v[i])};
-                if (m.database.enabled && !db.nodes.empty())
+                if (eigenmode) motion.v={};
+                else if (m.database.enabled && !db.nodes.empty())
                     a[j]=db.nodes.at(i+(solid ? 0 : m.solid.X0.size())).acceleration;
                 else if (!last_velocity.empty() && s.step.time>last_time)
                     a[j]=(motion.v-last_velocity[j])*(1./(s.step.time-last_time));
             } else if (n.domain==-3) {
-                motion=plate_point_motion(m,s,n.x);
-                if (!db.previous.empty()) a[j]=db.previous.at(m.rigid_bodies.size()).acceleration(
+                if (eigenmode) {
+                    const auto& p=s.contact.plate;
+                    motion.u=V{0,p.uy,0}+cross(V{0,0,p.theta_z},n.x-fp64(m.plate.center));
+                } else motion=plate_point_motion(m,s,n.x);
+                if (!eigenmode && !db.previous.empty()) a[j]=db.previous.at(m.rigid_bodies.size()).acceleration(
                     n.x-fp64(m.plate.center),motion.v);
             } else if (n.domain>=0) {
                 const auto body=std::size_t(n.domain);
-                motion=rigid_point_motion(m,s,body,n.x);
-                if (!db.previous.empty())
+                if (eigenmode) {
+                    // A mode is a linear displacement field, including on
+                    // the slave points of a rotating rigid body.
+                    const auto& b=s.rigid_bodies.at(body);
+                    const auto arm=structural_detail::rigid_detail::rotate(b.q,n.x-s.rigid_centers.at(body));
+                    motion.u=b.u_cm+cross(b.angle,arm);
+                } else motion=rigid_point_motion(m,s,body,n.x);
+                if (!eigenmode && !db.previous.empty())
                     a[j]=db.previous.at(body).acceleration(n.x-s.rigid_centers.at(body),motion.v);
             }
             auto x=n.x+motion.u;
@@ -325,7 +335,7 @@ class D3plotWriter {
         }
         for (auto speed : v) out.xyz(speed);
         for (auto accel : a) out.xyz(accel);
-        if (!m.database.enabled || db.nodes.empty()) last_velocity=std::move(v);
+        if (!eigenmode && (!m.database.enabled || db.nodes.empty())) last_velocity=std::move(v);
     }
 
     void shell_state(const StructuralState<T>& s,int i) {
@@ -371,10 +381,10 @@ class D3plotWriter {
         out.real(h.area>0 ? work/(h.area*e.h) : 0.);
     }
 
-    void elements(const StructuralState<T>& s) {
+    void elements(const StructuralState<T>& s,bool eigenmode) {
         for (const auto& cell : solids) {
             const int i=cell.index;
-            if (i<0) { out.zeros(7); continue; }
+            if (eigenmode || i<0) { out.zeros(7); continue; }
             const auto& h=s.solid_state[i];
             const auto& cfg=m.material(i);
             for (T v : h.stress) out.real(v);
@@ -383,7 +393,7 @@ class D3plotWriter {
         }
         for (const auto& cell : beams) {
             const int i=cell.index;
-            if (i<0) out.zeros(6);
+            if (eigenmode || i<0) out.zeros(6);
             else if (std::size_t(i)<m.beams.size()) {
                 // OpenExplicit local beam order: N, S_s, S_t, M_r, M_s, M_t.
                 for (double v : samples.beam_resultants(s,i)) out.real(v);
@@ -392,7 +402,7 @@ class D3plotWriter {
                 out.zeros(5);
             }
         }
-        for (const auto& cell : shells) shell_state(s,cell.index);
+        for (const auto& cell : shells) shell_state(s,eigenmode ? -1 : cell.index);
         // The deletion order differs from the stress order: shell before beam.
         const auto flags=[&](const auto& table,const auto& alive) {
             for (const auto& cell : table) {
@@ -423,10 +433,13 @@ public:
         topology();
     }
 
-    void write(const StructuralState<T>& s) {
+    // A d3eigv family can contain independent modes at the same frequency.
+    // Only coordinates and deletion flags represent modal data. Leave the
+    // transient fields zero instead of reporting the preload in every mode.
+    void write(const StructuralState<T>& s,bool eigenmode=false) {
         if (closed || !std::isfinite(s.step.time) || (volume && s.step.time<last_time))
             throw std::invalid_argument("Invalid d3plot frame time or closed writer");
-        if (volume && s.step.time==last_time) return; // sw2 on a scheduled frame
+        if (!eigenmode && volume && s.step.time==last_time) return; // sw2 on a scheduled frame
         if (s.solid_state.size()!=m.solid.nodes.size()/8 || s.solid_alive.size()!=s.solid_state.size() ||
             s.solid_u.size()!=m.solid.X0.size() || s.solid_v.size()!=m.solid.X0.size() ||
             s.beam_u.size()!=m.beam_x.size() || s.beam_v.size()!=m.beam_x.size() ||
@@ -444,7 +457,9 @@ public:
         }
         const auto start=out.position();
         out.real(s.step.time);
-        global(s); nodal(s); elements(s);
+        if (eigenmode) out.zeros(6+7*int(parts.size()));
+        else global(s);
+        nodal(s,eigenmode); elements(s,eigenmode);
         if (out.position()!=start+stride) throw std::logic_error("Incorrect d3plot state length");
         out.finish();
         last_time=s.step.time;

@@ -63,6 +63,10 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
         for (const auto& e : m.discrete) {
             add(e.a); add(e.b); add(e.dro); add(e.kind); add(e.scale); add(e.pf);
             add(e.offset); add(e.k); add(e.curve); add(e.rate_scale); add(e.ctf);
+            if (e.kind==3 || e.kind==6 || e.kind==7) {
+                add(e.kt); add(e.fy); add(e.unloading); add(e.beta); add(e.tyi); add(e.cyi);
+                add(e.ki); add(e.tc); add(e.fc); add(e.continuous); add(e.restarted); add(e.start_force);
+            }
         }
     }
     const std::vector<PrescribedMotion>* const motion_sets[] = {&m.beam_motion,&m.solid_motion};
@@ -208,6 +212,7 @@ void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
     s.blast_pulses.resize(pulse_count(m.applied));
     s.solid_u.resize(ns); s.solid_v.resize(ns); s.solid_force.resize(ns);
     s.contact_force.resize(m.contact ? ns : 0);
+    s.beam_rotation.resize(nb);
     s.beam_u.resize(nb); s.beam_v.resize(nb); s.beam_omega.resize(nb);
     s.beam_force.resize(nb); s.beam_moment.resize(nb);
     s.solid_ip_state.resize(ip_count(m.solid)); s.rigid_bodies.resize(m.rigid_bodies.size());
@@ -233,7 +238,7 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
         s.setup_hash != fingerprint(m) || s.solid_u.size()!=ns || s.solid_v.size()!=ns ||
         s.solid_ip_state.size()!=ip_count(m.solid) || s.rigid_bodies.size()!=m.rigid_bodies.size() ||
         s.solid_force.size()!=ns || s.contact_force.size()!=(m.contact ? ns : 0) ||
-        s.beam_u.size()!=nb || s.beam_v.size()!=nb || s.beam_omega.size()!=nb ||
+        s.beam_rotation.size()!=nb || s.beam_u.size()!=nb || s.beam_v.size()!=nb || s.beam_omega.size()!=nb ||
         s.beam_force.size()!=nb || s.beam_moment.size()!=nb || s.solid_state.size()!=es ||
         s.solid_alive.size()!=es || s.solid_scale.size()!=es || s.beam_state.size()!=eb ||
         s.shell_state.size()!=m.shells.size() || s.shell_scale.size()!=m.shells.size() ||
@@ -264,7 +269,7 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
 // Native, little-endian POD records. Length prefixes are checked against
 // model-derived extents before reading any field, never used for allocation.
 template<class S, class IO>
-void payload(S& s, IO io, int version=5) {
+void payload(S& s, IO io, int version=6) {
     auto field = [&](auto& v) {
         using U = typename std::decay_t<decltype(v)>::value_type;
         static_assert(std::is_trivially_copyable<U>::value,"Checkpoint field must be POD");
@@ -301,6 +306,20 @@ void payload(S& s, IO io, int version=5) {
     if (version>=5) {
         field(s.contact_springs); field(s.rigid_contact); field(s.contact_resultants);
     }
+    if (version>=6) {
+        auto& u=s.unified;
+        io(&u.phase,sizeof(u.phase)); io(&u.implicit_steps,sizeof(u.implicit_steps));
+        io(&u.load_factor,sizeof(u.load_factor)); io(&u.implicit_dt,sizeof(u.implicit_dt));
+        field(s.beam_rotation);
+        std::uint64_t count=u.acceleration.size();
+        io(&count,sizeof(count));
+        if (count>3*s.solid_u.size()+6*(s.beam_u.size()+s.rigid_bodies.size()) ||
+            u.phase>UnifiedState::Phase::Dynamic || !std::isfinite(u.load_factor) ||
+            !(u.implicit_dt>=0 && std::isfinite(u.implicit_dt)))
+            throw std::runtime_error("Invalid unified checkpoint metadata");
+        if constexpr (!std::is_const<S>::value) u.acceleration.resize(std::size_t(count));
+        if (count) io(u.acceleration.data(),std::size_t(count)*sizeof(double));
+    }
 }
 
 } // namespace structural_detail
@@ -313,8 +332,8 @@ void save_structural_checkpoint(const std::string& path, const StructuralState<T
         h.add(p,bytes);
         out.write(static_cast<const char*>(p),std::streamsize(bytes));
     };
-    const std::uint64_t header[] = {5,sizeof(T),state.setup_hash};
-    write("FHYSTR05",8); write(header,sizeof(header));
+    const std::uint64_t header[] = {6,sizeof(T),state.setup_hash};
+    write("FHYSTR06",8); write(header,sizeof(header));
     structural_detail::payload(state,write);
     out.write(reinterpret_cast<const char*>(&h.value),sizeof(h.value));
     out.close();
@@ -333,7 +352,7 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
     char magic[8];
     std::uint64_t header[3];
     read(magic,8); read(header,sizeof(header));
-    if (header[0]<1 || header[0]>5 || (header[0]<5 && !m.contacts.empty()) || std::memcmp(magic,"FHYSTR0",7) ||
+    if (header[0]<1 || header[0]>6 || (header[0]<5 && !m.contacts.empty()) || std::memcmp(magic,"FHYSTR0",7) ||
         magic[7]!='0'+int(header[0]) || header[1]!=sizeof(T) ||
         (header[0]==1 && (structural_detail::ip_count(m.solid) || !m.rigid_bodies.empty())) ||
         header[2]!=structural_detail::fingerprint(m,header[0]<3,header[0]<4))

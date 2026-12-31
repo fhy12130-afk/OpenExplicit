@@ -475,7 +475,10 @@ struct Workspace {
             for (const auto& point : body.points) result.physical_mass+=point.mass;
         interfaces.setup(m,result,capacity,initial!=nullptr);
         auto& db=s.dynamics;
-        db={};
+        // Keep cumulative work on a live solver handoff. Binary restarts
+        // deliberately start a new diagnostics interval as before.
+        if (!m.database.enabled || !initial ||
+            (!m.implicit.enabled && initial->unified.phase==UnifiedState::Phase::Explicit)) db={};
         if (m.database.enabled) {
             db.nodes.resize(ns+nb);
             db.rigid.resize(m.rigid_bodies.size());
@@ -583,7 +586,7 @@ struct Workspace {
                 map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),
                 map(s.shell_alive),map(s.shell_scale),map(shell_part),map(point_mass),
                 map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt,
-                interfaces.view(map,result),s.dynamics.view(map)};
+                interfaces.view(map,result),s.dynamics.view(map),map(s.beam_rotation)};
     }
 
     void output(StructuralOutput<T>& sink, unsigned mask) {

@@ -1,0 +1,28 @@
+*KEYWORD
+*TITLE
+M12 implicit preload then explicit free vibration after release at 10 ms
+*INCLUDE
+m12_cantilever.inc
+*CONTROL_TERMINATION
+0.03
+*CONTROL_IMPLICIT_GENERAL
+-2,0.0025,2
+*DEFINE_CURVE
+2
+0,1
+$ Cross the IMFLAG threshold exactly at 10 ms, before the load drops.
+0.009999999999,1
+0.01,0.5
+0.010000000001,0
+0.03,0
+*DEFINE_CURVE
+1
+0,0
+0.01,1
+0.010000000001,0
+0.03,0
+*LOAD_NODE_SET
+2,3,1,-2000
+*DATABASE_BINARY_D3PLOT
+0.0025
+*END

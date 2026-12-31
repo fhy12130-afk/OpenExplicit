@@ -341,7 +341,7 @@ void check_blockers(const Files& files) {
     const char* modes[]={"0","3","4"};
     for (auto mode : modes) {
         const auto path=files.write(std::string("*LOAD_BLAST_ENHANCED\n1,10,0,2,0,0,2,")+mode+
-            "\n0,0,0,0,0,0\n*MAT_NULL\n2\n*ALE_REFERENCE_SYSTEM\n1\n*CONTROL_IMPLICIT_GENERAL\n1\n");
+            "\n0,0,0,0,0,0\n*MAT_NULL\n2\n*ALE_REFERENCE_SYSTEM\n1\n*CONTROL_IMPLICIT_SOLVER\n1\n");
         const auto report=check_k_deck(path);
         require(report.unsupported_blockers.size()==4 && !report.supported.count("*LOAD_BLAST_ENHANCED") &&
                 report.unsupported_blockers.front().line==2,"Unsupported M6 physics");

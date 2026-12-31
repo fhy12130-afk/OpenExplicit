@@ -1,6 +1,8 @@
 #pragma once
 
 #include "beam_hl.hpp"
+#include "unified_state.hpp"
+#include "implicit/eigen_mode.hpp"
 #include "discrete.hpp"
 #include "shell.hpp"
 #include "cbis.hpp"
@@ -71,6 +73,7 @@ struct PrescribedMotion {
 template<class T>
 struct StructuralModel {
     SolverConfig cfg{};
+    ImplicitConfig implicit{};
     Mesh<T> solid{};
     std::vector<Vec<T>> beam_x;
     std::vector<BeamElement<T>> beams;
@@ -156,6 +159,8 @@ template<class T>
 struct StructuralState {
     std::uint64_t setup_hash = 0;
     Step step{};
+    UnifiedState unified{};
+    std::vector<Vec<T>> beam_rotation;
     std::vector<BlastPulse> blast_pulses; // fitted on the original reference faces
     std::vector<Vec<T>> solid_u, solid_v, solid_force, contact_force;
     std::vector<Vec<T>> beam_u, beam_v, beam_omega, beam_force, beam_moment;
@@ -270,6 +275,9 @@ struct StructuralSample {
 template<class T>
 struct StructuralResult {
     StructuralState<T> state;
+    std::vector<EigenMode> modes;
+    std::vector<double> intact_frequencies;
+    std::string implicit_solver;
     std::vector<StructuralSample<T>> samples;
     double physical_mass = 0, added_mass = 0;
     std::vector<T> solid_mass, beam_mass; // final effective lumped nodal masses

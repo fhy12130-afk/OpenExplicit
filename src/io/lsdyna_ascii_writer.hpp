@@ -227,7 +227,7 @@ public:
             out.exceptions(std::ios::badbit|std::ios::failbit);
             out.imbue(std::locale::classic());
             out.open(dir/(i==8 ? "d3hsp" : database_detail::branches[i]));
-            out << ' ' << title << "\n                         OpenExplicit v1.1.0    LS-DYNA ASCII\n"
+            out << ' ' << title << "\n                         OpenExplicit v1.3.0    LS-DYNA ASCII\n"
                 << std::scientific << std::uppercase << std::setprecision(5);
         }
         files[8] << "\n deformable solids  = " << model.solid.element_count()

@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.1.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v1.3.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -90,9 +90,14 @@ Each pair of names on one row denotes the same law. Use MAT_001, MAT_003 or MAT_
 | `*MAT_CABLE_DISCRETE_BEAM`, `*MAT_071` | `MID,RO,E,LCID,F0,TMAX,TRAMP,LREAD`. Use E or an LCID stress–strain law. TRAMP ramps prestress F0. TMAX and LREAD are metadata. |
 | `*MAT_SPRING_ELASTIC`, `*MAT_S01` | MID and stiffness. |
 | `*MAT_DAMPER_VISCOUS`, `*MAT_S02` | MID and viscosity. |
+| `*MAT_SPRING_ELASTOPLASTIC`, `*MAT_S03` | MID, initial stiffness, post-yield tangent and yield force. Isotropic hardening. |
 | `*MAT_SPRING_NONLINEAR_ELASTIC`, `*MAT_S04` | MID, force–extension curve ID and optional relative-rate multiplier curve ID. |
 | `*MAT_DAMPER_NONLINEAR_VISCOUS`, `*MAT_S05` | MID and force–rate curve ID. |
+| `*MAT_SPRING_GENERAL_NONLINEAR`, `*MAT_S06` | MID, loading and unloading curve IDs, BETA, tension and compression yield forces. Requires an increasing unloading curve and increasing hardening branches. BETA=0 uses an envelope approximation at reversal. |
+| `*MAT_SPRING_MAXWELL`, `*MAT_S07` | MID, initial and long-term stiffnesses, decay coefficient, cutoff time, cutoff force and continuous-time option. |
 | `*MAT_SPRING_INELASTIC`, `*MAT_S08` | MID, envelope curve ID, unloading stiffness and CTF. CTF=1 selects compression and −1 tension. |
+
+The S03, S06 and S07 card conventions were checked against the material manuals for [R7.1](https://ftp.lstc.com/anonymous/outgoing/jday/manuals/LS-DYNA_manual_Vol_II_R7.1.pdf#page=1226) and [R14](https://dyna.oasys-software.com/content/uploads/2025/06/LS-DYNA_Manual_Volume_II_R14.pdf#page=2028). The spring checks use constitutive examples and analytical solutions. The R12 cantilever comparisons below concern solid elements.
 
 For explicit `*MAT_CSCM` or `*MAT_159`, the standard field order after the control card is
 
@@ -108,6 +113,8 @@ ETA0C,NC,ETA0T,NT,OVERC,OVERT,SRATIO,REPOW
 PRED and the final rate row are optional. The [CSCM regression fixtures](tests/m6_cscm.hpp) also show split Rubin rows and the reserved zero card after PRED.
 
 ### Controls, constraints and initial motion
+
+The [implicit card table](#implicit-cards) lists static, dynamic, vibration, buckling and switching parameters.
 
 | Supported keyword | Card convention and limits |
 |---|---|
@@ -166,6 +173,73 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 | `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0 or 5, NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
 
 For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
+
+## M12 implicit analysis and phase transfer
+
+The structural API takes an [ImplicitConfig](src/common/unified_state.hpp) in `model.implicit`. Use `enabled=true` and `imflag=1` for an implicit run. Deck parsing sets both from the general card. An explicit model can request a final modal analysis by setting `post_modal` alone. The CLI examples use SI, double precision and one thread by default.
+
+```sh
+./build/openexplicit --deck examples/m12_static.k --implicit-solver auto \
+  --db-dir out/static --db-dt 0.25 --d3plot out/static/d3plot --json out/static.json
+./build/openexplicit --deck examples/m12_modal.k --eigout out/eigout \
+  --d3eigv out/d3eigv --json out/modal.json
+./build/openexplicit --deck examples/m12_switch.k --post-modal 2 \
+  --eigout out/post/eigout --d3eigv out/post/d3eigv --json out/post.json
+```
+
+### Implicit cards
+
+Each row gives the first card in field order. The preflight recognizes these six keywords. Additional records and the method selectors listed below are outside the implemented options.
+
+| Keyword | Fields | Behavior |
+|---|---|---|
+| `*CONTROL_IMPLICIT_GENERAL` | `IMFLAG,DT0,IFORM,NSBS,IGS,CNSTN,FORM` | 0 explicit, 1 implicit, 2 switch by curve 2, negative switch by curve ID −IMFLAG. DT0 sets the first implicit step. IFORM=1 uses linear geometry, 2 nonlinear. IGS controls initial-stress stiffness in nonlinear equilibrium and prestressed modes. |
+| `*CONTROL_IMPLICIT_AUTO` | `IAUTO,ITEOPT,ITEWIN,DTMIN,DTMAX,DTEXP,KFAIL,KCYCLE` | IAUTO=0 fixed. With 1 the default target is 11 iterations with a window of 5. Fast convergence grows the step by 1.5, slow convergence halves it. Up to five halvings retry a failed increment within the specified bounds. |
+| `*CONTROL_IMPLICIT_SOLUTION` | `NSOLVR,ILIMIT,MAXREF,DCTOL,ECTOL,RCTOL,LSTOL,ABSTOL` | 1 linear, 2 Newton, 12 BFGS (default). Defaults are 40 iterations, 15 tangent formations, relative displacement, energy and force tolerances of 0.001, 0.01 and 0.01, secant tolerance 0.9 and zero absolute force tolerance. |
+| `*CONTROL_IMPLICIT_DYNAMICS` | `IMASS,GAMMA,BETA,TDYBIR,TDYDTH,TDYBUR,IRATE,ALPHA` | 0 static, 1 dynamic. Newmark defaults to γ=0.5 and β=0.25. For −0.3 ≤ α < 0, omitted values become γ=0.5−α and β=(1−α)²/4. Birth and death delimit the dynamic interval. |
+| `*CONTROL_IMPLICIT_EIGENVALUE` | `NEIG,CENTER,LFLAG,LFTEND,RFLAG,RHTEND,EIGMTH,SHFSCL` | With IMFLAG=1 request NEIG modes near CENTER in Hz. Nonzero LFLAG and RFLAG enable the lower and upper frequency bounds. A loaded model with end time greater than DT0 first equilibrates the preload. |
+| `*CONTROL_IMPLICIT_BUCKLE` | `NMODE,BCKMTH` | With IMFLAG=1 request NMODE positive multipliers of the end-time reference load. Select one of buckling and vibration per run. |
+
+NSBS, CNSTN, FORM, DTEXP, KFAIL, KCYCLE, TDYBUR, IRATE, EIGMTH, SHFSCL and BCKMTH are stored for inspection. They do not select alternate algorithms. The material cards govern strain-rate effects. Set an explicit DT0 for predictable implicit spacing. With DT0 omitted the solver uses a positive fixed time step or the remaining analysis duration. Switch curves use physical time even with a cumulative `--steps N` target. An implicit increment or an explicit cycle clipped at a crossing counts as one step. Express a load release with a separate load curve. The [switch example](examples/m12_switch.k) places the 0.5 crossing at 10 ms with the full preload still applied.
+
+### Equilibrium, matrices and normalization
+
+* [DOF mapping](src/implicit/dof_map.hpp) gives translations to solids, trusses, cables and discrete nodes. Bending beams and shells add rotations. Shared nodes use the same translation slots. Rigid members follow six generalized coordinates and a quaternion. Prescribed increments enter the trial state before free-row projection. Applied node and segment forces, body acceleration and imposed motion are evaluated at the step endpoint.
+* [Assembly](src/implicit/tangent_assembly.hpp) uses the common constitutive return maps and midpoint spatial gradients. The force integrates the trial Cauchy stress on the current geometry. Hex8 form 2 uses eight deviatoric points with center dilatation on both sides of the stiffness operator. Form 1 includes the projected stiffness hourglass modes. Tet4 form 13 projects dilatation in separate material patches. The solid J2 tangent differentiates radial return at the evaluated rate factor and the active hardening slope. The K&C post-peak envelope and irreversible CSCM tensile/compressive damage scale the elastic tangent. A small positive floor applies to retained material. Eroded elements supply no stiffness.
+* Shell and beam forces use the shared element operators. Yielding fibers and shell layers use local directional differences. CBIS uses a penalty based on reinforcement stiffness. Contact uses a symmetric active normal tangent with frozen projection and normal, including tied directions for tied contacts. The method omits a full friction and follower-load Jacobian. Check equilibrium and step sensitivity when contact sets or damage change rapidly.
+* [Newton and BFGS](src/implicit/nonlinear_implicit.hpp) evaluate each trial from the last converged histories. BFGS applies inverse secant updates with a backtracking line search. Convergence checks use displacement correction divided by displacement, absolute incremental residual work divided by initial work, and residual force divided by the maximum of applied force norm, resisting force norm and one. HHT uses the weighted end and start net forces with mass damping. The effective tangent is `(1+α)(K + γC/(βΔt)) + M/(βΔt²)`. Lumped mass is the default. The API can select `consistent_mass=true`.
+* The default linear solver uses sparse symmetric LDLᵀ with minimum-degree ordering, symbolic reach and small-pivot perturbation plus refinement. Above 18,000 free DOFs, translational systems use PCG with block Jacobi and a two-level unsmoothed aggregation correction. Automatic selection returns to LDLᵀ on detected nonpositive curvature. `--implicit-solver ldl|pcg` overrides equilibrium solves. Shifted and buckling factorizations always use LDLᵀ. With `--backend gpu` the PCG matrix stays on the device in CSR or 3×3 BSR form. CUDA computes the matrix product and curvature reduction. Assembly, vector updates, preconditioning, direct solves and eigenanalysis run on the host.
+* [Block shift-invert Lanczos](src/implicit/eigen_solver.hpp) uses repeated orthogonalization, a small symmetric Ritz solve and thick restarts. Vibration uses `(K−σM)⁻¹M` and unit modal mass. Translation and rotation participation factors are `φᵀ M R`, with rotations about the deck origin. Their squares give effective masses. Buckling solves a linear reference step and then uses `K⁻¹(−Kg)` in the elastic energy inner product. Modes have unit elastic norm and positive load factors.
+
+### Files, restart and residual modes
+
+The CLI writes `eigout`, `eigout.csv` and the binary `d3eigv` family for eigenanalysis. Override the two base paths with `--eigout PATH` and `--d3eigv PATH`. In C++ these paths are opt-in. `StructuralResult::modes` contains free-coordinate shapes. The ASCII file follows the R12 table columns and identifies OpenExplicit as producer. Binary frames use the M11 double-precision structural plot layout. Time is frequency in Hz or a buckling multiplier. Repeated times are valid for independent modes. Coordinates are `X0 + φ` at **1×** with zero transient fields. The shape normalization is mathematical and does not prescribe a physical vibration amplitude. Ordinary d3plot and VTU/PVD frames continue to store `X0 + u`.
+
+A positive interval of the switch curve above 0.5 uses implicit integration. At or below 0.5 the solver uses explicit integration. Linear interpolation locates crossings inside curve segments. Switching passes nodal motion, stresses, all integration-point histories, erosion flags and contact histories in memory. A static equilibrium has zero velocities. Dynamic transitions carry velocities. On entering an explicit phase a zero-duration assembly rebuilds resisting forces and the CFL bound before the first half kick. The same streaming observer receives the transition frame once. Structural checkpoint **v6** adds phase, normalized load time, implicit step count, next step size, beam rotations and Newmark accelerations. The reader accepts v5 and retains the earlier compatibility checks. Use the binary checkpoint to preserve the clock across processes.
+
+The following commands stop at the fourth implicit increment (10 ms), then resume through the explicit phase to cycle 145. The [restart package](#dynamic-transfer) starts a separate stage at time zero.
+
+```sh
+./build/openexplicit --deck examples/m12_switch.k --steps 4 --save-ckpt preload.bin
+./build/openexplicit --deck examples/m12_switch.k --load-ckpt preload.bin --steps 145 --json release.json
+```
+
+`--post-modal N` resets element histories in a separate reference state and compares its modes with those of the deformed, damaged tangent. Both calculations exclude geometric prestress and disconnected zero-stiffness rows. The final time state is preserved. The JSON summary contains `intact_frequencies_hz` and `damaged_frequencies_hz` in ascending order. With no `--json`, the default path is the eigout path plus `.json`. The reference uses the supplied mesh, so it cannot reconstruct an earlier undeformed mesh from an updated-geometry restart. Modes are sorted independently. Check mode shapes before interpreting frequency changes across crossings.
+
+### M12 verification
+
+[CTest](tests/test_m12_implicit_modal_state.cpp) embeds R12.1-190 double-precision reference data. The 1 m cantilever has a 0.1 m square section, 99 nodes and 40 form-2 solids, with nine clamped nodes and nine equally loaded tip nodes. The buckling model uses 64 solids over 2 m. The following measurements use AppleClang Release, CPU FP64. The three-stage impact and switch checks are physical consistency tests. They do not rely on R12 post-release amplitudes.
+
+| Observable | R12 DP | OpenExplicit |
+|---|---:|---:|
+| Elastic tip (mm), internal energy (J) | −2.755058, 24.7983 | −2.75506, 24.7982 |
+| MAT_024 tip at 72 kN (mm) | −11.03858 | −11.0388 |
+| MAT_024 tip at 135 kN, x and z (m), BFGS | −0.063294, −0.337732 | −0.0630124, −0.336685 |
+| Newmark min, max, end (mm), 0.5 ms step and 2 ms output | −1.905546, 1.798077, −1.747391 | −1.92358, 1.81400, −1.76220 |
+| Ten modes (Hz), ×2 denotes a repeated pair | 92.4704 ×2, 549.6281 ×2, 638.3242, 1266.416, 1437.357 ×2, 1899.255, 2590.155 | All ten within 0.001% |
+| Four buckling multipliers | 17.40913 ×2, 155.6668 ×2 | 17.40589 ×2, 155.53076 ×2 |
+
+The undamped release reached +2.63031 mm with a maximum total-energy drift of 0.0024%. A separate 30 MPa CSCM case applies axial gravity, then a transverse triangular 90 kN pulse over 0.4 ms. The first mode changed from 61.43 to 29.10 Hz. These are mesh- and loading-specific checks. Tests also check the 6×6 J2 tangent against central differences for mixed, isotropic and tabulated hardening at a fixed rate. A piecewise linear spring exercises step rejection, cutback and the lower step bound. Further checks cover mass normalization, native reader round trips, mixed-domain theory, restart and CUDA PCG parity. On `dell-4080` (NVIDIA RTX 4080, MSVC 14.38 `/W4`, NVCC 12.1 `sm_89`, **0 warnings**), `test_m12_implicit_modal_state` passed both CPU and CUDA PCG trajectories, and **ParaView 6.2.0 (`vtkLSDynaReader`)** opened the generated `d3eigv` directly (`RC=0`, `10` modes, `f1=92.4704 Hz`, `f10=2590.1553 Hz`, `99` points, `40` cells).
 
 ## M11 native output and dynamic restart
 

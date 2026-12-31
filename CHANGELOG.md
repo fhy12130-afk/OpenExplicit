@@ -2,6 +2,16 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.3.0] - 2026-12-31
+
+### Added
+
+- [M12](STRUCTURAL.md#m12-implicit-analysis-and-phase-transfer) adds six implicit control cards, static Newton and BFGS steps, Newmark and HHT dynamics, automatic step control, sparse LDLᵀ and block-preconditioned PCG with optional CUDA matrix products.
+- Block shift-invert Lanczos computes vibration modes and linear buckling factors. The CLI adds `--implicit-solver`, `--eigout`, `--d3eigv` and `--post-modal`. Histories and normalized mode shapes use 1× coordinates.
+- Switch curves transfer the live structural state between implicit and explicit integration. Structural checkpoint v6 records the active phase and dynamic history and reads v5. The discrete element family adds S03, S06 and S07.
+- The [M12 regression](tests/test_m12_implicit_modal_state.cpp) includes R12 cantilever references, a CSCM impact sequence and mixed-domain checks. The M5 and M6 preflight rejection fixtures now use `*CONTROL_IMPLICIT_SOLVER` because `*CONTROL_IMPLICIT_GENERAL` is supported.
+- Verified on AppleClang Release (`16/16` CTest + ASan/UBSan), Ubuntu `g++ 13.3` (`-Wall -Wextra -Wpedantic -Werror`), and NVIDIA RTX 4080 (`MSVC 14.38 /W4` + `NVCC 12.1 sm_89`, **0 warnings**, GPU PCG parity passing); generated `d3eigv` opened directly in **ParaView 6.2.0 (`vtkLSDynaReader`, `RC=0`, `10` modes, `f1=92.4704 Hz`, `f10=2590.1553 Hz`)**.
+
 ## [1.1.0] - 2026-12-31
 
 ### Added

@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M11)
+      - name: Run full CTest suite (M1–M12)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI smoke test (12 decks, native databases, live control and restart)
@@ -47,6 +47,39 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          for deck in examples/m12_{static,modal,switch}.k; do
+            "$BIN" --check-deck "$deck"
+          done
+          mkdir -p ci_m12
+          "$BIN" --deck examples/m12_static.k --implicit-solver pcg \
+            --db-dir ci_m12/static --db-dt 0.25 --json ci_m12/static.json
+          "$BIN" --deck examples/m12_modal.k --eigout ci_m12/eigout \
+            --d3eigv ci_m12/d3eigv --json ci_m12/modal.json
+          "$BIN" --deck examples/m12_switch.k --post-modal 2 --eigout ci_m12/post/eigout \
+            --d3eigv ci_m12/post/d3eigv --db-dir ci_m12/switch --db-dt 0.0005 --json ci_m12/switch.json
+          "$PY" - <<'PYTHON'
+          import csv, json, struct
+          from pathlib import Path
+          base = Path("ci_m12")
+          def summary(name):
+              return json.loads((base / (name + ".json")).read_text())
+          def tip(name):
+              with (base / name / "nodout.csv").open(newline="") as stream:
+                  return [float(r["uz_m"]) for r in csv.DictReader(stream) if int(r["nid"]) == 95]
+          static = summary("static")
+          assert static["implicit_solver"] == "pcg" and static["solver_phase"] == "implicit_static"
+          assert abs(tip("static")[-1] / -0.002755058 - 1) < 0.01
+          modes = summary("modal")["frequencies_hz"]
+          assert len(modes) == 10 and all(abs(f / 92.4704 - 1) < 0.005 for f in modes[:2])
+          assert "MODAL PARTICIPATION FACTORS" in (base / "eigout").read_text()
+          assert len((base / "eigout.csv").read_text().splitlines()) == 11
+          assert (base / "d3eigv").stat().st_size and struct.unpack_from("<d", (base / "d3eigv01").read_bytes())[0] == modes[0]
+          switch = summary("switch")
+          assert switch["solver_phase"] == "explicit" and 0 < switch["implicit_steps"] < switch["steps"]
+          assert max(tip("switch")) > 0.002
+          assert len(switch["intact_frequencies_hz"]) == len(switch["damaged_frequencies_hz"]) == 2
+          assert (base / "post/d3eigv01").stat().st_size
+          PYTHON
           # Hosted runners must exercise the generated decks, not the no-Python fallback.
           decks=(build/v1_matrix/case*.k)
           test "${#decks[@]}" -eq 12
@@ -150,8 +183,8 @@ jobs:
       # explicitly also catches an unintended CPU-only CMake fallback.
       - name: Compile device code and link CUDA test branches
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})

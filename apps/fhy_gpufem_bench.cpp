@@ -3,6 +3,7 @@
 #include "cpu/explicit_hex8_cpu.hpp"
 #include "cpu/structural_cpu.hpp"
 #include "cpu/thread_pool.hpp"
+#include "implicit/unified_solver.hpp"
 #include "io/k_reader.hpp"
 #include "io/output_writer.hpp"
 #ifdef FHY_HAS_CUDA
@@ -25,6 +26,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace fhy;
@@ -36,6 +39,10 @@ constexpr char usage_body[] = R"( [options]
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
   --nx N --ny N --nz N         Required for custom; y is the axial direction
   --backend cpu|gpu            Default cpu
+  --implicit-solver auto|ldl|pcg  Linear solves for implicit equilibrium (default auto)
+  --eigout PATH                Modal/buckling tables and PATH.csv (default eigout)
+  --d3eigv PATH                Binary mode shapes at 1x (default d3eigv)
+  --post-modal N               Compare N intact and final modes (default JSON at eigout.json)
   --threads N|auto             CPU threads (default 1, auto or 0 uses hardware concurrency)
   --prec fp32|fp64             Default fp64
   --assembly gather|atomic     Default gather
@@ -81,6 +88,8 @@ struct Options {
     std::string mesh = "s", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
     std::string deck, check_deck, rc_column, vtk, vtu;
+    std::string implicit_solver="auto", eigout, d3eigv;
+    int post_modal=0;
     OutputOptions output;
     std::set<std::string> supplied;
     bool has(const char* flag) const { return supplied.count(flag)!=0; }
@@ -134,6 +143,11 @@ Options parse(int argc, char** argv) {
         if (key == "--mesh" && (value == "s" || value == "l" || value == "custom")) o.mesh = value;
         else if (key == "--deck") o.deck = value;
         else if (key == "--check-deck") o.check_deck = value;
+        else if (key=="--implicit-solver" && (value=="auto" || value=="ldl" || value=="pcg"))
+            o.implicit_solver=value;
+        else if (key=="--eigout") o.eigout=value;
+        else if (key=="--d3eigv") o.d3eigv=value;
+        else if (key=="--post-modal") o.post_modal=integer(1);
         else if (key == "--rc-column" &&
                  (value == "intact" || value == "pre_damaged" || value == "crater")) o.rc_column = value;
         else if (key == "--vtk") o.vtk = value;
@@ -233,6 +247,7 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--db-dt requires --db-dir, --binout or --lsdyna-ascii-dir");
     if (!o.output.restart_dir.empty() && o.deck.empty())
         throw std::invalid_argument("--save-restart-deck requires --deck");
+    if (o.post_modal && o.json.empty()) o.json=o.eigout.empty() ? "eigout.json" : o.eigout+".json";
     o.output.checkpoint=o.save_ckpt;
     o.output.dynain=o.save_dynain;
     o.output.deck_path=o.deck;
@@ -264,13 +279,29 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
+void configure_implicit(const Options& o,ImplicitConfig& c) {
+    c.solver=o.implicit_solver;
+    c.post_modal=o.post_modal;
+    if (c.post_modal && (c.neig || c.buckling_modes))
+        throw std::invalid_argument("--post-modal requires a time-domain run");
+    if (c.neig || c.buckling_modes || c.post_modal) {
+        c.eigout=o.eigout.empty() ? "eigout" : o.eigout;
+        c.d3eigv=o.d3eigv.empty() ? "d3eigv" : o.d3eigv;
+    } else if (!o.eigout.empty() || !o.d3eigv.empty()) {
+        throw std::invalid_argument("--eigout and --d3eigv require modal, buckling or --post-modal analysis");
+    }
+    c.validate();
+}
+
 // Check all derived outputs too. In particular a springback include must
 // never be truncated by the default "dynain" name during a subsequent run.
-void check_outputs(const Options& o,const std::string& dynain,const std::vector<std::string>& input={}) {
+void check_outputs(const Options& o,const std::string& dynain,const ImplicitConfig& c,
+                   const std::vector<std::string>& input={}) {
     namespace fs=std::filesystem;
     const auto& out=o.output;
     std::vector<std::string> paths{o.csv,o.json,o.vtk,o.vtu,out.pvd,o.save_ckpt,dynain,out.d3plot,
-                                  out.binout,out.control_file};
+                                  out.binout,out.control_file,c.eigout,c.d3eigv};
+    if (!c.eigout.empty()) paths.push_back(c.eigout+".csv");
     if (out.ipc_jsonl!="-") paths.push_back(out.ipc_jsonl);
     const char* const tables[]={"glstat","matsum","spcforc","rcforc","rbdout","nodout","secforc","elout"};
     for (const auto* name : tables) {
@@ -295,8 +326,9 @@ void check_outputs(const Options& o,const std::string& dynain,const std::vector<
         if (p.empty()) return false;
         const auto target=fs::absolute(p);
         const auto name=target.filename().string();
-        if (!out.d3plot.empty()) {
-            const auto base=fs::absolute(out.d3plot);
+        for (const auto* family : {&out.d3plot,&c.d3eigv}) {
+            if (family->empty()) continue;
+            const auto base=fs::absolute(*family);
             const auto stem=base.filename().string();
             if (name.size()>=stem.size()+2 && name.compare(0,stem.size(),stem)==0 &&
                 name.find_first_not_of("0123456789",stem.size())==std::string::npos &&
@@ -324,10 +356,18 @@ void check_outputs(const Options& o,const std::string& dynain,const std::vector<
     }
 }
 
+struct BarResult {
+    Result history;
+    ImplicitConfig implicit;
+    std::vector<EigenMode> modes;
+    std::vector<double> intact;
+};
+
 template <class Real>
-Result run(const Options& o) {
-    check_outputs(o,o.save_dynain);
+BarResult run(const Options& o) {
     StructuralModel<Real> bar;
+    configure_implicit(o,bar.implicit);
+    check_outputs(o,o.save_dynain,bar.implicit);
     bar.cfg=o.config;
     bar.solid=make_bar<Real>(o.grid);
     const auto& mesh=bar.solid;
@@ -346,7 +386,8 @@ Result run(const Options& o) {
     if (o.backend == "gpu") solve = solve_gpu_stream<Real>;
 #endif
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
-    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty() || !o.vtu.empty();
+    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty() || !o.vtu.empty() ||
+                      o.post_modal;
     auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr,
                         (writer.schedule.enabled || writer.control) ? &writer : nullptr);
     if (!o.vtu.empty()) write_vtu(o.vtu,mesh,o.config,final);
@@ -358,8 +399,22 @@ Result run(const Options& o) {
     }
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,mesh,o.config,final);
     writer.close();
+    StructuralResult<Real> modal;
+    if (o.post_modal) {
+        // The bar kernel prescribes the top Y motion. Its incremental
+        // displacement is homogeneous in both tangent eigenproblems.
+        for (const auto mask : mesh.bc) {
+            unsigned char fixed=0;
+            if (mask&LockX) fixed|=FixX;
+            if (mask&LockZ) fixed|=FixZ;
+            if (mask&(Bottom|Top)) fixed|=FixY;
+            bar.solid_bc.push_back(fixed);
+        }
+        modal.state=bar_snapshot(mesh,final,0.);
+        post_modal(bar,modal);
+    }
     result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
-    return result;
+    return {std::move(result),std::move(bar.implicit),std::move(modal.modes),std::move(modal.intact_frequencies)};
 }
 
 // A zero-energy initial sample has no defined energy ratios.
@@ -413,7 +468,46 @@ void write_csv(const std::string& path, const Result& r) {
     out.close();
 }
 
-void report(const Options& o, const Result& r) {
+std::string json_string(const std::string& s);
+
+void modal_json(std::ostream& out,const ImplicitConfig& cfg,const std::vector<EigenMode>& modes,
+                const std::vector<double>& intact) {
+    if (modes.empty()) return;
+    out << ",\n  \"eigen_solver\": \"block_shift_invert_lanczos\""
+        << ",\n  \"mode_count\": " << modes.size()
+        << ",\n  \"eigout\": " << json_string(cfg.eigout)
+        << ",\n  \"d3eigv\": " << json_string(cfg.d3eigv);
+    const auto series=[&](const char* key,const auto& entries,auto extract) {
+        out << ",\n  \"" << key << "\": [";
+        for (std::size_t i=0; i<entries.size(); ++i) {
+            const double value=extract(entries[i]);
+            if (!std::isfinite(value)) throw std::runtime_error("Nonfinite eigenvalue result");
+            out << (i ? ", " : "") << value;
+        }
+        out << ']';
+    };
+    const auto value=[](const EigenMode& mode) { return mode.eigenvalue; };
+    const auto hz=[](const EigenMode& mode) { return mode.frequency; };
+    if (cfg.buckling_modes) series("buckling_factors",modes,value);
+    else if (cfg.post_modal) {
+        series("intact_frequencies_hz",intact,[](double frequency) { return frequency; });
+        series("damaged_frequencies_hz",modes,hz);
+    } else {
+        series("eigenvalues",modes,value);
+        series("frequencies_hz",modes,hz);
+    }
+}
+
+void print_modes(const ImplicitConfig& cfg,const std::vector<EigenMode>& modes) {
+    if (modes.empty()) return;
+    std::cout << (cfg.buckling_modes ? "Buckling load factors:" : "Frequencies (Hz):");
+    for (const auto& mode : modes)
+        std::cout << ' ' << (cfg.buckling_modes ? mode.eigenvalue : mode.frequency);
+    std::cout << '\n';
+}
+
+void report(const Options& o, const BarResult& run_result) {
+    const auto& r=run_result.history;
     if (r.samples.empty())
         throw std::runtime_error("No completed steps to report");
     for (const auto& sample : r.samples) {
@@ -451,6 +545,7 @@ void report(const Options& o, const Result& r) {
               << " | " << r.loop_seconds << " | " << ns << " | " << r.wall_seconds
               << " | " << r.device_bytes << " |\n";
 
+    print_modes(run_result.implicit,run_result.modes);
     if (!o.csv.empty()) write_csv(o.csv, r);
     if (o.json.empty()) return;
     auto out = output_file(o.json);
@@ -479,6 +574,7 @@ void report(const Options& o, const Result& r) {
         if (value) out << *value;
         else out << "null";
     });
+    modal_json(out,run_result.implicit,run_result.modes,run_result.intact);
     out << ",\n  \"loop_seconds\": " << r.loop_seconds << ", \"wall_seconds\": " << r.wall_seconds
         << ",\n  \"ns_per_zone_cycle\": " << ns << ", \"device_bytes\": " << r.device_bytes << "\n}\n";
     out.close();
@@ -639,6 +735,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
               << " | " << r.device_bytes << " |";
     if (!o.deck.empty()) std::cout << ' ' << parse_s << " |";
     std::cout << '\n';
+    print_modes(m.implicit,r.modes);
 
     if (!m.contacts.empty()) {
         std::cout << "| interface | CID | Fx (N) | Fy (N) | Fz (N) | peak abs Fx | peak abs Fy | peak abs Fz |\n"
@@ -702,6 +799,24 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("eroded_shells",std::count(a.shell_alive.begin(),a.shell_alive.end(),0));
     emit("requested_steps",c.steps);
     emit("executed_steps",executed);
+    if (m.implicit.enabled || m.implicit.post_modal) {
+        const auto& u=a.unified;
+        const char* phase=m.implicit.buckling_modes ? "buckling" : m.implicit.neig ? "modal" :
+                          u.phase==UnifiedState::Phase::Static ? "implicit_static" :
+                          u.phase==UnifiedState::Phase::Dynamic ? "implicit_dynamic" : "explicit";
+        emit("imflag",m.implicit.imflag);
+        emit("imass",m.implicit.imass);
+        emit("implicit_steps",u.implicit_steps);
+        emit("implicit_dt_s",u.implicit_dt);
+        emit("load_factor",u.load_factor);
+        emit("solver_phase",json_string(phase));
+        emit("requested_implicit_solver",json_string(m.implicit.solver));
+        if (!r.implicit_solver.empty()) emit("implicit_solver",json_string(r.implicit_solver));
+        const auto energy=database_detail::Samples<T>(m).energy(a);
+        emit("ie_j",energy.all.ie);
+        emit("ke_j",energy.all.ke);
+        modal_json(out,m.implicit,r.modes,r.intact_frequencies);
+    }
     emit("tend_s",c.tend);
     emit("fixed_dt_s",c.dt);
     emit("tssfac",c.tssfac);
@@ -821,8 +936,9 @@ void run_structural(const Options& o) {
     if (o.has("--damping")) { m.damping_global.clear(); c.damping = a.damping; }
     c.validate();
 
+    configure_implicit(o,m.implicit);
     const std::string dynain=m.springback && o.save_dynain.empty() ? "dynain" : o.save_dynain;
-    check_outputs(o,dynain,info.input_files);
+    check_outputs(o,dynain,m.implicit,info.input_files);
     StructuralState<T> initial;
     if (!o.load_ckpt.empty()) initial = load_structural_checkpoint(o.load_ckpt,m);
     StructuralWriter<T> writer(m,o.output);

@@ -455,7 +455,10 @@ void write_structural_dynain(const std::string& path,const StructuralModel<T>& m
     for (std::size_t e=0; e<m.discrete.size(); ++e) {
         const auto& h=s.discrete_state[e];
         out << "$ OpenExplicit discrete " << external(m.discrete_ids,e) << ' '
-            << h.extension << ' ' << h.plastic << '\n';
+            << h.extension << ' ' << h.plastic;
+        const int kind=m.discrete[e].kind;
+        if (kind==3 || kind==6 || kind==7) out << ' ' << h.force;
+        out << '\n';
     }
     auto deletion=[&](const char* kind,const auto& alive,const auto& ids,std::size_t count) {
         if (count!=alive.size()) throw std::invalid_argument("Missing dynain deletion flags");

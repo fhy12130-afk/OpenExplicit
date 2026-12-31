@@ -163,7 +163,7 @@ struct BeamRule {
     std::vector<Card> fibers;
 };
 struct Part { int section, mid, hg; DeckLocation source{}; };
-enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S04, S05, S08 };
+enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S03, S04, S05, S06, S07, S08 };
 struct Mat { Kind kind; Card a, b, c, d{}; };
 struct BoundaryCard { bool set, motion, rigid; Card data; };
 inline void concrete(KCParams& k, const Mat& mat) {
@@ -259,7 +259,8 @@ class Reader {
     Table<std::vector<State<T>>> solid_points;
     Table<BeamHistory> beam_stress;
     Table<ShellHistory> shell_stress;
-    Table<std::pair<T,T>> discrete_history;
+    struct DiscreteHistory { T extension, plastic, force; bool has_force; };
+    Table<DiscreteHistory> discrete_history;
     std::set<std::size_t> springback_files, deletion_set_files;
     std::set<std::size_t> velocity_files;
     Table<std::pair<T,double>> inertia[3]; // solid, beam, shell by external EID
@@ -333,8 +334,9 @@ class Reader {
                         for (int j=0; j<aux_count; ++j)
                             if (!std::isfinite(T(aux[j]))) throw std::runtime_error("Invalid dynain extra history");
                         if (kind=="discrete") {
-                            if (aux_count!=3 || aux[0]<=0 ||
-                                !discrete_history.emplace(integer(aux[0]),std::make_pair(T(aux[1]),T(aux[2]))).second)
+                            if ((aux_count!=3 && aux_count!=4) || aux[0]<=0 ||
+                                !discrete_history.emplace(integer(aux[0]),DiscreteHistory{T(aux[1]),T(aux[2]),
+                                  aux_count==4 ? T(aux[3]) : T(0),aux_count==4}).second)
                                 throw std::runtime_error("Invalid discrete history");
                         }
                     }
@@ -1248,6 +1250,9 @@ class Reader {
         else if (key=="*MAT_CABLE_DISCRETE_BEAM" || key=="*MAT_071") read_material(Kind::Cable);
         else if (key=="*MAT_SPRING_ELASTIC" || key=="*MAT_S01") read_material(Kind::S01);
         else if (key=="*MAT_DAMPER_VISCOUS" || key=="*MAT_S02") read_material(Kind::S02);
+        else if (key=="*MAT_SPRING_ELASTOPLASTIC" || key=="*MAT_S03") read_material(Kind::S03);
+        else if (key=="*MAT_SPRING_GENERAL_NONLINEAR" || key=="*MAT_S06") read_material(Kind::S06);
+        else if (key=="*MAT_SPRING_MAXWELL" || key=="*MAT_S07") read_material(Kind::S07);
         else if (key=="*MAT_SPRING_NONLINEAR_ELASTIC" || key=="*MAT_S04") read_material(Kind::S04);
         else if (key=="*MAT_DAMPER_NONLINEAR_VISCOUS" || key=="*MAT_S05") read_material(Kind::S05);
         else if (key=="*MAT_SPRING_INELASTIC" || key=="*MAT_S08") read_material(Kind::S08);
@@ -1336,6 +1341,37 @@ class Reader {
                 const auto a = card(8,3);
                 cnrbs.emplace_back(a,key=="*CONSTRAINED_NODAL_RIGID_BODY_SPC" ? card() : Card{});
             }
+        } else if (key.find("*CONTROL_IMPLICIT_")==0) {
+            auto& c=model.implicit;
+            const auto a=card();
+            const auto integer_or=[&](int i,int fallback) { return a[i] ? integer(a[i]) : fallback; };
+            if (key=="*CONTROL_IMPLICIT_GENERAL") {
+                c.imflag=integer(a[0]); c.enabled=c.imflag!=0;
+                c.dt0=a[1]; c.iform=integer_or(2,2); c.nsbs=integer(a[3]);
+                c.igs=a.count>4 ? integer(a[4]) : 1;
+                c.cnstn=integer(a[5]); c.form=integer(a[6]);
+            } else if (key=="*CONTROL_IMPLICIT_AUTO") {
+                c.iauto=integer(a[0]); c.iteopt=integer_or(1,11); c.itewin=integer_or(2,5);
+                c.dtmin=a[3]; c.dtmax=a[4]; c.dtexp=a[5]; c.kfail=integer(a[6]); c.kcycle=integer(a[7]);
+            } else if (key=="*CONTROL_IMPLICIT_SOLUTION") {
+                c.nsolvr=integer_or(0,12); c.ilimit=integer_or(1,40); c.maxref=integer_or(2,15);
+                if (a[3]) c.dctol=a[3];
+                if (a[4]) c.ectol=a[4];
+                if (a[5]) c.rctol=a[5];
+                if (a[6]) c.lstol=a[6];
+                c.abstol=a[7];
+            } else if (key=="*CONTROL_IMPLICIT_DYNAMICS") {
+                c.imass=integer(a[0]); c.alpha=a[7];
+                c.gamma_specified=a[1]!=0; c.beta_specified=a[2]!=0;
+                c.gamma=a[1] ? a[1] : .5-c.alpha;
+                c.beta=a[2] ? a[2] : .25*(1-c.alpha)*(1-c.alpha);
+                c.tdybir=a[3]; c.tdydth=a[4]; c.tdybur=a[5]; c.irate=integer(a[6]);
+            } else if (key=="*CONTROL_IMPLICIT_EIGENVALUE") {
+                c.neig=integer(a[0]); c.center=a[1]; c.lflag=integer(a[2]); c.lftend=a[3];
+                c.rflag=integer(a[4]); c.rhtend=a[5]; c.eigmth=integer(a[6]); c.shfscl=a[7];
+            } else {
+                c.buckling_modes=integer(a[0]); c.bckmth=integer(a[1]);
+            }
         } else if (key=="*CONTROL_TIMESTEP") {
             const auto a = card(5);
             if (a[0]>0) cfg.dt = a[0];
@@ -1423,6 +1459,10 @@ class Reader {
             }
             while (data()) next(); // Compat, blocker payloads and optional tails.
         }
+        auto& implicit=model.implicit;
+        if (implicit.imflag<0 || implicit.imflag==2)
+            implicit.switch_curve=curve(std::abs(double(implicit.imflag)));
+        implicit.validate();
     }
 
     void steel(const Mat& mat, SolverConfig& cfg) const {
@@ -2152,8 +2192,14 @@ class Reader {
             for (std::size_t i=0; i<discretes.size(); ++i) {
                 const auto it=discrete_history.find(discretes[i].eid);
                 if (it==discrete_history.end()) continue;
-                model.discrete[i].offset=it->second.first;
-                model.initial_discrete_plastic[i]=it->second.second;
+                auto& d=model.discrete[i];
+                d.offset=it->second.extension;
+                model.initial_discrete_plastic[i]=it->second.plastic;
+                if (d.kind==3 || d.kind==6 || d.kind==7) {
+                    if (!it->second.has_force) throw std::runtime_error("Missing spring restart force");
+                    d.restarted=true;
+                    d.start_force=it->second.force;
+                }
             }
         }
     }
@@ -2224,6 +2270,19 @@ class Reader {
                 if (mat.kind==Kind::S01 || mat.kind==Kind::S02) {
                     e.kind=mat.kind==Kind::S01 ? 1 : 2;
                     e.k=T(a[1]);
+                } else if (mat.kind==Kind::S03) {
+                    e.kind=3;
+                    e.k=T(a[1]); e.kt=T(a[2]); e.fy=T(a[3]);
+                } else if (mat.kind==Kind::S06) {
+                    e.kind=6;
+                    e.curve=pack(a[1]);
+                    e.unloading=pack(a[2]);
+                    e.beta=T(a[3]); e.tyi=T(a[4]); e.cyi=T(a[5]);
+                } else if (mat.kind==Kind::S07) {
+                    e.kind=7;
+                    e.k=T(a[1]); e.ki=T(a[2]); e.beta=T(a[3]);
+                    if (a[4]) e.tc=T(a[4]);
+                    e.fc=T(a[5]); e.continuous=a[6]!=0;
                 } else if (mat.kind==Kind::S04) {
                     e.kind=4;
                     e.curve=pack(a[1]);

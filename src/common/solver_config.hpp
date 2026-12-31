@@ -33,6 +33,9 @@ struct SolverInputs {
     double sigy = 2.0e7;
     double etan = 3.0e9;
     double beta = 0.5;
+    // Set only on an explicit subinterval ending at a switch-curve
+    // crossing. A global cycle target can fall on either side of it.
+    bool phase_boundary = false;
 };
 
 struct Erosion {
@@ -200,7 +203,7 @@ struct Step {
     double step, time, dt, stable_dt, kick, prescribed_u, prescribed_v;
 
     FHY_HD bool finished(const SolverInputs& c) const {
-        return c.steps > 0 ? step >= c.steps : time >= c.tend;
+        return (c.steps>0 && step>=c.steps) || ((!c.steps || c.phase_boundary) && time>=c.tend);
     }
 
     FHY_HD bool next(const SolverInputs& c) {

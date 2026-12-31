@@ -94,7 +94,7 @@ inline void test() {
 
     std::ofstream(root) << "*KEYWORD\n*INCLUDE\nincludes/child.k\n*END\n";
     std::ofstream(child) << "$ Comment\n*DATABASE_BINARY_D3PLOT\n.001\n*ALE_MULTI-MATERIAL_GROUP\n"
-                         << "1\n*EOS_JWL\n2\n*MAT_999\n3\n*ELEMENT_TSHELL\n*CONTROL_IMPLICIT_GENERAL\n";
+                         << "1\n*EOS_JWL\n2\n*MAT_999\n3\n*ELEMENT_TSHELL\n*CONTROL_IMPLICIT_SOLVER\n";
     const auto blocked = check_k_deck(root);
     check(blocked.unsupported_blockers.size()==5 && blocked.unsupported_blockers[0].line==4 &&
           blocked.unsupported_blockers[1].keyword=="*EOS_JWL" &&

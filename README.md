@@ -2,13 +2,13 @@
 
 # OpenExplicit
 
-**不受特定商业计算软件束缚的开源显式有限元内核**<br/>
+**零外部依赖的开源隐式与显式有限元内核**<br/>
 **只要手头有算力——无论是消费级显卡还是多核 CPU——都能直接完成高保真非线性结构计算**
 
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.1.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.3.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -20,11 +20,11 @@
 
 ## 从输入卡到计算结果
 
-OpenExplicit 是一个 C++17 显式有限元求解器。它读取 LS-DYNA `.k` 的[受支持子集](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
+OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DYNA `.k` 的[受支持子集](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.1.0）
+## 核心架构与已落地特性（v1.3.0）
 
 ```mermaid
 flowchart TD
@@ -35,9 +35,27 @@ flowchart TD
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>动态接续 · JSONL 与运行控制"]
     GPU --> Output
+    Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
+    Implicit --> Output
+    Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M12 隐式分析与隐显式切换
+
+用同一份悬臂梁网格可以先做静力和模态对照，再运行预载释放算例。第三条命令在 10 ms 时从静力平衡转入显式自由振动，结束后直接在内存里提取前两阶频率。JSON 中的 `intact_frequencies_hz` 和 `damaged_frequencies_hz` 分别记录参考状态和最终状态的频率。
+
+```sh
+./build/openexplicit --deck examples/m12_static.k --implicit-solver pcg --db-dir out/static --db-dt 0.25
+./build/openexplicit --deck examples/m12_modal.k --eigout out/eigout --d3eigv out/d3eigv
+./build/openexplicit --deck examples/m12_switch.k --post-modal 2 --eigout out/post/eigout \
+  --d3eigv out/post/d3eigv --json out/post.json
+```
+
+[六张控制卡](STRUCTURAL.md#implicit-cards)共用 `*CONTROL_IMPLICIT_` 前缀。`GENERAL` 选择阶段，`AUTO` 控制步长，`SOLUTION` 选择 Newton 或 BFGS，`DYNAMICS` 设置 Newmark 或 HHT，`EIGENVALUE` 和 `BUCKLE` 分别请求模态和线性屈曲分析。`IMFLAG=-LCID` 使用指定曲线，`IMFLAG=2` 使用曲线 2。曲线值大于 0.5 时进入隐式阶段。
+
+静力转显式时速度清零，动力切换保留速度。两者都保留位移、应力和材料历史。检查点 v6 可读回 v5。稀疏 LDLᵀ 分解、组装和特征值求解在 CPU 上运行。二进制振型文件以 1× 写出归一化振型，时间字段表示频率或屈曲因子。详见[算法与适用范围](STRUCTURAL.md#m12-implicit-analysis-and-phase-transfer)和 [R12 实测对照](STRUCTURAL.md#m12-verification)。
 
 ### M11 原生输出与运行控制
 
@@ -70,7 +88,7 @@ M6 支持 MAT_024 钢材、MAT_159 混凝土、应变率效应、ConWep 爆炸�
 
 ### 1. 硬件普惠的双后端：多核 CPU 线程池 + 全驻留 CUDA GPU
 - **零依赖多线程 CPU（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池，单线程零同步开销，多线程下对 `Gather` 采用固定归约顺序，确保 **`1 / 2 / 4 / 8` 线程结果及跨线程断点续算 100% 逐比特全等**；对 `Atomic` 采用跨平台硬件无锁原子累加（通过 TSan / ASan / UBSan 严格并发检验）。
-- **全显存驻留 CUDA GPU（`--backend gpu`）**：整个时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
+- **全显存驻留 CUDA GPU（`--backend gpu`）**：显式时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
 
 ### 2. 大坐标单精度零吃步（`X0 + u` 参考/增量分离）
 - 在米级结构（如柱顶 $y = 3.0\text{ m}$）的准静态推覆中，`FP32` 的 `1 ULP ≈ 0.238 μm` 会吞噬亚微米级单步位移增量（`~0.117 μm/step`）。OpenExplicit 将参考坐标 `X0` 与位移增量 `u` 严格分离，局部几何由 `(X0_j - X0_0) + (u_j - u_0)` 求取，步进时钟与边界插值全程保持 `FP64`，平移 `--y-offset 3.0` 后数万步 `FP32` 结果逐字节零偏差。
@@ -255,7 +273,11 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--backend cpu\|gpu` | `cpu` | 选择多线程纯 CPU 后端或全显存驻留 CUDA GPU 后端 |
+| `--backend cpu\|gpu` | `cpu` | 选择 CPU 或 CUDA 后端。隐式 PCG 可将稀疏矩阵乘法和归约交给 GPU |
+| `--implicit-solver auto\|ldl\|pcg` | `auto` | 自动选择或指定隐式平衡方程的线性求解器 |
+| `--eigout PATH` | `eigout` | 写出特征值、参与因子及同名 CSV |
+| `--d3eigv PATH` | `d3eigv` | 写出二进制振型文件族 |
+| `--post-modal N` | 关闭 | 时间积分结束后比较参考与最终状态的前 N 阶频率 |
 | `--threads auto` 或 `--threads N` | `1` | 设置 CPU 线程数，`0` 或 `auto` 使用硬件并发线程数 |
 | `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2，可加 `--json PATH` |
 | `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联或通过 `*INCLUDE` 读取 `*INITIAL_STRESS_{SOLID,BEAM,SHELL}` 初态） |
@@ -323,9 +345,10 @@ OpenExplicit/
 │   │   ├── output_writer.hpp        # 直杆与耦合结构采样输出
 │   │   ├── vtu_writer.hpp           # 二进制 VTU 与 PVD 动画
 │   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度混合拓扑 VTK 非结构网格导出器
+│   ├── implicit/                    # 稀疏求解、切线装配、隐式积分、特征值与阶段切换
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
-│   └── gpu/                         # 全显存驻留 CUDA 显式求解器（直杆与耦合结构双引擎）
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 15 项 / CUDA 16 项)
+│   └── gpu/                         # CUDA 显式求解器和隐式 PCG 稀疏矩阵运算
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 16 项 / CUDA 17 项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -348,6 +371,7 @@ OpenExplicit/
 - [x] **M9** 支持二进制 VTU/PVD、八张时程数据库与实体、梁、壳的双向 `dynain` 初态传递。
 - [x] **M10 / v1.0.0** 增加 12 例跨领域 R12 盲测、关键字手册与 CPU / CUDA 自动对比。
 - [x] **M11 / v1.1.0** 增加 LS-DYNA 原生数据库、动态接续包、运行控制与第 09、12 例复核。
+- [x] **M12 / v1.3.0** 增加隐式静动力、模态与屈曲分析、隐显式内存切换及损伤后频率对比。
 
 ---
 

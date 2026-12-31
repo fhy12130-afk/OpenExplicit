@@ -76,11 +76,16 @@
 - [x] 增加 `--ipc-jsonl` 实时进度流与 `--control-file` 热控文件（`pause`/`resume`/`sw1`/`sw2`/`sw3`/`stop`）。
 - [x] [逐步复核第 09、12 例](STRUCTURAL.md#m11-impact-audit)，修正 CSCM 子步累积损伤上限（并消除 NVCC `#20011-D` 主机重载告警，达成 MSVC `/W4` + NVCC 12.1 40/40 目标 0 告警）。
 
-## M12–M16 · v2.0 Kernel-First 路线
+## M12 · 隐式分析、特征值与隐显式切换（`v1.3.0`）
 
-优先在 CLI 内核逐段打通隐式/模态/状态切换、广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
+- [x] Newton / BFGS 静力、Newmark / HHT-α 动力、自适应步长、稀疏 LDLᵀ 和两级聚合 PCG。CUDA 路径承担 PCG 稀疏乘法及归约。
+- [x] 块移位反演 Lanczos、线性屈曲、`eigout` / `d3eigv`、曲线控制的内存交接、结构检查点 v6 和终态残余模态。
+- [x] [R12 悬臂梁对照与混凝土冲击测试](STRUCTURAL.md#m12-verification)：完成 macOS AppleClang、Ubuntu GCC 13 `-Werror` 与 NVIDIA RTX 4080（MSVC `/W4` + NVCC 12.1 零告警、GPU PCG 实测）全平台验收，且 `d3eigv` 已在 ParaView 6.2.0 (`vtkLSDynaReader`) 零报错读取全部 10 阶模态。
 
-- [ ] **M12 · `v1.3.0`** 隐式静力/动力（Newmark/HHT-α）、稀疏 $LDL^T$ 与 Block-CSR PCG/AMG（CPU+CUDA）、模态/屈曲特征值（`d3eigv`/`eigout`）与内存隐显式无缝状态切换（`UnifiedState`）。
+## M13–M16 · v2.0 Kernel-First 路线
+
+优先在 CLI 内核逐段打通广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
+
 - [ ] **M13 · `v1.5.0`** 三层解耦材料内核（偏本构 × EOS × 失效 + SoA `HistoryPool`）、`*MAT_015` Johnson-Cook + `*EOS_{GRUNEISEN,LINEAR_POLYNOMIAL,TABULATED_COMPACTION}` 与岩土族（`*MAT_005/173/193/025`）。
 - [ ] **M14 · `v1.7.0`** 超弹性橡胶（`*MAT_027/077_O`）、吸能泡沫（`*MAT_063/057`）、复合材料层合壳（`*MAT_054/055` + `*PART_COMPOSITE`）与脆性损伤（`*MAT_096`）。
 - [ ] **M15 · `v1.9.0`** 热-力双向耦合（绝热温升 + 隐式向后欧拉热传导 + 热膨胀 + 温度折减 + `thout`）与饱和岩土孔压-有效应力耦合（Biot $u$-$p$）。

@@ -1,4 +1,5 @@
 #include "io/runtime_control.hpp"
+#include "implicit/unified_solver.hpp"
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdint>
@@ -121,6 +122,7 @@ void download_state(StructuralResult<T>& r, const View<T>& v, unsigned selected=
     if (fields&(S::plot|S::elout)) read(s.beam_state,v.bar);
     if (fields&S::plot) read(s.discrete_state,v.discrete_state);
     if (fields&(energy|S::nodout)) read(s.beam_omega,v.omega);
+    if (!selected) read(s.beam_rotation,v.rotation);
     if (fields&energy) {
         read(s.shell_scale,v.shell_scale);
         read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
@@ -163,8 +165,19 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
+    if (m.implicit.enabled || m.implicit.post_modal) {
+        const auto ops=implicit_gpu_ops();
+        return solve_unified(m,initial,output,solve_structural_gpu_stream<T>,&ops);
+    }
+    const bool handoff=initial && initial->unified.phase!=UnifiedState::Phase::Explicit;
     Workspace<T> w(m,initial,batch_size);
-    const unsigned first=output ? output->schedule.enabled & (initial ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u) : 0;
+    if (handoff) {
+        // Reassemble the explicit forces and CFL with zero history increment.
+        w.clock.step.dt=0;
+        w.result.state.unified.phase=UnifiedState::Phase::Explicit;
+        w.result.state.unified.acceleration.clear();
+    }
+    const unsigned first=output && !handoff ? output->schedule.enabled & (initial ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u) : 0;
     if (output) w.clock.schedule=output->schedule;
     if (first&OutputSchedule::databases) w.clock.slot=0;
     const bool complete=!output || output->needs_full_state();
@@ -177,7 +190,7 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
     const auto v = w.view(mem);
     Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.wave_count()))};
     w.result.device_bytes = mem.bytes;
-    if (initial) {
+    if (initial && !handoff) {
         gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) gpu.template launch<Phase::JoinMass>(v.shared_count);
     } else cycle(gpu,v,true,false);

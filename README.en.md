@@ -2,13 +2,13 @@
 
 # OpenExplicit
 
-**Vendor-independent, zero-dependency open-source explicit finite element kernel**<br/>
+**Vendor-independent, zero-dependency open-source implicit and explicit finite element kernel**<br/>
 **Run verified nonlinear structural simulations on whatever compute you have — whether a consumer GPU or any multi-core CPU**
 
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.1.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.3.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -20,11 +20,11 @@
 
 ## From deck to results
 
-OpenExplicit is a C++17 explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
+OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.1.0)
+## Architecture & Features (v1.3.0)
 
 ```mermaid
 flowchart TD
@@ -35,9 +35,27 @@ flowchart TD
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>Dynamic restart · JSONL + controls"]
     GPU --> Output
+    Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
+    Implicit --> Output
+    Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M12 implicit analysis and phase transfer
+
+Run three analyses on the same cantilever mesh. The last command switches from static preload to explicit free vibration at 10 ms, then extracts two modes in memory. Compare `intact_frequencies_hz` and `damaged_frequencies_hz` in the JSON report.
+
+```sh
+./build/openexplicit --deck examples/m12_static.k --implicit-solver pcg --db-dir out/static --db-dt 0.25
+./build/openexplicit --deck examples/m12_modal.k --eigout out/eigout --d3eigv out/d3eigv
+./build/openexplicit --deck examples/m12_switch.k --post-modal 2 --eigout out/post/eigout \
+  --d3eigv out/post/d3eigv --json out/post.json
+```
+
+The [six control cards](STRUCTURAL.md#implicit-cards) share the `*CONTROL_IMPLICIT_` prefix. Use `GENERAL` for phase selection, `AUTO` for step control, `SOLUTION` for Newton or BFGS, `DYNAMICS` for Newmark or HHT, `EIGENVALUE` for modes and `BUCKLE` for linear buckling. Use `IMFLAG=-LCID` to select a curve or `IMFLAG=2` for curve 2. Values above 0.5 select implicit integration.
+
+A static preload hands off zero velocity. A dynamic phase retains velocity. Both transfer displacement, stress and material history. Checkpoint v6 reads v5. Assembly, sparse LDLᵀ and eigenanalysis run on the CPU. CUDA accelerates PCG sparse products and reductions. Binary modes store normalized shapes at 1× with frequency or load factor as the time field. See [methods and limitations](STRUCTURAL.md#m12-implicit-analysis-and-phase-transfer) and [R12 comparisons](STRUCTURAL.md#m12-verification).
 
 ### M11 native output and live control
 
@@ -68,7 +86,7 @@ M7 adds quadrilateral and triangular shells, general beam sections, trusses, pre
 
 M6 adds rate-sensitive steel and concrete, MAT_159 CSCM, ConWep pulses, pressure loads, initial velocities, multi-criterion erosion and absorbing boundaries. Start with the [reinforced concrete panel](examples/m6_rc_panel.k) and review the [unit conventions and R12 comparisons](STRUCTURAL.md#m6-dynamic-materials-and-loads).
 
-- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, every integration phase stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
+- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, the explicit integration loop stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
 - **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import and export), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
@@ -192,6 +210,10 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 | `--check-deck PATH.k` | Inspect the deck without solving. Optionally add `--json PATH`. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
 | `--deck PATH.k` | Assemble and solve a structural model, including any `*INCLUDE` files. |
 | `--backend cpu\|gpu` | Select CPU (default) or a CUDA build with an NVIDIA device. |
+| `--implicit-solver auto\|ldl\|pcg` | Choose the implicit equilibrium solver. The default is `auto`. |
+| `--eigout PATH` | Write the eigenvalue and participation tables plus CSV. Defaults to `eigout`. |
+| `--d3eigv PATH` | Write the binary mode family. Defaults to `d3eigv`. |
+| `--post-modal N` | Compare N reference and final frequencies after time integration. |
 | `--threads auto` or `--threads N` | Use hardware concurrency or set the CPU worker count. The default is one. |
 | `--prec fp64\|fp32`, `--assembly gather\|atomic` | Choose field precision and assembly. Defaults are FP64 and deterministic Gather. |
 | `--d3plot PATH` | Write geometry and numbered volumes at true scale. `--d3plot-prec sp\|dp` defaults to SP. `--d3plot-max-mb N` defaults to 1024 MiB. |
@@ -233,6 +255,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M9** adds binary VTU/PVD output, eight CSV databases and two-way `dynain` transfer for solids, beams and shells.
 - [x] **M10 / v1.0.0** adds 12 cross-domain R12 cases, a keyword reference and CPU / CUDA regression checks.
 - [x] **M11 / v1.1.0** adds native LS-DYNA databases, a dynamic stage package, live controls and the Case 09/12 audit.
+- [x] **M12 / v1.3.0** adds implicit statics and dynamics, modal and buckling analysis, in-memory phase transfer and post-impact frequencies.
 
 ---
 

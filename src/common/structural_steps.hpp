@@ -140,6 +140,7 @@ struct View {
     double discrete_dt;
     contact3d::Engine<T> interfaces;
     DatabaseView dynamics;
+    Vec<T>* rotation;
 
     int wave_count() const { return es+eb+nh; }
 
@@ -183,7 +184,7 @@ struct View {
         const double prev = s.dt;
         s.dt = cfg.dt > 0 ? cfg.dt : cfg.tssfac*fmin(discrete_dt,s.stable_dt);
         double end = cfg.dt > 0 && s.time == s.step*cfg.dt ? (s.step+1)*cfg.dt : s.time+s.dt;
-        if (!cfg.steps && cfg.tend-end <= 8*DBL_EPSILON*cfg.tend) {
+        if ((!cfg.steps || cfg.phase_boundary) && cfg.tend-end <= 8*DBL_EPSILON*cfg.tend) {
             if (end != cfg.tend) s.dt = cfg.tend-s.time;
             end = cfg.tend;
         }
@@ -395,7 +396,7 @@ struct View {
         const auto& d=discrete[e];
         BeamForces<T> out{};
         advance_discrete(d,beam.x[d.b]-beam.x[d.a],beam.u[d.b]-beam.u[d.a],
-                         beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves);
+                         beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves,clock->step.time);
         if (dynamics.lines) dynamics.lines[eb+e]+=.5*clock->step.dt*
             dot(out.force[1]+end_force[eb+e].force[1],beam.v[d.b]-beam.v[d.a]);
         if (end_force) end_force[eb+e]=out;
@@ -618,7 +619,10 @@ struct View {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
                 if (!is_bar && to_beam && to_beam[n]>=0) return;
-                if (!rigid.member(i)) (is_bar ? beam : solid).drift(n,curves,*clock);
+                if (!rigid.member(i)) {
+                    (is_bar ? beam : solid).drift(n,curves,*clock);
+                    if (is_bar && rotation) rotation[n]=rotation[n]+omega[n]*T(clock->step.dt);
+                }
             } else if constexpr (P==Phase::ClearAssembly) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
