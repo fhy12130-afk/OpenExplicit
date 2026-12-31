@@ -81,7 +81,7 @@ jobs:
           opts=(-DOPENEXPLICIT_ENABLE_CUDA=OFF)
           if [ "$RUNNER_OS" != macOS ]; then
             nvcc --version
-            opts=(-DOPENEXPLICIT_ENABLE_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=70-real;75-real;80-real;86-real;89-real;90")
+            opts=(-DOPENEXPLICIT_ENABLE_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89")
           fi
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON "${opts[@]}"
           cmake --build build --target test_m16_hardware_plugin --parallel 3

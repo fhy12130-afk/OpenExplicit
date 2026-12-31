@@ -480,9 +480,11 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
     // Projected Belytschko-Tsay hourglass modes are orthogonal to affine
     // velocity and angular velocity fields, also on non-parallelograms.
     T gamma[4]{}, gamma2=0;
-    if constexpr (N==4) for (int i=0; i<4; ++i) {
-        gamma[i]=(i%2 ? T(-1) : T(1))-dot(g.grad[i],warp);
-        gamma2+=gamma[i]*gamma[i];
+    if constexpr (N==4) {
+        for (int i=0; i<4; ++i) {
+            gamma[i]=(i%2 ? T(-1) : T(1))-dot(g.grad[i],warp);
+            gamma2+=gamma[i]*gamma[i];
+        }
     }
     const double cfl=stable_step<N>(e,g,edge,op,grad2,gamma2,s.area,shell_gyration2(e,s));
     // Integrate the transverse moduli of surviving plies for the
