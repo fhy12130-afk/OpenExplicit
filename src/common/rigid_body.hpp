@@ -22,11 +22,15 @@ inline unsigned char rigid_locks(int con1, int con2) {
 struct RigidPoint {
     Vec<double> x;
     double mass = 0, grav_mass = mass;
+    Vec<double> velocity{}, spin{}, explicit_spin{};
+    double rotary=0;
 };
 
 struct RigidLoad {
     int axis; // 0..2 force, 3..5 moment
     TimeCurve curve;
+    Vec<double> point{};
+    bool at_point=false;
 };
 
 struct RigidMotion {
@@ -64,10 +68,18 @@ void hash_rigid(Hash& h, const std::vector<RigidBodySpec>& bodies) {
     for (const auto& b : bodies) {
         add(b.pid); add(b.locks); add(b.v_cm); add(b.omega); add(b.rotary_inertia);
         field(b.solid_nodes); field(b.beam_nodes);
-        static_assert(sizeof(RigidPoint)==5*sizeof(double),"Padded rigid mass");
-        field(b.points);
+        add(std::uint64_t(b.points.size()));
+        for (const auto& p : b.points) { add(p.x); add(p.mass); add(p.grav_mass); }
+        for (const auto& p : b.points) {
+            if (dot(p.velocity,p.velocity) || dot(p.spin,p.spin)) {
+                add('V'); add(p.x); add(p.velocity); add(p.spin); add(p.explicit_spin); add(p.rotary);
+            }
+        }
         add(std::uint64_t(b.loads.size()));
-        for (const auto& f : b.loads) { add(f.axis); field(f.curve); }
+        for (const auto& f : b.loads) {
+            add(f.axis); field(f.curve);
+            if (f.at_point) { add('N'); add(f.point); }
+        }
         add(std::uint64_t(b.motions.size()));
         for (const auto& d : b.motions) {
             add(d.axis); add(d.vad); add(d.birth); add(d.death); field(d.curve);
@@ -132,6 +144,7 @@ struct Law {
     int axis, vad; // -1 for a force or moment
     Curve curve;
     double birth, death;
+    V arm{};
 };
 
 struct Properties {
@@ -281,10 +294,11 @@ struct RigidView {
         const auto& k = first ? c.first : c.second;
         const double mid = c.start+.5*c.step.dt;
         const double from = first ? c.start : mid, to = first ? mid : c.step.time;
-        V f = k.gravity*b.grav_mass, torque{};
+        const auto applied=v.applied.on_body(i,s.q,b.center,v.curves,first ? c.start : c.step.time);
+        V f = k.gravity*b.grav_mass+applied.force, torque=applied.torque;
         if (v.contact.body_index==i) {
             f=f+fp64(v.contact.plate->force);
-            torque=s.contact_moment;
+            torque=torque+s.contact_moment;
         }
         for (int j=b.begin; j<b.end; ++j) {
             const auto& a = members[j];
@@ -292,6 +306,11 @@ struct RigidView {
             const int n = bar ? a.index-v.ns : a.index;
             const auto& nodes = bar ? v.beam : v.solid;
             V df = (nodes.load ? fp64(nodes.load[n]) : V{})-fp64(nodes.force[n]);
+            if (v.applied.loads) {
+                const auto& load=v.applied.loads[a.index];
+                df=df+load.force;
+                torque=torque+load.torque;
+            }
             if (bar) torque = torque + (v.torque ? fp64(v.torque[n]) : V{}) - fp64(v.moment[n]);
             else if (v.external) df = df+fp64(v.external[n]);
             f = f + df;
@@ -304,7 +323,13 @@ struct RigidView {
             const int axis = law.axis%3;
             const bool rot = law.axis>=3;
             if (law.vad<0) {
-                component(rot ? torque : f,axis) += law.curve.integral(v.curves,from,to)/(to-from);
+                V value{};
+                component(value,axis)=law.curve.integral(v.curves,from,to)/(to-from);
+                if (rot) torque=torque+value;
+                else {
+                    f=f+value;
+                    torque=torque+cross(rotate(s.q,law.arm),value);
+                }
             } else if (c.start>=law.birth && c.start<law.death) {
                 mask |= 1<<law.axis;
                 auto& value = component(rot ? spin_rate : vel,axis);

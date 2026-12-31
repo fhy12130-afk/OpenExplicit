@@ -2,6 +2,19 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [0.6.0] - 2026-12-31
+
+### Added
+- **Rate-Dependent Steel & Concrete Constitutive Suite (`src/common/dynamic_strength.hpp`, `src/common/cscm.hpp`, `src/common/j2.hpp`, `src/common/beam_hl.hpp`, `src/common/kc_concrete.hpp`)**:
+  - `*MAT_PIECEWISE_LINEAR_PLASTICITY` (`*MAT_024`): Tabular `LCSS` or inline 8-point `(EPS, ES)` stress-plastic-strain hardening, Cowper-Symonds `(C, P)` or tabular `LCSR` strain-rate scaling (`1.5%–1.8%` vs LS-DYNA R12 at `2/s` and `250/s`), and equivalent plastic strain failure (`FAIL` / `FS`) across both 3D solids and Hughes-Liu rebar fibers.
+  - `*MAT_PLASTIC_KINEMATIC` (`*MAT_003`): Extended with Cowper-Symonds `SRC/SRP` strain-rate scaling (`0.87%–2.3%` vs R12) and `FS` failure strain.
+  - `*MAT_CONCRETE_DAMAGE_REL3` (`*MAT_072R3`): Added `LCRATE` dynamic increase factor (`DIF`) curves with separate tensile/compressive strain-rate branches.
+  - `*MAT_CSCM` / `*MAT_CSCM_CONCRETE` (`*MAT_159`): Full Continuous Surface Cap Model with FHWA auto-parameter generation from `(FPC, DAGG, UNITS)` (`30–55 MPa`) and explicit 7-card input, TXC/TOR/TXE Lode-angle shear surface, moving cap hardening, crack-band brittle/ductile fracture-energy softening, and `IRATE=1` Duvaut-Lions viscoplasticity (verified within `0.41%–2.5%` of R12 on single-element paths and `2.27%` peak mid-span deflection on a 3D coupled `1,080`-CSCM + `116`-MAT_024 rebar RC column under `15 kg` TNT airblast).
+- **ConWep Airblast, Transient Surface/Nodal Loads, Initial Velocities & Non-Reflecting Boundaries (`src/common/conwep_blast.hpp`, `src/common/surface_load.hpp`)**:
+  - `*LOAD_BLAST_ENHANCED` + `*LOAD_BLAST_SEGMENT[_SET]`: Stationary hemispherical surface burst (`BLAST=1`, Swisdak / UFC 3-340-02 polynomials) and spherical free-air burst (`BLAST=2`, Kingery-Bulmash / ARL-TR-1310 90-point log-grid) with Friedlander decay and Slavik oblique-incidence blending (`0.015%–0.40%` pressure and impulse agreement with R12 at `0°` and `45°`).
+  - `*LOAD_SEGMENT[_SET]` transient follower pressure, `*LOAD_NODE_{POINT,SET}` force/moment excitations, `*INITIAL_VELOCITY[_NODE|_GENERATION]` (translational + rigid/deformable angular velocity fields with `*DEFINE_BOX` & `NSIDEX`), and `*BOUNDARY_NON_REFLECTING` Lysmer-Kuhlemeyer impedance dampers (`>99.9%` 1D elastic wave energy absorption).
+- **Multi-Criterion Solid Erosion & Checkpoint v3 (`src/common/erosion.hpp`, `src/common/structural_checkpoint.hpp`)**: Simultaneous `NCS` and multi-IP `NUMFIP` failure counting across `MXPRES`, `MNPRES`, `SIGP1`, `SIGVM`, `MXEPS`, `MNEPS`, `EFFEPS`, `VOLEPS`, `EPSSH`, and `FAILTM`; checkpoint v3 preserves blast pulse tables and latched integration-point failures while retaining backward read compatibility with v1 and v2 checkpoints (`test_m6_dynamic_blast`, [`examples/m6_rc_panel.k`](examples/m6_rc_panel.k)).
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

@@ -1,8 +1,11 @@
 #pragma once
 
 #include "kc_concrete.hpp"
+#include "dynamic_strength.hpp"
+#include "cscm.hpp"
 #include <cmath>
 #include <cfloat>
+#include <climits>
 #include <stdexcept>
 
 namespace fhy {
@@ -32,7 +35,28 @@ struct SolverInputs {
     double beta = 0.5;
 };
 
+struct Erosion {
+    double mxpres=0, mneps=0, effeps=0, voleps=0, numfip=1, ncs=1;
+    double mnpres=0, sigp1=0, sigvm=0, mxeps=0, epssh=0, failtm=0;
+
+    FHY_HD bool strains() const { return mneps || effeps || voleps || mxeps || epssh; }
+    FHY_HD bool active() const { return strains() || mxpres || mnpres || sigp1 || sigvm || failtm; }
+    FHY_HD int required(int n) const {
+        const double count = numfip<0 ? -numfip*n/100. : numfip<1 ? numfip*n : numfip;
+        return count>n ? n : count>0 ? int(ceil(count)) : 1;
+    }
+};
+
 struct SolverConfig : SolverInputs {
+    CSCMParams cscm{};
+    double src=0, srp=0, fs_fail=0;
+    TimeCurve hardening, rate;
+    Erosion erosion{};
+
+    bool deletable() const {
+        return material==MaterialModel::KCConcrete || material==MaterialModel::CSCM ||
+               fs_fail>0 || erosion.active();
+    }
     KCParams kc{};
     double voleps = 1.50, mxeps = 0.80;
     bool enable_erosion = true;
@@ -44,6 +68,21 @@ struct SolverConfig : SolverInputs {
             if (!(voleps > 0 && mxeps > 0 && std::isfinite(voleps) && std::isfinite(mxeps)))
                 throw std::invalid_argument("K&C requires positive finite erosion thresholds");
         }
+        if (material==MaterialModel::CSCM) cscm.validate();
+        if (!std::isfinite(src) || !std::isfinite(srp) || !std::isfinite(fs_fail))
+            throw std::invalid_argument("Invalid material rate or failure parameters");
+        if (!hardening.empty() && (hardening.size()<2 || hardening.front().time!=0))
+            throw std::invalid_argument("Hardening requires two or more points starting at zero");
+        auto validate_curve = [](const TimeCurve& curve, bool positive) {
+            for (std::size_t i=0; i<curve.size(); ++i) {
+                const auto& a=curve[i];
+                if (!std::isfinite(a.time) || !std::isfinite(a.value) ||
+                    (i && curve[i-1].time>=a.time) || (positive && a.value<=0))
+                    throw std::invalid_argument("Invalid material curve point");
+            }
+        };
+        validate_curve(hardening,true);
+        validate_curve(rate,material!=MaterialModel::KCConcrete);
         if (threads < 0) throw std::invalid_argument("Negative CPU thread count");
         const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
                                  tssfac, dt, steps, tend};
@@ -57,7 +96,7 @@ struct SolverConfig : SolverInputs {
             cfl_every < 1 || sample_every < 0) {
             throw std::invalid_argument("Invalid material, time or sampling parameters");
         }
-        if (material == MaterialModel::J2Plastic &&
+        if (material == MaterialModel::J2Plastic && hardening.empty() &&
             (!(sigy > 0 && std::isfinite(sigy)) || !(etan >= 0 && etan < young) ||
              !(beta >= 0 && beta <= 1)))
             throw std::invalid_argument("J2 requires sigy > 0, 0 <= etan < E and 0 <= beta <= 1");
@@ -71,6 +110,27 @@ struct Material {
     MaterialModel model;
     // Non-owning view of the solver's table (device allocation on CUDA).
     const KCParams* kc = nullptr;
+    const CSCMParams* cscm = nullptr;
+    DynamicStrength dynamic{};
+    const TimePoint* points = nullptr;
+    const TimePoint* direct_hardening = nullptr;
+    double fs_fail = 0;
+    Erosion erosion{};
+
+    FHY_HD const TimePoint* flow_points() const {
+        return direct_hardening ? direct_hardening : points;
+    }
+
+    void append_tables(const SolverConfig& c, std::vector<TimePoint>& data) {
+        // Solver views use offsets into one packed buffer. Clear all
+        // pointers to the input vectors before patching the device view.
+        direct_hardening = points = nullptr;
+        dynamic = {c.src,c.srp,structural_detail::append(data,c.hardening),
+                   structural_detail::append(data,c.rate)};
+    }
+    FHY_HD bool check_failure() const {
+        return fs_fail>0 || erosion.active() || (cscm && cscm->erode>=1);
+    }
     double voleps = 0, mxeps = 0;
     bool enable_erosion = false;
 
@@ -79,7 +139,21 @@ struct Material {
           shear(T(c.young / (2 * (1 + c.poisson)))), rho(T(c.rho)),
           cp(std::sqrt((lambda + T(2)*shear) / rho)),
           q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)), sigy(0), H(0), beta(0), model(c.material) {
-        if (model == MaterialModel::KCConcrete) {
+        // For direct point/element calls the config owns both tables,
+        // just as it owns the K&C and CSCM constants.
+        if (c.hardening.size()>INT_MAX || c.rate.size()>INT_MAX)
+            throw std::length_error("Too many material curve points");
+        dynamic={c.src,c.srp,{0,int(c.hardening.size())},{0,int(c.rate.size())}};
+        direct_hardening=c.hardening.empty() ? nullptr : c.hardening.data();
+        points=c.rate.empty() ? nullptr : c.rate.data();
+        fs_fail=c.fs_fail;
+        erosion=c.erosion;
+        if (model==MaterialModel::CSCM) {
+            cscm=&c.cscm;
+            shear=T(cscm->G);
+            lambda=T(cscm->K-2*cscm->G/3);
+            cp=T(std::sqrt((cscm->K+4*cscm->G/3)/c.rho));
+        } else if (model == MaterialModel::KCConcrete) {
             kc = &c.kc;
             rho = T(kc->rho);
             shear = T(kc->shear(kc->eos_Ku[0]));
@@ -90,9 +164,14 @@ struct Material {
             enable_erosion = c.enable_erosion;
         }
         if (model == MaterialModel::J2Plastic) {
-            sigy = T(c.sigy);
-            H = T(c.young * c.etan / (c.young - c.etan));
-            beta = T(c.beta);
+            if (dynamic.tabulated()) {
+                sigy = T(c.hardening.front().value);
+                beta = T(1);
+            } else {
+                sigy = T(c.sigy);
+                H = T(c.young * c.etan / (c.young - c.etan));
+                beta = T(c.beta);
+            }
             if (!(sigy > 0) || !std::isfinite(sigy) || !std::isfinite(H))
                 throw std::invalid_argument("J2 parameters out of range for selected precision");
         }

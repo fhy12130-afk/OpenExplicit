@@ -19,6 +19,7 @@ template<class T>
 void exact_state(const StructuralState<T>& a, const StructuralState<T>& b) {
     require(a.setup_hash==b.setup_hash && !std::memcmp(&a.step,&b.step,sizeof(Step)),
             "structural restart clock");
+    exact(a.blast_pulses,b.blast_pulses,"restart blast pulses");
     exact(a.solid_u,b.solid_u,"restart u"); exact(a.solid_v,b.solid_v,"restart v");
     exact(a.solid_force,b.solid_force,"restart solid force");
     exact(a.contact_force,b.contact_force,"restart contact force");

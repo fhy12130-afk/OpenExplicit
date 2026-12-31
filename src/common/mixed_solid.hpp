@@ -1,6 +1,6 @@
 #pragma once
 
-#include "hex8.hpp"
+#include "erosion.hpp"
 #include <cmath>
 
 namespace fhy {
@@ -151,7 +151,7 @@ FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
     ly.y += delta;
     lz.z += delta;
     T q;
-    const double speed = m.model==MaterialModel::KCConcrete
+    const double speed = (m.kc || m.cscm)
         ? advance_point<false,true,true>(lx,ly,lz,volume,length,point.volume,m,dt,s,q)
         : m.model==MaterialModel::J2Plastic
           ? advance_point<true,false,true>(lx,ly,lz,volume,length,point.volume,m,dt,s,q)
@@ -174,6 +174,7 @@ FHY_HD inline void accumulate(State<T>& cell, const State<T>& ip, T fraction) {
         cell.back[i] += fraction*ip.back[i];
     }
     cell.epsp += fraction*ip.epsp;
+    if (ip.cscm.V0>0) accumulate_cscm(cell.cscm,ip.cscm,fraction);
     cell.ie += ip.ie; // already integrated over the weighted Jacobian
     cell.kc.lam += fraction*ip.kc.lam;
     cell.kc.ev_min += fraction*ip.kc.ev_min;
@@ -204,9 +205,10 @@ template<class T>
 FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>* v,
                                    const Geometry<T>& g, const Material<T>& m, double dt,
                                    State<T>& s, Vec<T>* force, State<T>* ips,
-                                   double nodal_rate=0., double nodal_ev=0.) {
+                                   double nodal_rate=0., double nodal_ev=0.,
+                                   const Vec<T>* ref=nullptr, double time=0.) {
     if (form==SolidForm::Hex8_1Pt) {
-        return m.model==MaterialModel::KCConcrete
+        return (m.kc || m.cscm)
             ? advance_element<false,true>(x,v,g,m,dt,s,force)
             : m.model==MaterialModel::J2Plastic
               ? advance_element<true>(x,v,g,m,dt,s,force)
@@ -228,14 +230,34 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
     const T tr = solid_detail::trace(n,v,bulk);
     double speed = 0;
     s = {};
-    for (int p=0; p<solid_extra_ips(form); ++p) {
+    int failed=0;
+    const int count=solid_extra_ips(form);
+    for (int p=0; p<count; ++p) {
+        if (ips[p].failed) {
+            ++failed;
+            s.ie+=ips[p].ie;
+            continue;
+        }
         const auto point = n==8 ? solid_detail::hex_point(x,p) : solid_detail::wedge_point(x,p);
         if (!(point.volume>0)) return 0;
-        const double cp = solid_detail::integrate(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],force);
+        Vec<T> local[8]{};
+        const bool check=ref && m.check_failure();
+        const double cp=solid_detail::integrate(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],
+                                                 check ? local : force);
+        if (check) {
+            const auto g0=n==8 ? solid_detail::hex_point(ref,p) : solid_detail::wedge_point(ref,p);
+            if (erosion_detail::fails(m,ips[p],time,x,g0,n)) {
+                erosion_detail::remove(ips[p]);
+                ++failed;
+            } else {
+                for (int a=0; a<n; ++a) force[a]=force[a]+local[a];
+            }
+        }
         if (cp>speed) speed = cp;
         solid_detail::accumulate(s,ips[p],point.volume/g.volume);
     }
     s.kc.V0 = ips[0].kc.V0;
+    if (failed>=m.erosion.required(count)) erosion_detail::remove(s);
     return speed;
 }
 

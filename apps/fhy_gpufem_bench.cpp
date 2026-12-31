@@ -447,6 +447,9 @@ void structural_fields(const StructuralSample<T>& s, Emit emit) {
     emit("plate_mz_nm",p.moment_z);
     emit("mid_concrete_n",cut.concrete_axial_force);
     emit("mid_rebar_n",cut.rebar_axial_force);
+    emit("applied_fx",s.applied_force.x);
+    emit("applied_fy",s.applied_force.y);
+    emit("applied_fz",s.applied_force.z);
 }
 
 template<class T>
@@ -463,6 +466,8 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     const auto assembly = c.assembly==AssemblyMode::Gather ? "gather" : "atomic";
     const auto material = m.solid_materials.size()>1 ? "mixed" :
                           c.material==MaterialModel::KCConcrete ? "kc" :
+                          c.material==MaterialModel::CSCM ? "cscm" :
+                          !c.hardening.empty() ? "mat024" :
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
     const auto count = std::size_t(es)+m.beams.size();

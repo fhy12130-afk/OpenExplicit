@@ -16,7 +16,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     const auto start = Clock::now();
     cfg.validate();
     m.require_one_point_hex();
-    const Material<T> mat(cfg);
+    Material<T> mat(cfg);
+    std::vector<TimePoint> curves;
+    mat.append_tables(cfg,curves);
+    mat.points = curves.data();
     const int nn = m.node_count(), ne = m.element_count();
     const bool gather = cfg.assembly == AssemblyMode::Gather;
     Checkpoint<T> state;
@@ -25,10 +28,11 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         state.material = cfg.material;
         state.assembly = cfg.assembly;
         state.until_cfl = cfg.cfl_every;
-        state.resize(nn,ne);
+        state.resize(nn,ne,cfg.deletable());
     }
-    const auto mass = lump_mass(m,mat,step.stable_dt,
-                                Concrete && !initial ? state.kc_V0.data() : nullptr);
+    std::vector<T> reference(mat.cscm && !initial ? ne : 0);
+    auto* volumes = mat.kc ? state.kc_V0.data() : mat.cscm ? reference.data() : nullptr;
+    const auto mass = lump_mass(m,mat,step.stable_dt,initial ? nullptr : volumes);
     if (initial) {
         initial->check_inputs(m,cfg);
         if (initial->step.finished(cfg)) throw std::invalid_argument("Restart target already reached");
@@ -41,9 +45,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     }
     const double start_step = step.step;
     const auto a = state.host_fields(m,mass.data());
+    if (mat.cscm && !initial)
+        for (int e=0; e<ne; ++e) a.initialize_cap(e,*mat.cscm,reference[e]);
     ThreadPool pool(cfg.threads);
-    using Length = std::conditional_t<Concrete,double,T>;
-    std::vector<Length> lengths(std::min(pool.num_threads(),ne));
+    std::vector<double> lengths(std::min(pool.num_threads(),ne));
 
     Result result;
     auto interval = Clock::now();
@@ -60,10 +65,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         });
         const bool refresh = cfg.dt == 0 && --until_cfl == 0;
         pool.parallel_chunks(ne,[&](int begin, int end, int tid) {
-            Length shortest = std::numeric_limits<Length>::max();
+            double shortest = DBL_MAX;
             for (int e=begin; e<end; ++e) {
                 Vec<T> force[8];
-                const Length length = a.template evaluate<Plastic,Concrete>(e,mat,step.dt,force);
+                const double length = a.template evaluate<Plastic,Concrete>(e,mat,step.dt,force,step.time);
                 if (!(length > 0) || !std::isfinite(length))
                     throw std::runtime_error("Nonpositive or nonfinite element geometry");
                 if (refresh) shortest = std::min(shortest,length);
@@ -72,13 +77,9 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             if (refresh) lengths[tid] = shortest;
         });
         if (refresh) {
-            const Length min_length = *std::min_element(lengths.begin(),lengths.end());
+            const double min_length = *std::min_element(lengths.begin(),lengths.end());
             // Once every element is deleted, keep the last finite step.
-            if constexpr (Concrete) {
-                if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
-            } else {
-                step.stable_dt = double(min_length)/double(mat.cp);
-            }
+            if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
             until_cfl = cfg.cfl_every;
         }
         if ((cfg.sample_every && --until_sample == 0) || step.finished(cfg)) {
@@ -107,7 +108,7 @@ template<class T>
 Result solve_cpu(const Mesh<T>& mesh, const SolverConfig& cfg,
                  typename Checkpoint<T>::Input initial_state,
                  typename Checkpoint<T>::Output final_state) {
-    if (cfg.material == MaterialModel::KCConcrete)
+    if (cfg.material == MaterialModel::KCConcrete || cfg.material == MaterialModel::CSCM)
         return integrate<T,false,true>(mesh,cfg,initial_state,final_state);
     if (cfg.material == MaterialModel::J2Plastic)
         return integrate<T,true>(mesh,cfg,initial_state,final_state);

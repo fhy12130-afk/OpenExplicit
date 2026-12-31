@@ -67,9 +67,11 @@ struct Workspace {
     std::vector<T> solid_gravity, beam_gravity;
     std::vector<Material<T>> materials;
     std::vector<KCParams> concrete;
+    std::vector<CSCMParams> caps;
     std::vector<int> ip_offset;
     std::vector<Vec<double>> normals;
     PressureWorkspace pressure;
+    LoadWorkspace applied;
     RigidWorkspace rigid;
     CBIS<T> cbis;
     ContactData<T> contact;
@@ -81,10 +83,13 @@ struct Workspace {
     Workspace(const StructuralModel<T>& m, const StructuralState<T>* initial, int capacity)
         : model(m) {
         m.cfg.validate();
+        curves=m.beam_tables;
         auto material=[&](const SolverConfig& c) {
             c.validate();
             materials.emplace_back(c);
+            materials.back().append_tables(c,curves);
             concrete.push_back(c.kc);
+            caps.push_back(c.cscm);
         };
         if (m.solid_materials.empty()) material(m.cfg);
         else for (const auto& c : m.solid_materials) material(c);
@@ -249,6 +254,7 @@ struct Workspace {
             if (b.a<0 || b.a>=nb || b.b<0 || b.b>=nb)
                 throw std::invalid_argument("Invalid beam end");
             ++bptr[b.a+1]; ++bptr[b.b+1];
+            b.mat.dynamic.validate(m.beam_tables.size());
             const auto ref = make_beam_state(b,m.beam_x[b.b]-m.beam_x[b.a]);
             beam_part[e] = b.mat.rho*b.mat.area()*ref.length;
             if (!(beam_part[e]>0 && std::isfinite(beam_part[e])))
@@ -316,6 +322,8 @@ struct Workspace {
                 }
             }
         }
+        applied.setup(m.applied,mesh,nb,x,materials,m.solid_material_id,m.rigid_bodies,
+                      curves,s.blast_pulses,initial!=nullptr);
         pressure.setup(mesh,m.solid_material_id,s.solid_state,m.cfg.assembly==AssemblyMode::Atomic);
         rigid.setup(m,s,x,solid_phys,beam_phys,solid_gravity,beam_gravity,initial!=nullptr,capacity,curves);
         for (const auto& body : m.rigid_bodies)
@@ -368,8 +376,13 @@ struct Workspace {
         auto& s = result.state;
         // Patch each pointer on the host before uploading the material array.
         const auto* table=map(concrete);
-        for (std::size_t i=0; i<materials.size(); ++i)
+        const auto* cap=map(caps);
+        const auto* points=map(curves);
+        for (std::size_t i=0; i<materials.size(); ++i) {
             if (materials[i].kc) materials[i].kc=table+i;
+            if (materials[i].cscm) materials[i].cscm=cap+i;
+            materials[i].points=points;
+        }
         const Nodes<T> nodes{map(x),map(load),map(sbc),map(a.node_corner_ptr),map(a.node_corner_idx),
                              map(s.solid_u),map(s.solid_v),map(s.solid_force),
                              map(solid_gravity.empty()?solid_phys:solid_gravity),map(result.solid_mass)};
@@ -384,10 +397,10 @@ struct Workspace {
             plate.body=rb.state+m.contact_body;
         }
         return {m.cfg,map(materials),map(m.solid_material_id),map(a.forms),map(ip_offset),
-                map(s.solid_ip_state),pressure.view(map),rb,
+                map(s.solid_ip_state),pressure.view(map),applied.view(map,s.blast_pulses),rb,
                 map.scalar(clock),-m.dt2ms,m.cfg.assembly==AssemblyMode::Atomic,
                 a.node_count(),int(m.beam_x.size()),a.element_count(),int(m.beams.size()),m.beam_probe,
-                nodes,beams,map(a.nodes),map(m.beams),map(curves),damping,gravity_x,gravity_y,gravity_z,uy,vy,
+                nodes,beams,map(a.nodes),map(m.beams),points,damping,gravity_x,gravity_y,gravity_z,uy,vy,
                 map(solid_part),map(beam_part),map(inertia),map(m.beam_torque),map(s.beam_omega),
                 map(s.beam_moment),map(s.contact_force),map(s.solid_state),map(s.beam_state),
                 map(s.solid_alive),map(s.beam_alive),map(s.solid_scale),map(s.beam_scale),map(stable),
@@ -403,7 +416,7 @@ struct Workspace {
             const auto begin = sections.begin()+i*n;
             const auto rb=rigid.samples.begin()+i*nr;
             result.samples.push_back({f.step.step,f.step.time,f.step.dt,convert(f.u),
-                                      convert(f.force),convert(f.moment),f.plate,{begin,begin+n},{rb,rb+nr}});
+                                      convert(f.force),convert(f.moment),f.plate,{begin,begin+n},f.applied_force,{rb,rb+nr}});
         }
     }
 

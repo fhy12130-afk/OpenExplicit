@@ -32,6 +32,7 @@ struct Frame {
     Step step;
     Vec<T> u, force, moment;
     PlateState<T> plate;
+    Vec<double> applied_force;
 };
 
 template<class T>
@@ -75,7 +76,7 @@ struct Cut {
 };
 
 enum class Phase {
-    Plan, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
+    Plan, LoadsFirst, LoadsSecond, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
     Drift, ClearAssembly, Solids, Beams, Assemble, RestoreMass, BinClear, BinBuild, Contact, ContactApply,
     PartialPlate, PlateResult, Record, ClearPressure, ProjectPressure, FinishPressure,
     RigidFirst, RigidDrift, RigidSecond
@@ -90,6 +91,7 @@ struct View {
     const int* ip_offset;
     State<T>* ip;
     PressureView pressure;
+    LoadView applied;
     RigidView rigid;
     Control* clock;
     double floor_dt;
@@ -171,6 +173,7 @@ struct View {
     FHY_HD void kick(int i, bool is_bar, Kick k) const {
         const auto& n = is_bar ? beam : solid;
         Vec<T> f = (n.load ? n.load[i] : Vec<T>{}) - n.force[i];
+        if (applied.loads) f=f+rigid_detail::cast<T>(applied.loads[is_bar ? ns+i : i].force);
         if (!is_bar && external) f = f+external[i];
         f.x += T(k.gravity.x)*n.physical[i];
         f.y += T(k.gravity.y)*n.physical[i];
@@ -178,7 +181,8 @@ struct View {
         n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
         n.constrain(i,n.v[i],0,curves,*clock);
         if (is_bar) {
-            const auto m = (torque ? torque[i] : Vec<T>{})-moment[i];
+            auto m = (torque ? torque[i] : Vec<T>{})-moment[i];
+            if (applied.loads) m=m+rigid_detail::cast<T>(applied.loads[ns+i].torque);
             omega[i] = omega[i]*T(k.decay) + m*(T(k.impulse)/inertia[i]);
             n.constrain(i,omega[i],3,curves,*clock);
         }
@@ -215,9 +219,11 @@ struct View {
         auto& h = hex[e];
         if (alive[e]) {
             const auto g = solid_geometry(kind,x);
-            if (mat.enable_erosion) {
-                Vec<T> ref[8];
+            Vec<T> ref[8];
+            const bool check=mat.check_failure();
+            if (mat.enable_erosion || check)
                 for (int a=0; a<count; ++a) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
+            if (mat.enable_erosion) {
                 if (solid_erodes(kind,x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
                     alive[e] = 0;
                     for (int k=0; k<6; ++k) h.stress[k] = 0;
@@ -230,8 +236,15 @@ struct View {
                     const Vec<double> projected = kind==SolidForm::Tet4_NodalPressure ?
                         pressure.average(e,es) : Vec<double>{};
                     const double speed = advance_solid(kind,x,v,g,mat,clock->step.dt,h,f,
-                        ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y);
-                    if (speed>0) dt=double(g.length)/speed;
+                        ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y,
+                        check ? ref : nullptr,clock->step.time);
+                    if (check && (h.failed || (!solid_extra_ips(kind) &&
+                        erosion_detail::fails(mat,h,clock->step.time,x,solid_geometry(kind,ref),count)))) {
+                        erosion_detail::remove(h);
+                        alive[e]=0;
+                        for (int a=0; a<count; ++a) f[a]={};
+                        dt=DBL_MAX;
+                    } else if (speed>0) dt=double(g.length)/speed;
                 }
             }
         }
@@ -248,7 +261,7 @@ struct View {
         const auto chord = (beam.x[b.b]-beam.x[b.a]) + (beam.u[b.b]-beam.u[b.a]);
         BeamForces<T> f{};
         const double dt = advance_beam(b,chord,omega[b.a],omega[b.b],clock->step.dt,
-                                       bar[e],bar_alive[e],f);
+                                       bar[e],bar_alive[e],f,curves);
         stable[es+e] = scaled(dt,beam_scale[e]);
         if (end_force) end_force[e] = f;
         if (atomic) {
@@ -296,6 +309,19 @@ struct View {
         if (i==0) {
             auto& out = output[slot];
             out.step = clock->step;
+            out.applied_force={};
+            for (int j=0; j<applied.count; ++j)
+                out.applied_force=out.applied_force+applied.loads[applied.active[j]].force;
+            for (int j=0; j<rigid.count; ++j) {
+                const auto& b=rigid.properties[j];
+                out.applied_force=out.applied_force+applied.on_body(j,rigid.state[j].q,b.center,
+                                                                    curves,clock->step.time).force;
+                for (int k=b.first_law; k<b.last_law; ++k) {
+                    const auto& law=rigid.laws[k];
+                    if (law.vad<0 && law.axis<3)
+                        rigid_detail::component(out.applied_force,law.axis)+=law.curve.value(curves,clock->step.time);
+                }
+            }
             if (nb) {
                 out.u = beam.u[probe];
                 out.force = beam.force[probe];
@@ -329,7 +355,10 @@ struct View {
             plan(reset);
         } else {
             if (!clock->active) return;
-            if constexpr (P==Phase::KickFirst || P==Phase::KickSecond) {
+            if constexpr (P==Phase::LoadsFirst || P==Phase::LoadsSecond) {
+                applied.evaluate(i,solid.x,solid.u,solid.v,alive,curves,
+                                 P==Phase::LoadsFirst ? clock->start : clock->step.time);
+            } else if constexpr (P==Phase::KickFirst || P==Phase::KickSecond) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
                 if (!rigid.member(i)) kick(n,is_bar,P==Phase::KickFirst ? clock->first : clock->second);
@@ -407,6 +436,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
     const int nn = v.ns+v.nb, nq = v.coupling.nq, nr=v.rigid.count;
     if (!initial) {
         b.template launch<Phase::Plan>(1,reset);
+        if (v.applied.count) b.template launch<Phase::LoadsFirst>(v.applied.count);
         b.template launch<Phase::KickFirst>(nn);
         if (nr) b.template launch<Phase::RigidFirst>(nr);
         if (nq) {
@@ -439,6 +469,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         b.template launch<Phase::PlateResult>(1);
     }
     if (!initial) {
+        if (v.applied.count) b.template launch<Phase::LoadsSecond>(v.applied.count);
         b.template launch<Phase::KickSecond>(nn);
         if (nr) b.template launch<Phase::RigidSecond>(nr);
         b.template launch<Phase::Record>(std::max(1,std::max(nr,v.nplanes)));

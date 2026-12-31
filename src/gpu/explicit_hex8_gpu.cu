@@ -85,7 +85,7 @@ __device__ double block_min(double x) {
 // Initial mass and CFL are computed on the device, without a CPU element pass.
 template<class T>
 __global__ void reference(Fields<T> a, Material<T> mat, T* parts, double* minima,
-                          Control* control, bool init_kc) {
+                          Control* control, bool cold) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     double length = DBL_MAX;
     if (e < a.ne) {
@@ -96,9 +96,10 @@ __global__ void reference(Fields<T> a, Material<T> mat, T* parts, double* minima
             x[i] = {a.X0[n]-a.X0[r], a.Y0[n]-a.Y0[r], a.Z0[n]-a.Z0[r]};
         }
         const auto g = geometry(x);
-        if (init_kc) {
-            a.alive[e] = 1;
-            a.kc_V0[e] = g.volume;
+        if (cold) {
+            if (a.alive) a.alive[e] = 1;
+            if (mat.kc) a.kc_V0[e] = g.volume;
+            if (mat.cscm) a.initialize_cap(e,*mat.cscm,g.volume);
         }
         parts[e] = mat.rho*g.volume*T(0.125);
         length = double(g.length);
@@ -159,7 +160,8 @@ __global__ void evaluate_elements(Fields<T> a, Material<T> mat, Control* control
     double length = DBL_MAX;
     if (e < a.ne) {
         Vec<T> force[8];
-        length = double(a.template evaluate<Plastic,Concrete>(e, mat, control->step.dt, force));
+        length = a.template evaluate<Plastic,Concrete>(e, mat, control->step.dt, force,
+                                                       control->step.time);
         if (!(length > 0) || !isfinite(length)) {
             atomicExch(&control->failed, 1);
         } else {
@@ -245,8 +247,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         resistance = mem.upload(Gather ? initial->corner : initial->f);
     else
         resistance = mem.allocate<T>(Gather ? 24ULL*ne : 3ULL*nn);
+    const bool kc = cfg.material == MaterialModel::KCConcrete;
+    const bool cap = cfg.material == MaterialModel::CSCM;
     const auto history = [&](auto field) {
-        return Concrete ? mem.allocate<T>(ne, initial ? (initial->*field).data() : nullptr) : nullptr;
+        return kc ? mem.allocate<T>(ne, initial ? (initial->*field).data() : nullptr) : nullptr;
     };
     const Fields<T> a{
         nn, ne, mem.upload(m.nodes), mem.upload(m.node_corner_ptr), mem.upload(m.node_corner_idx),
@@ -260,17 +264,22 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         mem.allocate<T>(12ULL*ne, initial ? initial->Q.data() : nullptr),
         mem.allocate<double>(ne, initial ? initial->ie.data() : nullptr),
         mem.allocate<double>(ne, initial ? initial->hg.data() : nullptr),
-        Plastic ? mem.allocate<T>(ne, initial ? initial->epsp.data() : nullptr) : nullptr,
+        Plastic || cap ? mem.allocate<T>(ne, initial ? initial->epsp.data() : nullptr) : nullptr,
         Plastic ? mem.allocate<T>(6ULL*ne, initial ? initial->back.data() : nullptr) : nullptr,
-        Concrete ? mem.allocate<unsigned char>(ne, initial ? initial->alive.data() : nullptr) : nullptr,
+        cfg.deletable() ? mem.allocate<unsigned char>(ne, initial ? initial->alive.data() : nullptr) : nullptr,
         history(&Checkpoint<T>::kc_lam), history(&Checkpoint<T>::kc_ev_min),
         history(&Checkpoint<T>::kc_ev_p), history(&Checkpoint<T>::kc_V0),
         history(&Checkpoint<T>::kc_visc_p), history(&Checkpoint<T>::kc_V_prev),
-        history(&Checkpoint<T>::kc_eta_slope)};
+        history(&Checkpoint<T>::kc_eta_slope),
+        cap ? mem.allocate<CSCMState<T>>(ne,initial ? initial->cscm.data() : nullptr) : nullptr};
     Material<T> mat(cfg);
+    std::vector<TimePoint> curves;
+    mat.append_tables(cfg,curves);
+    mat.points = mem.upload(curves);
     if constexpr (Concrete) {
         // Replace the host view with a resident device copy of the tables.
-        mat.kc = mem.allocate<KCParams>(1,&cfg.kc);
+        if (cap) mat.cscm = mem.allocate<CSCMParams>(1,&cfg.cscm);
+        else mat.kc = mem.allocate<KCParams>(1,&cfg.kc);
     }
     auto* parts = mem.allocate<T>(ne);
     auto* minima = mem.allocate<double>(eb);
@@ -284,7 +293,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
 
     std::vector<Event> begin(capacity), end(capacity);
     if (!(mat.cp > 0) || !std::isfinite(mat.cp)) throw std::invalid_argument("Invalid wave speed");
-    reference<<<eb,threads>>>(a,mat,parts,minima,control,Concrete && !initial);
+    reference<<<eb,threads>>>(a,mat,parts,minima,control,!initial);
     assemble_mass<<<nb,threads>>>(a,parts,mass);
     // Reference always reconstructs mass. Only a cold start needs its CFL.
     begin[0].mark();
@@ -356,7 +365,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         saved.material = cfg.material;
         saved.assembly = cfg.assembly;
         saved.stamp(m,cfg);
-        saved.resize(nn,ne);
+        saved.resize(nn,ne,cfg.deletable());
         saved.step = host.step;
         saved.until_cfl = first_cfl;
         if (cfg.dt == 0) {
@@ -376,11 +385,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         download(Gather ? saved.corner : saved.f,resistance);
         download(saved.stress,a.stress); download(saved.Q,a.Q);
         download(saved.ie,a.ie); download(saved.hg,a.hg);
-        if constexpr (Plastic) {
-            download(saved.epsp,a.epsp); download(saved.back,a.back);
-        }
+        download(saved.epsp,a.epsp); download(saved.back,a.back);
+        download(saved.alive,a.alive);
         if constexpr (Concrete) {
-            download(saved.alive,a.alive);
+            download(saved.cscm,a.cscm);
             download(saved.kc_lam,a.kc_lam);
             download(saved.kc_ev_min,a.kc_ev_min);
             download(saved.kc_ev_p,a.kc_ev_p);
@@ -414,7 +422,7 @@ Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
     if (cfg.material == MaterialModel::J2Plastic)
         result = gather ? integrate<T,true,true>(mesh,cfg,initial_state,final_state)
                         : integrate<T,false,true>(mesh,cfg,initial_state,final_state);
-    else if (cfg.material == MaterialModel::KCConcrete)
+    else if (cfg.material == MaterialModel::KCConcrete || cfg.material == MaterialModel::CSCM)
         result = gather ? integrate<T,true,false,true>(mesh,cfg,initial_state,final_state)
                         : integrate<T,false,false,true>(mesh,cfg,initial_state,final_state);
     else

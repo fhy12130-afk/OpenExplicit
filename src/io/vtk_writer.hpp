@@ -15,9 +15,10 @@ struct Cell {
 };
 
 template<class T>
-Cell hex(const SolverConfig& c, int pid, bool alive, const T* s, T lam, T epsp) {
+Cell hex(const SolverConfig& c, int pid, bool alive, const T* s, T lam, T epsp, T damage=T(0)) {
     Cell out{pid,int(alive),0,0,0};
     if (c.material==MaterialModel::KCConcrete) out.damage = kc_delta(c.kc,lam);
+    else if (c.material==MaterialModel::CSCM) out.damage=damage;
     else if (c.material==MaterialModel::J2Plastic) out.damage = epsp;
     if (alive) {
         const double x=s[0], y=s[1], z=s[2], xy=s[3], yz=s[4], zx=s[5];
@@ -117,7 +118,7 @@ void write_vtk_unstructured(const std::string& path, const StructuralModel<T>& m
         if (e<es) {
             const auto& h = s.solid_state[e];
             return vtk_detail::hex(m.material(int(e)),m.solid_part_id.empty()?1:m.solid_part_id[e],
-                                   s.solid_alive[e]!=0,h.stress,h.kc.lam,h.epsp);
+                                   s.solid_alive[e]!=0,h.stress,h.kc.lam,h.epsp,h.cscm.damage);
         }
         e -= es;
         return vtk_detail::line(m.beam_part_id.empty()?2:m.beam_part_id[e],
@@ -140,7 +141,8 @@ void write_vtk_unstructured(const std::string& path, const Mesh<T>& mesh,
         T stress[6];
         for (int j=0; j<6; ++j) stress[j]=s.stress[j*ne+e];
         return vtk_detail::hex(cfg,1,s.alive.empty() || s.alive[e],stress,
-                               s.kc_lam.empty()?T(0):s.kc_lam[e],s.epsp.empty()?T(0):s.epsp[e]);
+                               s.kc_lam.empty()?T(0):s.kc_lam[e],s.epsp.empty()?T(0):s.epsp[e],
+                               s.cscm.empty()?T(0):s.cscm[e].damage);
     };
     vtk_detail::write<T>(path,mesh,{},{},node,cell);
 }

@@ -36,6 +36,7 @@ namespace k_detail {
 struct Card {
     DeckLocation source{};
     std::array<double,8> values{};
+    int count=0;
     double operator[](std::size_t i) const { return values[i]; }
 };
 
@@ -143,6 +144,7 @@ const V& lookup(const Table<V>& map, int id, const char* name) {
 
 struct Node {
     Vec<double> x;
+    int rigid=-1, point=-1;
     int solid = -1, beam = -1; // -1 unused, 0 marked, then local index
 };
 struct Solid {
@@ -153,8 +155,8 @@ struct Solid {
 };
 struct Beam { int eid, pid, a, b, guide; DeckLocation source{}; };
 struct Part { int section, mid, hg; DeckLocation source{}; };
-enum class Kind { Elastic, Plastic, KC, Rigid };
-struct Mat { Kind kind; Card a, b, c; };
+enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap };
+struct Mat { Kind kind; Card a, b, c, d{}; };
 struct BoundaryCard { bool set, motion, rigid; Card data; };
 struct SolidHistory { int eid; bool alive; double data[15]; DeckLocation source{}; };
 struct BeamHistory { int eid; double data[60]; DeckLocation source{}; };
@@ -178,16 +180,17 @@ inline void concrete(KCParams& k, const Mat& mat) {
 }
 
 template<class T>
-BeamMaterial<T> beam_material(const Mat& mat, double diameter) {
-    if (mat.kind!=Kind::Elastic && mat.kind!=Kind::Plastic)
+BeamMaterial<T> beam_material(const Mat& mat, double diameter, const SolverConfig& law) {
+    if (mat.kind!=Kind::Elastic && mat.kind!=Kind::Plastic && mat.kind!=Kind::Piecewise)
         throw std::runtime_error("Expected elastic or plastic kinematic beam");
     const auto& a = mat.a;
-    const bool plastic = mat.kind==Kind::Plastic;
+    const bool plastic = mat.kind!=Kind::Elastic;
     BeamMaterial<T> b;
     b.rho = T(a[1]); b.E = T(a[2]); b.nu = T(a[3]); b.D = T(diameter);
-    b.sigy = plastic ? T(a[4]) : T(1e30);
-    b.etan = T(a[5]); b.beta = T(a[6]);
-    b.fs_fail = plastic && mat.b[2]>0 ? T(mat.b[2]) : T(1e30);
+    b.sigy = plastic ? T(law.sigy) : T(1e30);
+    b.etan = plastic ? T(law.etan) : T(0);
+    b.beta = plastic ? T(law.beta) : T(0);
+    b.fs_fail = plastic && law.fs_fail>0 ? T(law.fs_fail) : T(1e30);
     b.validate();
     return b;
 }
@@ -209,8 +212,23 @@ class Reader {
     Table<Mat> materials;
     Table<double> diameters;
     Table<Card> hourglass;
-    Table<std::pair<double,double>> erosion;
+    Table<Erosion> erosion;
+    std::set<int> compact_erosion;
+    Table<CSCMParams> caps;
+    Table<DynamicStrength> beam_strength;
     Table<TimeCurve> curves;
+    struct FaceCard { SurfaceLoad::Kind kind; bool set; Card data; };
+    std::vector<FaceCard> face_cards;
+    Table<std::vector<Card>> segment_sets;
+    Table<int> blast_ids;
+    std::vector<int> blast_origins;
+    struct Velocity {
+        enum Kind { Set, Point, Generation } kind;
+        Card a, b{}, exempt{};
+    };
+    std::vector<Velocity> velocities;
+    Table<Card> boxes;
+    std::vector<std::pair<bool,Card>> node_loads;
     Table<std::vector<int>> node_sets, part_sets, beam_sets;
     std::vector<BoundaryCard> boundaries;
     Table<int> solid_sections;
@@ -265,7 +283,8 @@ class Reader {
         require_data();
         Card result{};
         result.source = where;
-        if (fields(line,result.values.data(),n,10)<minimum) throw std::runtime_error("Incomplete card");
+        result.count=fields(line,result.values.data(),n,10);
+        if (result.count<minimum) throw std::runtime_error("Incomplete card");
         next();
         return result;
     }
@@ -468,13 +487,276 @@ class Reader {
     }
 
     void read_material(Kind kind) {
-        const auto a = card(kind==Kind::KC ? 3 : kind==Kind::Plastic ? 7 : 4,kind==Kind::KC ? 3 : 2);
-        const auto b = kind!=Kind::Elastic && data() ? card(kind==Kind::KC ? 7 : 3) : Card{};
-        const auto c = kind==Kind::KC && data() ? card(5) : Card{};
+        const auto a = card(kind==Kind::KC ? 3 : kind==Kind::Elastic || kind==Kind::Rigid ? 4 : 8,2);
+        const auto b = kind!=Kind::Elastic && data() ? card() : Card{};
+        const bool piece = kind==Kind::Piecewise;
+        const auto c = (kind==Kind::KC || piece) && data() ? card() : Card{};
+        const auto d = piece && data() ? card() : Card{};
         const auto id=integer(a[0]);
-        if (id<=0 || !materials.emplace(id,Mat{kind,a,b,c}).second) {
+        if (id<=0 || !materials.emplace(id,Mat{kind,a,b,c,d}).second) {
             where=a.source;
             throw std::runtime_error("Invalid or duplicate material ID");
+        }
+        if ((piece || kind==Kind::Plastic) && b[piece ? 4 : 3]!=0)
+            throw std::runtime_error("Only VP=0 is supported");
+    }
+
+    void read_cap(bool automatic) {
+        const auto a=card(8,2);
+        const int mid=integer(a[0]);
+        if (mid<=0 || !materials.emplace(mid,Mat{Kind::Cap,a,{},{}}).second)
+            throw std::runtime_error("Invalid or duplicate CSCM MID");
+        std::vector<Card> rows;
+        while (data()) rows.push_back(card());
+        if (rows.empty()) throw std::runtime_error("Missing CSCM properties");
+        auto& p=caps[mid];
+        p.incre=a[3]; p.irate=integer(a[4]); p.erode=a[5];
+        p.recov=a[6]; p.itract=integer(a[7]);
+        // The PRED line may be blank and omitted by a keyword writer.
+        if (automatic || rows.size()<=2) {
+            if (rows.size()>2) throw std::runtime_error("Unexpected CSCM_CONCRETE data");
+            if (rows.size()==2) p.pred=rows.front()[0];
+            const auto& f=rows.back();
+            p.generate(f[0],f[1],integer(f[2]));
+        } else {
+            // Standard explicit deck: PRED, TXC, Rubin, cap, damage, rate.
+            // Also accept a reserved all-zero card and split Rubin factors.
+            if (rows.size()<4 || rows.size()>8) throw std::runtime_error("Incomplete CSCM cards");
+            std::size_t i=rows[0][1]!=0 ? 0 : 1;
+            if (i) p.pred=rows[0][0];
+            if (rows[i][0]==0 && rows[i][1]==0) ++i;
+            const auto& f=rows.at(i++);
+            p.G=f[0]; p.K=f[1]; p.alpha=f[2]; p.theta=f[3]; p.lambda=f[4];
+            p.beta=f[5]; p.NH=scale(f[6]); p.CH=f[7];
+            const auto& l=rows.at(i++);
+            p.alpha1=l[0]; p.theta1=l[1]; p.lambda1=l[2]; p.beta1=l[3];
+            const bool split=l[4]==0 && rows.size()>=i+3;
+            const auto& r=split ? rows.at(i++) : l;
+            const int j=split ? 0 : 4;
+            p.alpha2=r[j]; p.theta2=r[j+1]; p.lambda2=r[j+2]; p.beta2=r[j+3];
+            const auto& k=rows.at(i++);
+            p.R=k[0]; p.X0=k[1]; p.W=k[2]; p.D1=k[3]; p.D2=k[4];
+            const auto& d=rows.at(i++);
+            p.B=d[0]; p.Gfc=d[1]; p.D=d[2]; p.Gft=d[3]; p.Gfs=d[4];
+            p.pwrc=d[5]; p.pwrt=d[6]; p.pmod=d[7];
+            if (i<rows.size()) {
+                const auto& v=rows[i++];
+                p.eta0c=v[0]; p.nc=v[1]; p.eta0t=v[2]; p.nt=v[3];
+                const bool separate=i<rows.size() && v[4]==0 && v[5]==0;
+                const auto& over=separate ? rows[i++] : v;
+                const int k0=separate ? 0 : 4;
+                p.overc=over[k0]; p.overt=over[k0+1]; p.sratio=over[k0+2]; p.repow=over[k0+3];
+            }
+            if (i!=rows.size()) throw std::runtime_error("Unexpected CSCM data");
+        }
+        p.validate();
+    }
+
+    void read_erosion() {
+        const auto a=card(), b=data() ? card() : Card{};
+        auto value=[&](double x) { return x==a[1] ? 0. : x; };
+        auto& e=erosion[integer(a[0])];
+        e.mxpres=value(a[2]); e.mneps=value(a[3]);
+        e.effeps=value(a[4]); e.voleps=value(a[5]);
+        // Legacy compact K&C decks placed VOLEPS directly before MXEPS.
+        if (a.count==5 && a[4]>1 && b[3]>0) compact_erosion.insert(integer(a[0]));
+        e.numfip=scale(value(a[6])); e.ncs=scale(value(a[7]));
+        e.mnpres=value(b[0]); e.sigp1=value(b[1]); e.sigvm=value(b[2]);
+        e.mxeps=value(b[3]); e.epssh=value(b[4]); e.failtm=value(b[7]);
+        if (value(b[5]) || value(b[6]) || e.ncs<1 || integer(e.ncs)>10)
+            throw std::runtime_error("Unsupported SIGTH, IMPULSE or NCS in MAT_ADD_EROSION");
+    }
+
+    void read_blast(const std::string& key, DeckLocation header) {
+        std::string reason;
+        while (data()) {
+            const auto a=card(8,2), b=data() ? card() : Card{};
+            const int id=integer(a[0]);
+            // Accept DEATH in field 7 of the M6 deck layout or in field 6
+            // when followed by the R12 positive-phase flag (0 or 1).
+            const double death=b[6]!=0 && (b[6]!=1 || b[5]==0) ? b[6] : b[5];
+            Blast charge{a[1],{a[2],a[3],a[4]},a[5],a[6] ? integer(a[6]) : 2,
+                         a.count<8 ? 2 : integer(a[7]),b[0],b[1],b[2],b[3],death};
+            if (charge.mode!=1 && charge.mode!=2) {
+                reason="BLAST="+std::to_string(charge.mode);
+                break;
+            }
+            blast_origins.push_back(integer(b[4]));
+            charge.validate();
+            if (id<=0 || !blast_ids.emplace(id,int(model.applied.blasts.size())).second)
+                throw std::runtime_error("Invalid or duplicate BID");
+            model.applied.blasts.push_back(charge);
+        }
+        const auto saved=where;
+        where=header;
+        classify(key,reason.empty() ? KeywordSupport::Supported : KeywordSupport::UnsupportedBlocker,reason);
+        where=saved;
+    }
+
+    void make_velocities() {
+        if (velocities.empty()) return;
+        using V=Vec<double>;
+        model.solid_v.resize(model.solid.node_count());
+        model.beam_v.resize(model.beam_x.size());
+        model.beam_omega.resize(model.beam_x.size());
+        auto assign=[&](int i,V v,V w,bool generated=false) {
+            const auto& n=nodes[i];
+            if (n.solid>=0) model.solid_v[n.solid]={T(v.x),T(v.y),T(v.z)};
+            if (n.beam>=0) {
+                model.beam_v[n.beam]={T(v.x),T(v.y),T(v.z)};
+                model.beam_omega[n.beam]={T(w.x),T(w.y),T(w.z)};
+            }
+            if (n.rigid>=0) {
+                auto& p=model.rigid_bodies[n.rigid].points[n.point];
+                p.velocity=v; p.spin=w;
+                p.explicit_spin=generated ? V{} : w;
+            }
+        };
+        auto node=[&](int id) { return lookup(node_ids,id,"initial velocity node"); };
+        auto triplet=[](const Card& a,int i) { return V{a[i],a[i+1],a[i+2]}; };
+        for (const auto& rec : velocities) {
+            const auto& a=rec.a;
+            const auto& b=rec.b;
+            where=a.source;
+            const int id=integer(a[0]);
+            if (rec.kind==Velocity::Point) {
+                assign(node(id),triplet(a,1),triplet(a,4));
+                continue;
+            }
+            if (rec.kind==Velocity::Set) {
+                const auto* box=a[2] ? &lookup(boxes,integer(a[2]),"velocity box") : nullptr;
+                auto apply=[&](int i) {
+                    const auto& x=nodes[i].x;
+                    if (box && (x.x<(*box)[1] || x.x>(*box)[2] || x.y<(*box)[3] ||
+                        x.y>(*box)[4] || x.z<(*box)[5] || x.z>(*box)[6])) return;
+                    assign(i,triplet(b,0),triplet(b,3));
+                };
+                if (!id) {
+                    for (int i=0; i<int(nodes.size()); ++i) apply(i);
+                } else {
+                    for (int nid : lookup(node_sets,id,"velocity set")) apply(node(nid));
+                }
+                if (a[1]) {
+                    for (int nid : lookup(node_sets,integer(a[1]),"velocity exempt set"))
+                        assign(node(nid),triplet(rec.exempt,0),triplet(rec.exempt,3));
+                }
+                continue;
+            }
+            V center=triplet(b,0), w=triplet(b,3);
+            if (b[3]==-999) {
+                center=nodes[node(integer(b[4]))].x;
+                w=nodes[node(integer(b[5]))].x-center;
+            }
+            const double norm=std::sqrt(dot(w,w));
+            if (a[2] && !(norm>0)) throw std::runtime_error("Zero initial rotation axis");
+            w=w*(norm>0 ? a[2]/norm : 0.);
+            auto set=[&](int i) { assign(i,triplet(a,3)+cross(w,nodes[i].x-center),w,true); };
+            const int type=integer(a[1]);
+            if (type==0 || id==0) {
+                for (int i=0; i<int(nodes.size()); ++i) set(i);
+            } else if (type==3) {
+                for (int nid : lookup(node_sets,id,"initial velocity set")) set(node(nid));
+            } else {
+                std::set<int> pids;
+                if (type==2) pids.insert(id);
+                else if (type==1) {
+                    const auto& ps=lookup(part_sets,id,"initial velocity part set");
+                    pids.insert(ps.begin(),ps.end());
+                } else throw std::runtime_error("Invalid initial velocity STYP");
+                for (int pid : pids) {
+                    lookup(parts,pid,"velocity part");
+                    if (a[6] && body_index.count(root_pid(pid)))
+                        for (int i : members[body(pid)]) set(i);
+                }
+                auto solid=[&](const Solid& e) {
+                    if (pids.count(e.pid))
+                        for (int j=0; j<solid_corners(e.form); ++j) set(e.n[j]);
+                };
+                auto beam=[&](const Beam& e) {
+                    if (pids.count(e.pid)) { set(e.a); set(e.b); }
+                };
+                for (const auto& e : solids) solid(e);
+                for (const auto& e : rigid_solids) solid(e);
+                for (const auto& e : beams) beam(e);
+                for (const auto& e : rigid_beams) beam(e);
+            }
+        }
+    }
+
+    void make_loads() {
+        auto& out=model.applied;
+        for (std::size_t i=0; i<blast_origins.size(); ++i)
+            if (blast_origins[i]) out.blasts[i].origin=nodes[lookup(node_ids,blast_origins[i],"burst node")].x;
+        Table<int> indices;
+        auto history=[&](double value) {
+            const int id=integer(value);
+            const auto it=indices.emplace(id,int(out.curves.size()));
+            if (it.second) out.curves.push_back(curve(value));
+            return it.first->second;
+        };
+        for (const auto& load : face_cards) {
+            const auto& a=load.data;
+            where=a.source;
+            SurfaceLoad f;
+            f.kind=load.kind;
+            const bool wave=f.kind==SurfaceLoad::Kind::BlastWave;
+            if (wave) {
+                f.history=lookup(blast_ids,integer(a[0]),"blast");
+                if (a[load.set?2:5]) throw std::runtime_error("ALE blast loading is unsupported");
+                f.scale=scale(a[load.set?3:6]);
+            } else if (f.kind==SurfaceLoad::Kind::Pressure) {
+                const int k=load.set ? 1 : 0;
+                f.history=history(a[k]); f.scale=scale(a[k+1]); f.start=a[k+2];
+            } else {
+                f.normal=a[1]==0; f.shear=a[2]==0;
+            }
+            auto segment=[&](const Card& row,int k) {
+                where=row.source;
+                const Node* corner[4];
+                bool deformable=true;
+                for (int j=0; j<4; ++j) {
+                    const int id=integer(row[k+j]);
+                    corner[j]=(j==3 && !id) ? corner[2] : &nodes[lookup(node_ids,id,"segment node")];
+                    if (corner[j]->solid<0) deformable=false;
+                }
+                f.body=deformable ? -1 : corner[0]->rigid;
+                for (int j=0; j<4; ++j) {
+                    if (!deformable && (f.body<0 || f.body!=corner[j]->rigid))
+                        throw std::runtime_error("Segment requires solid nodes or a single rigid body");
+                    f.node[j]=deformable ? corner[j]->solid : corner[j]->point;
+                }
+                out.faces.push_back(f);
+            };
+            if (load.set) {
+                const int id=integer(a[wave ? 1 : 0]);
+                for (const auto& row : lookup(segment_sets,id,"segment set")) segment(row,0);
+            } else segment(a,wave ? 1 : 3);
+        }
+        if (node_loads.empty()) return;
+        std::vector<int> rb(nodes.size(),-1);
+        for (int i=0; i<int(members.size()); ++i)
+            for (int n : members[i]) rb[n]=i;
+        for (const auto& rec : node_loads) {
+            const auto& a=rec.second;
+            where=a.source;
+            const int axis=rigid_axis(a[1]), id=integer(a[0]);
+            if (a[4]) throw std::runtime_error("LOAD_NODE requires global axes");
+            auto apply=[&](int nid) {
+                const int index=lookup(node_ids,nid,"load node");
+                const auto& n=nodes[index];
+                if (rb[index]>=0) {
+                    auto& spec=model.rigid_bodies[rb[index]];
+                    spec.loads.push_back({axis,curve(a[2],scale(a[3])),n.x,true});
+                } else {
+                    const int i=n.solid>=0 && axis<3 ? n.solid :
+                                n.beam>=0 ? model.solid.node_count()+n.beam : -1;
+                    if (i<0) throw std::runtime_error("LOAD_NODE requires an active degree of freedom");
+                    out.nodes.push_back({i,axis,history(a[2]),scale(a[3])});
+                }
+            };
+            if (rec.first) {
+                for (int nid : lookup(node_sets,id,"node set")) apply(nid);
+            } else apply(id);
         }
     }
 
@@ -553,15 +835,45 @@ class Reader {
             hourglass[integer(a[0])] = a;
         } else if (key=="*MAT_ELASTIC" || key=="*MAT_001") read_material(Kind::Elastic);
         else if (key=="*MAT_PLASTIC_KINEMATIC" || key=="*MAT_003") read_material(Kind::Plastic);
+        else if (key=="*MAT_PIECEWISE_LINEAR_PLASTICITY" || key=="*MAT_024") read_material(Kind::Piecewise);
+        else if (key=="*MAT_CSCM" || key=="*MAT_159") read_cap(false);
+        else if (key=="*MAT_CSCM_CONCRETE" || key=="*MAT_159_CONCRETE") read_cap(true);
         else if (key=="*MAT_CONCRETE_DAMAGE_REL3" || key=="*MAT_072R3") read_material(Kind::KC);
         else if (key=="*MAT_RIGID" || key=="*MAT_020") read_material(Kind::Rigid);
-        else if (key=="*MAT_ADD_EROSION") {
-            const auto a = card(6);
-            const auto b = data() ? card(4) : Card{};
-            // R12 lists VOLEPS after EFFEPS. Also accept the compact five-column card.
-            erosion[integer(a[0])] = {a[5]>0 ? a[5] : a[4],b[3]};
-        } else if (key=="*DEFINE_CURVE") read_curve();
-        else if (key=="*SET_NODE_LIST") read_set(node_sets);
+        else if (key=="*MAT_ADD_EROSION") read_erosion();
+        else if (key=="*DEFINE_CURVE") read_curve();
+        else if (key=="*DEFINE_BOX") {
+            const auto b=card(7,7);
+            if (!boxes.emplace(integer(b[0]),b).second) throw std::runtime_error("Duplicate box ID");
+        } else if (key=="*INITIAL_VELOCITY_NODE") {
+            while (data()) velocities.push_back({Velocity::Point,card(7,2)});
+        } else if (key=="*INITIAL_VELOCITY") {
+            const auto a=card(5), b=card(6);
+            if (a[4]) throw std::runtime_error("Only global initial velocity axes supported");
+            velocities.push_back({Velocity::Set,a,b,a[1] && data() ? card(6) : Card{}});
+        } else if (key=="*INITIAL_VELOCITY_GENERATION") {
+            while (data()) {
+                const auto a=card(), b=data() ? card(7) : Card{};
+                if (a[7] || b[6] || (a[6]!=0 && a[6]!=1))
+                    throw std::runtime_error("Expected global initial velocity, IVATN=0/1, PHASE=0");
+                velocities.push_back({Velocity::Generation,a,b});
+            }
+        } else if (key=="*SET_SEGMENT" || key=="*SET_SEGMENT_LIST") {
+            auto& faces=segment_sets[integer(card(1)[0])];
+            require_data();
+            while (data()) faces.push_back(card(4,3));
+        } else if (key=="*LOAD_BLAST_ENHANCED") read_blast(key,header);
+        else if (key=="*LOAD_BLAST_SEGMENT" || key=="*LOAD_BLAST_SEGMENT_SET") {
+            const bool set=key=="*LOAD_BLAST_SEGMENT_SET";
+            while (data()) face_cards.push_back({SurfaceLoad::Kind::BlastWave,set,card(7,set?2:4)});
+        } else if (key=="*LOAD_SEGMENT" || key=="*LOAD_SEGMENT_SET") {
+            const bool set=key=="*LOAD_SEGMENT_SET";
+            while (data()) face_cards.push_back({SurfaceLoad::Kind::Pressure,set,card(7,set?2:6)});
+        } else if (key=="*BOUNDARY_NON_REFLECTING") {
+            while (data()) face_cards.push_back({SurfaceLoad::Kind::Impedance,true,card(3)});
+        } else if (key=="*LOAD_NODE_POINT" || key=="*LOAD_NODE_SET") {
+            while (data()) node_loads.emplace_back(key=="*LOAD_NODE_SET",card(8,3));
+        } else if (key=="*SET_NODE_LIST") read_set(node_sets);
         else if (key=="*SET_PART_LIST") read_set(part_sets);
         else if (key=="*SET_BEAM_LIST") read_set(beam_sets);
         else if (key=="*SET_SOLID") read_set(solid_sets);
@@ -637,7 +949,8 @@ class Reader {
             const auto support = key.support();
             const auto& name = key.name;
             // Sections are classified after reading their ELFORM field.
-            if (name!="*SECTION_SOLID" && name!="*SECTION_BEAM") classify(name,support);
+            if (name!="*SECTION_SOLID" && name!="*SECTION_BEAM" && name!="*LOAD_BLAST_ENHANCED")
+                classify(name,support);
             if (name=="*END") {
                 if (!source.close()) break;
                 next();
@@ -667,26 +980,58 @@ class Reader {
         }
     }
 
+    void steel(const Mat& mat, SolverConfig& cfg) const {
+        if (mat.kind!=Kind::Plastic && mat.kind!=Kind::Piecewise) return;
+        const auto& a=mat.a;
+        cfg.material=MaterialModel::J2Plastic;
+        cfg.sigy=a[4]; cfg.etan=a[5]; cfg.beta=a[6];
+        cfg.src=mat.b[0]; cfg.srp=mat.b[1];
+        if (mat.kind==Kind::Plastic) {
+            cfg.fs_fail=mat.b[2]>0 && mat.b[2]<1.e15 ? mat.b[2] : 0.;
+        } else {
+            cfg.beta=1;
+            cfg.fs_fail=a[6]>0 ? a[6] : 0.;
+            if (mat.b[3]) cfg.rate=curve(mat.b[3]);
+            if (mat.b[2]) cfg.hardening=curve(mat.b[2]);
+            else if (mat.d[0]) {
+                for (int i=0; i<8 && mat.d[i]!=0; ++i)
+                    cfg.hardening.push_back({mat.c[i],mat.d[i]});
+            }
+            if (!cfg.hardening.empty()) {
+                cfg.sigy=cfg.hardening.front().value;
+                cfg.etan=0;
+            }
+        }
+    }
+
     SolverConfig solid_material(const Part& part) {
         auto cfg = model.cfg;
         const auto& mat = lookup(materials,part.mid,"material");
         const auto& a = mat.a;
         where=a.source;
         cfg.rho = a[1];
+        if (erosion.count(part.mid)) cfg.erosion=erosion.at(part.mid);
         if (mat.kind==Kind::KC) {
             cfg.material = MaterialModel::KCConcrete;
             concrete(cfg.kc,mat);
             cfg.poisson = cfg.kc.nu;
-            const auto limits = erosion[part.mid];
-            if (limits.first>0) cfg.voleps = limits.first;
-            if (limits.second>0) cfg.mxeps = limits.second;
-            cfg.enable_erosion = limits.first>0 || limits.second>0;
+            if (mat.c[5]>0) cfg.rate=curve(mat.c[5]);
+            auto& e=cfg.erosion;
+            if (compact_erosion.count(part.mid)) { e.voleps=e.effeps; e.effeps=0; }
+            cfg.enable_erosion=e.voleps>0 && e.mxeps>0 && e.ncs==1 && e.numfip==1;
+            if (cfg.enable_erosion) {
+                cfg.voleps=e.voleps; cfg.mxeps=e.mxeps;
+                cfg.erosion.voleps=cfg.erosion.mxeps=0;
+            }
+        } else if (mat.kind==Kind::Cap) {
+            cfg.material=MaterialModel::CSCM;
+            cfg.cscm=caps.at(part.mid);
+            const double g=cfg.cscm.G, k=cfg.cscm.K;
+            cfg.young=9*k*g/(3*k+g);
+            cfg.poisson=(3*k-2*g)/(6*k+2*g);
         } else {
             cfg.young = a[2]; cfg.poisson = a[3];
-            if (mat.kind==Kind::Plastic) {
-                cfg.material = MaterialModel::J2Plastic;
-                cfg.sigy = a[4]; cfg.etan = a[5]; cfg.beta = a[6];
-            }
+            steel(mat,cfg);
         }
         if (part.hg || hourglass.size()==1) {
             where=part.source;
@@ -935,6 +1280,7 @@ class Reader {
                     for (auto point : c) if (point.value!=0) coupled=true;
                 }
             }
+            if (!node_loads.empty() || !velocities.empty() || !face_cards.empty()) coupled=true;
             if (!coupled) rigid_pids.erase(plate_pid);
         }
         for (const auto& c : cnrbs) {
@@ -1000,13 +1346,26 @@ class Reader {
         model.beams.reserve(beams.size());
         model.beam_ids.reserve(beams.size());
         model.beam_part_id.reserve(beams.size());
+        Table<BeamMaterial<T>> by_part;
         for (const auto& raw : beams) {
             where=raw.source;
             const auto& part = lookup(parts,raw.pid,"beam part");
             where=part.source;
-            const auto mat = beam_material<T>(lookup(materials,part.mid,"material"),
-                                               lookup(diameters,part.section,"beam section"));
-            BeamElement<T> b{nodes[raw.a].beam,nodes[raw.b].beam,mat};
+            if (!by_part.count(raw.pid)) {
+                const auto& mat=lookup(materials,part.mid,"material");
+                SolverConfig law;
+                law.young=mat.a[2];
+                steel(mat,law);
+                law.validate();
+                auto b=beam_material<T>(mat,lookup(diameters,part.section,"beam section"),law);
+                if (!beam_strength.count(part.mid))
+                    beam_strength[part.mid]={law.src,law.srp,
+                        structural_detail::append(model.beam_tables,law.hardening),
+                        structural_detail::append(model.beam_tables,law.rate)};
+                b.dynamic=beam_strength.at(part.mid);
+                by_part.emplace(raw.pid,b);
+            }
+            BeamElement<T> b{nodes[raw.a].beam,nodes[raw.b].beam,by_part.at(raw.pid)};
             if (raw.guide>0) {
                 where=raw.source;
                 const auto x = nodes[raw.a].x;
@@ -1054,15 +1413,18 @@ class Reader {
             const auto& ids=lookup(part_sets,gravity_psid,"gravity part set");
             loaded.insert(ids.begin(),ids.end());
         }
-        auto add_point=[&](int i,int pid,int n,double dm) {
+        auto add_point=[&](int i,int pid,int n,double dm,double rotary=0) {
             auto& spec=model.rigid_bodies[i];
             const auto added=point_index[i].emplace(n,int(spec.points.size()));
             if (added.second) {
+                nodes[n].rigid=i;
+                nodes[n].point=int(spec.points.size());
                 spec.points.push_back({nodes[n].x,0,0});
                 members[i].push_back(n);
             }
             auto& pt=spec.points[added.first->second];
             pt.mass+=dm;
+            pt.rotary+=rotary;
             if (!gravity_psid || loaded.count(pid)) pt.grav_mass+=dm;
         };
         for (const auto& e : rigid_solids) {
@@ -1088,8 +1450,9 @@ class Reader {
             const double mass=rho*section.area()*std::sqrt(dot(chord,chord));
             if (!(section.D>0 && mass>0 && std::isfinite(mass)))
                 throw std::runtime_error("Invalid rigid beam section or mass");
-            add_point(i,e.pid,e.a,.5*mass);
-            add_point(i,e.pid,e.b,.5*mass);
+            const double rotary=.5*mass*beam_gyration2(section);
+            add_point(i,e.pid,e.a,.5*mass,rotary);
+            add_point(i,e.pid,e.b,.5*mass,rotary);
             model.rigid_bodies[i].rotary_inertia+=mass*beam_gyration2(section);
         }
         auto attach=[&](int i,int nid) {
@@ -1200,6 +1563,8 @@ class Reader {
         model.load_body_psid=gravity_psid;
         make_sections();
         make_rigid(model.contact_body>=0 ? 0 : rigid_pid);
+        make_velocities();
+        make_loads();
         model.part_sets=std::move(part_sets);
         model.solid_bc.resize(model.solid.node_count());
         model.beam_bc.resize(model.beam_x.size());

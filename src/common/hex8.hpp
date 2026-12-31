@@ -61,6 +61,8 @@ struct State {
     double ie, hg;
     T epsp, back[6];
     KCState<T> kc;
+    CSCMState<T> cscm;
+    double failed; // latched per integration point until the element is removed
 };
 
 template<class T>
@@ -72,7 +74,7 @@ FHY_HD inline T mode_sign(int mode, int corner) {
 
 template<class T>
 FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double dt,
-                                Vec<T> x, Vec<T> y, Vec<T> z) {
+                                Vec<T> x, Vec<T> y, Vec<T> z, double dif=1.) {
     auto& h = s.kc;
     if (h.V0 == 0) h.V0 = volume; // Direct point tests may start at reference.
     const double ev = log(double(volume)/h.V0);
@@ -103,7 +105,7 @@ FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double
     dev[3] += gh*xy;
     dev[4] += gh*yz;
     dev[5] += gh*zx;
-    kc_detail::correct(k,h,dev,ev,trial,s.stress);
+    kc_detail::correct(k,h,dev,ev,trial,s.stress,dif);
     return speed;
 }
 
@@ -121,7 +123,12 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
 
     double speed = m.cp;
     if constexpr (Concrete) {
-        speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz);
+        if (m.cscm) advance_cscm(*m.cscm,s.cscm,s.stress,s.epsp,volume,dt,lx,ly,lz);
+        else {
+            const double dif=m.dynamic.rate_sensitive()
+                ? m.dynamic.dif(m.points,effective_rate(lx,ly,lz),tr>0) : 1.;
+            speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz,dif);
+        }
     } else {
         const T h = T(dt), G = m.shear;
         const T a = (lx.y - ly.x) * T(0.5);
@@ -145,7 +152,8 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                 s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
                 rigid_spin(s.stress,s.back,h,a,b,c,spin2);
             } else if constexpr (Plastic) {
-                radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
+                radial_return(s.stress,s.back,s.epsp,m,h,a,b,c,
+                              m.dynamic.rate_sensitive() ? effective_rate(lx,ly,lz) : 0.);
             }
         }
     }
@@ -222,7 +230,7 @@ FHY_HD inline void advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
                                     double dt, State<T>& s, Vec<T>* force) {
     if (m.model == MaterialModel::J2Plastic) advance_element<true>(x,v,g,m,dt,s,force);
-    else if (m.model == MaterialModel::KCConcrete) advance_element<false,true>(x,v,g,m,dt,s,force);
+    else if (m.kc || m.cscm) advance_element<false,true>(x,v,g,m,dt,s,force);
     else advance_element<false>(x,v,g,m,dt,s,force);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mesh.hpp"
+#include "erosion.hpp"
 #include "structural_atomic.hpp"
 
 namespace fhy {
@@ -31,6 +32,14 @@ struct Fields {
     T *epsp, *back;
     unsigned char* alive;
     T *kc_lam, *kc_ev_min, *kc_ev_p, *kc_V0, *kc_visc_p, *kc_V_prev, *kc_eta_slope;
+    CSCMState<T>* cscm;
+
+    // The first explicit drift already changes the geometry. Initialize
+    // the crack-band length and PRED from the undeformed reference cell.
+    FHY_HD void initialize_cap(int e, const CSCMParams& p, T volume) const {
+        T zero[6]{};
+        advance_cscm(p,cscm[e],zero,epsp[e],volume,0.,{},{},{});
+    }
 
     FHY_HD Vec<T> gather(int n) const {
         Vec<T> sum{};
@@ -81,15 +90,14 @@ struct Fields {
         alive[e] = 0;
         for (int i = 0; i < 6; ++i) stress[i*ne+e] = 0;
         for (int i = 0; i < 8; ++i) force[i] = {};
-        kc_visc_p[e] = 0;
+        if (kc_visc_p) kc_visc_p[e] = 0;
         return DBL_MAX; // Preserve stored energy, remove from the CFL minimum.
     }
 
     template<bool Plastic, bool Concrete = false>
-    FHY_HD auto evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
-        if constexpr (Concrete) {
-            if (!alive[e]) return erode(e,force);
-        }
+    FHY_HD double evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force,
+                           double time=0.) const {
+        if (alive && !alive[e]) return erode(e,force);
         const int r = nodes[e];
         Vec<T> x[8], vel[8];
         for (int a = 0; a < 8; ++a) {
@@ -98,21 +106,28 @@ struct Fields {
             vel[a] = v.get(n);
         }
         const auto g = geometry(x);
-        State<T> s;
-        if constexpr (Concrete) {
-            if (mat.enable_erosion) {
-                Vec<T> ref[8];
-                for (int i = 0; i < 8; ++i) {
-                    const int n = nodes[i*ne+e];
-                    ref[i] = {X0[n]-X0[r],Y0[n]-Y0[r],Z0[n]-Z0[r]};
-                }
-                if (kc_detail::erodes(x,ref,g.volume,kc_V0[e],mat.voleps,mat.mxeps))
-                    return erode(e,force);
+        State<T> s{};
+        Vec<T> ref[8];
+        const bool check = mat.check_failure();
+        if (check || mat.enable_erosion) {
+            for (int i = 0; i < 8; ++i) {
+                const int n = nodes[i*ne+e];
+                ref[i] = {X0[n]-X0[r],Y0[n]-Y0[r],Z0[n]-Z0[r]};
             }
-            if (!(g.length > 0)) return 0.;
-            s.kc = {kc_lam[e],kc_ev_min[e],kc_ev_p[e],kc_V0[e],
-                    kc_visc_p[e],kc_V_prev[e],kc_eta_slope[e]};
-        } else if (!(g.length > 0)) return T(0);
+        }
+        if constexpr (Concrete) {
+            if (mat.cscm) {
+                s.cscm = cscm[e];
+                s.epsp = epsp[e];
+            } else {
+                if (mat.enable_erosion && kc_detail::erodes(x,ref,g.volume,kc_V0[e],
+                                                           mat.voleps,mat.mxeps))
+                    return erode(e,force);
+                s.kc = {kc_lam[e],kc_ev_min[e],kc_ev_p[e],kc_V0[e],
+                        kc_visc_p[e],kc_V_prev[e],kc_eta_slope[e]};
+            }
+        }
+        if (!(g.length > 0)) return 0.;
         for (int j = 0; j < 6; ++j) s.stress[j] = stress[j*ne+e];
         for (int j = 0; j < 4; ++j) {
             const std::size_t offset = 3ULL*j*ne + e;
@@ -125,14 +140,18 @@ struct Fields {
         }
         const double speed = advance_element<Plastic,Concrete>(x,vel,g,mat,dt,s,force);
         if constexpr (Concrete) {
-            kc_lam[e] = s.kc.lam;
-            kc_ev_min[e] = s.kc.ev_min;
-            kc_ev_p[e] = s.kc.ev_p;
-            kc_visc_p[e] = s.kc.visc_p;
-            kc_V_prev[e] = s.kc.V_prev;
-            kc_eta_slope[e] = s.kc.eta_slope;
-        }
-        if constexpr (Plastic) {
+            if (mat.cscm) {
+                cscm[e] = s.cscm;
+                epsp[e] = s.epsp;
+            } else {
+                kc_lam[e] = s.kc.lam;
+                kc_ev_min[e] = s.kc.ev_min;
+                kc_ev_p[e] = s.kc.ev_p;
+                kc_visc_p[e] = s.kc.visc_p;
+                kc_V_prev[e] = s.kc.V_prev;
+                kc_eta_slope[e] = s.kc.eta_slope;
+            }
+        } else if constexpr (Plastic) {
             epsp[e] = s.epsp;
             for (int j = 0; j < 6; ++j) back[j*ne+e] = s.back[j];
         }
@@ -144,14 +163,16 @@ struct Fields {
             Q[offset+2*ne] = s.Q[j].z;
         }
         ie[e] = s.ie; hg[e] = s.hg;
+        if (check && erosion_detail::fails(mat,s,time,x,geometry(ref),8)) return erode(e,force);
         if constexpr (Concrete) return double(g.length)*(double(mat.cp)/speed);
         else return g.length;
     }
 
-    FHY_HD double evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force) const {
-        if (mat.model == MaterialModel::KCConcrete) return evaluate<false,true>(e,mat,dt,force);
-        return mat.model == MaterialModel::J2Plastic ? evaluate<true>(e,mat,dt,force)
-                                                    : evaluate<false>(e,mat,dt,force);
+    FHY_HD double evaluate(int e, const Material<T>& mat, double dt, Vec<T>* force,
+                           double time=0.) const {
+        if (mat.kc || mat.cscm) return evaluate<false,true>(e,mat,dt,force,time);
+        return mat.model == MaterialModel::J2Plastic ? evaluate<true>(e,mat,dt,force,time)
+                                                    : evaluate<false>(e,mat,dt,force,time);
     }
 };
 

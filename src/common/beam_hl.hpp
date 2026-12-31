@@ -17,19 +17,22 @@ template<class T>
 struct BeamMaterial {
     T E = T(160e9), nu = T(.3), rho = T(7800), sigy = T(410e6), etan = T(1.5e9);
     T beta = T(.5), fs_fail = T(.14), D = T(.016);
+    DynamicStrength dynamic{};
 
     FHY_HD T area() const { return T(.78539816339744830962)*D*D; }
     FHY_HD T shear() const { return E/(T(2)*(T(1)+nu)); }
     FHY_HD T hardening() const { return E*(etan/(E-etan)); }
+    FHY_HD bool failed(T epsp) const { return fs_fail > 0 && epsp >= fs_fail; }
 
     void validate() const {
         const T vals[] = {E,nu,rho,sigy,etan,beta,fs_fail,D};
         for (T v : vals)
             if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite beam material");
         if (!(E > 0 && nu > -1 && nu < T(.5) && rho > 0 && sigy > 0 && etan >= 0 &&
-              etan < E && beta >= 0 && beta <= 1 && fs_fail > 0 && D > 0 && area() > 0 &&
+              etan < E && beta >= 0 && beta <= 1 && fs_fail >= 0 && D > 0 && area() > 0 &&
+              std::isfinite(dynamic.src) && std::isfinite(dynamic.srp) &&
               std::isfinite(area()) && std::isfinite(shear()) && std::isfinite(hardening())))
-            throw std::invalid_argument("Invalid MAT_003 beam material or diameter");
+            throw std::invalid_argument("Invalid beam material or diameter");
     }
 };
 
@@ -75,20 +78,54 @@ FHY_HD inline Vec<T> beam_fiber_offset(const BeamMaterial<T>& m, int k) {
 // axial plastic correction uses E, the shear correction uses 3G. Taking
 // one common radial scaling for both would violate consistency for nu != .5.
 template<class T>
-FHY_HD inline void beam_return(BeamFiber<T>& f, Vec<T> d, const BeamMaterial<T>& m) {
-    if (f.epsp >= m.fs_fail) { f.stress = {}; return; }
+FHY_HD inline void beam_return(BeamFiber<T>& f, Vec<T> d, const BeamMaterial<T>& m,
+                               double dt=1., const TimePoint* points=nullptr) {
+    if (m.failed(f.epsp)) { f.stress = {}; return; }
+    if (dt <= 0) return;
     const T G = m.shear(), H = m.hardening();
+    // In a uniaxial fiber the axial strain is the equivalent strain.
+    const double rate = m.dynamic.rate_sensitive()
+        ? sqrt(double(d.x)*d.x+(double(d.y)*d.y+double(d.z)*d.z)/3.)/dt : 0.;
+    const T scale = T(m.dynamic.factor(points,rate));
     const Vec<T> trial = f.stress + Vec<T>{m.E*d.x,G*d.y,G*d.z};
-    const Vec<T> r{trial.x-T(1.5)*f.back.x,trial.y-f.back.y,trial.z-f.back.z};
-    const T Y = m.sigy + m.beta*H*f.epsp;
+    const Vec<T> r{trial.x-T(1.5)*scale*f.back.x,trial.y-scale*f.back.y,trial.z-scale*f.back.z};
+    const T Y = scale*(m.dynamic.tabulated() ? T(m.dynamic.flow(points,f.epsp))
+                                           : m.sigy+m.beta*H*f.epsp);
     const T q = root(r.x*r.x + T(3)*(r.y*r.y+r.z*r.z));
     f.stress = trial;
     if (!(q > Y)) return;
 
+    if (m.dynamic.tabulated()) {
+        // MAT_024 is isotropic. Solve the two plane-stress denominators
+        // with a common multiplier, even when the return crosses a knot.
+        const T three_g = T(3)*G;
+        T dp;
+        if (r.y == 0 && r.z == 0) {
+            dp = T(m.dynamic.increment(points,f.epsp,q,m.E,scale));
+        } else {
+            T lo = 0, hi = q/(m.E < three_g ? m.E : three_g);
+            for (int i=0; i<std::numeric_limits<T>::digits+2; ++i) {
+                const T p = (lo+hi)*T(.5);
+                const T y = scale*T(m.dynamic.flow(points,double(f.epsp)+p));
+                const T nx = r.x/(y+m.E*p), v = y+three_g*p;
+                const T ny = r.y/v, nz = r.z/v;
+                if (nx*nx+T(3)*(ny*ny+nz*nz) > T(1)) lo = p;
+                else hi = p;
+            }
+            dp = hi;
+        }
+        const T y = scale*T(m.dynamic.flow(points,double(f.epsp)+dp));
+        const T u = y/(y+m.E*dp), v = y/(y+three_g*dp);
+        f.stress = {r.x*u,r.y*v,r.z*v};
+        f.epsp += dp;
+        if (m.failed(f.epsp)) f.stress = {};
+        return;
+    }
+
     // F(dp) = (r1/(Y+a dp))^2 + 3 |rt/(Y+b dp)|^2 - 1.
     // Monotone, convex on dp>=0. Newton from the lower bound never
     // overshoots, including pure kinematic and perfectly plastic limits.
-    const T a = m.E+H, b = T(3)*G+H;
+    const T a = m.E+scale*H, b = T(3)*G+scale*H;
     T dp = (q-Y)/(a > b ? a : b);
     // A second lower bound matters for predominantly axial loading when
     // 3G is much larger than E. Pure axial loading is then exact at once.
@@ -106,7 +143,7 @@ FHY_HD inline void beam_return(BeamFiber<T>& f, Vec<T> d, const BeamMaterial<T>&
     const T ax = dp*(r.x/(Y+a*dp)), sy = dp*(r.y/(Y+b*dp)), sz = dp*(r.z/(Y+b*dp));
     f.back = f.back + Vec<T>{T(2)/T(3)*kin*ax,kin*sy,kin*sz};
     f.epsp += dp;
-    f.stress = f.epsp >= m.fs_fail ? Vec<T>{} :
+    f.stress = m.failed(f.epsp) ? Vec<T>{} :
                trial - Vec<T>{m.E*ax,T(3)*G*sy,T(3)*G*sz};
 }
 
@@ -209,7 +246,8 @@ BeamState<T> make_beam_state(const BeamElement<T>& beam, Vec<T> chord) {
 template<class T>
 FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
                                   Vec<T> wa, Vec<T> wb, double dt,
-                                  BeamState<T>& s, unsigned char& alive, BeamForces<T>& out) {
+                                  BeamState<T>& s, unsigned char& alive, BeamForces<T>& out,
+                                  const TimePoint* points=nullptr) {
     out = {};
     if (!alive) return DBL_MAX;
     const T L = root(dot(chord,chord));
@@ -234,8 +272,8 @@ FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
     for (int k = 0; k < 4; ++k) {
         auto& f = s.fiber[k];
         const auto r = beam_fiber_offset(m,k);
-        if (dt > 0) beam_return(f,strain+cross(curvature,r),m);
-        if (f.epsp >= m.fs_fail) { f.stress = {}; continue; }
+        if (dt > 0) beam_return(f,strain+cross(curvature,r),m,dt,points);
+        if (m.failed(f.epsp)) { f.stress = {}; continue; }
         ++count;
         force = force + f.stress;
         moment = moment + cross(r,f.stress);

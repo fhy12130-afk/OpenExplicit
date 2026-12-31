@@ -5,6 +5,7 @@
 #include "rigid_contact.hpp"
 #include "dynain_io.hpp"
 #include "rigid_body.hpp"
+#include "surface_load.hpp"
 #include <cstdint>
 #include <unordered_map>
 
@@ -33,6 +34,8 @@ struct StructuralModel {
     Mesh<T> solid{};
     std::vector<Vec<T>> beam_x;
     std::vector<BeamElement<T>> beams;
+    std::vector<TimePoint> beam_tables;
+    AppliedLoads applied;
     // Optional nodal fields. Empty solid_bc inherits Bottom/LockX/LockZ from
     // the mesh. Top is a surface label, motion is prescribed explicitly.
     std::vector<unsigned char> solid_bc, beam_bc;
@@ -69,9 +72,9 @@ struct StructuralModel {
         return solid_materials.at(solid_material_id.empty() ? 0 : solid_material_id.at(e));
     }
     bool has_concrete() const {
-        if (solid_materials.empty()) return cfg.material==MaterialModel::KCConcrete;
+        if (solid_materials.empty()) return cfg.material==MaterialModel::KCConcrete || cfg.material==MaterialModel::CSCM;
         for (const auto& c : solid_materials)
-            if (c.material==MaterialModel::KCConcrete) return true;
+            if (c.material==MaterialModel::KCConcrete || c.material==MaterialModel::CSCM) return true;
         return false;
     }
 };
@@ -80,6 +83,7 @@ template<class T>
 struct StructuralState {
     std::uint64_t setup_hash = 0;
     Step step{};
+    std::vector<BlastPulse> blast_pulses; // fitted on the original reference faces
     std::vector<Vec<T>> solid_u, solid_v, solid_force, contact_force;
     std::vector<Vec<T>> beam_u, beam_v, beam_omega, beam_force, beam_moment;
     std::vector<State<T>> solid_state;
@@ -102,6 +106,7 @@ struct StructuralSample {
     Vec<double> beam_u, beam_force, beam_moment;
     PlateState<T> plate;
     std::vector<SectionForce> sections;
+    Vec<double> applied_force{};
     std::vector<RigidBodyState> rigid_bodies;
 };
 

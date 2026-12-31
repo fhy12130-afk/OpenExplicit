@@ -92,6 +92,14 @@ struct RigidWorkspace {
             };
             for (const auto& pt : body.points) inertia(pt.x-b.center,pt.mass,0);
             V momentum{}, angular{};
+            if (!restart) for (const auto& pt : body.points) {
+                const V mv=pt.velocity*pt.mass;
+                momentum=momentum+mv;
+                // An INITIAL_VELOCITY[_NODE] angular field adds spin about
+                // the CoM. GENERATION already includes this orbital velocity.
+                const auto r=pt.x-b.center;
+                angular=angular+cross(r,mv+cross(pt.explicit_spin,r)*pt.mass)+pt.spin*pt.rotary;
+            }
             for (int j=b.begin; j<b.end; ++j) {
                 auto& a = members[j];
                 a.r = a.r-b.center;
@@ -119,7 +127,8 @@ struct RigidWorkspace {
             for (const auto& f : body.loads) {
                 if (f.axis<0 || f.axis>=6 || f.curve.empty())
                     throw std::invalid_argument("Invalid rigid load");
-                laws.push_back({f.axis,-1,append(curves,f.curve),0,DBL_MAX});
+                laws.push_back({f.axis,-1,append(curves,f.curve),0,DBL_MAX,
+                                f.at_point ? f.point-b.center : V{}});
             }
             for (const auto& d : body.motions) {
                 if (d.axis<0 || d.axis>=6 || d.vad<0 || d.vad>2 || d.curve.empty() ||

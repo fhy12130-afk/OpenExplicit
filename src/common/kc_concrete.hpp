@@ -128,6 +128,13 @@ FHY_HD inline double surface(const KCParams& k, double p, double lam, double eta
     return radius(k,ct,p)*fmax(0.,strength);
 }
 
+// A radial enhancement scales both pressure and deviatoric strength.
+// Keep the compaction EOS elastic constants independent of the DIF.
+FHY_HD inline double enhanced(const KCParams& k, double p, double lam, double eta,
+                              double ct, double dif) {
+    return dif*surface(k,p/dif,lam,eta,ct);
+}
+
 FHY_HD inline double determinant(const double* s) {
     return s[0]*s[1]*s[2] + 2*s[3]*s[4]*s[5] - s[0]*s[4]*s[4]
          - s[1]*s[5]*s[5] - s[2]*s[3]*s[3];
@@ -144,24 +151,26 @@ struct ReturnPoint {
 struct Trial {
     const KCParams& k;
     double p0, q0, Ku, G, lam0, stretch, ct;
+    double dif = 1.;
 
     FHY_HD ReturnPoint evaluate(double dg) const {
         double p = p0, lam = lam0;
         for (int i = 0; i < 3; ++i) {
-            const double dp = fmax(100.,1.e-4*(fabs(p)+k.ft));
+            const double dp = fmax(100.,1.e-4*(fabs(p)+dif*k.ft));
             const double eta = damage(k,lam,stretch).eta;
-            const double yp = (surface(k,p+dp,lam,eta,ct)-surface(k,p-dp,lam,eta,ct))/(2*dp);
+            const double yp = (enhanced(k,p+dp,lam,eta,ct,dif)-
+                               enhanced(k,p-dp,lam,eta,ct,dif))/(2*dp);
             p = p0 + Ku*(k.omega*yp*dg);
-            lam = lam0 + dg/pow(fmax(.05,1+p/k.ft),p >= 0 ? k.b1 : k.b2);
+            lam = lam0 + dg/pow(fmax(.05,1+p/(dif*k.ft)),p >= 0 ? k.b1 : k.b2);
         }
         const double eta = damage(k,lam,stretch).eta;
-        const double cut = cutoff(k,lam,eta);
+        const double cut = dif*cutoff(k,lam,eta);
         double y = 0;
         if (p < cut) {
             lam += k.b3*(cut-p)/Ku;
             p = cut;
         } else {
-            y = surface(k,p,lam,eta,ct);
+            y = enhanced(k,p,lam,eta,ct,dif);
         }
         return {dg,p,lam,fmax(0.,q0-3*G*dg)-y};
     }
@@ -189,7 +198,7 @@ struct Trial {
 // pressure, damage and plastic dilation together, entirely in FP64.
 template<class T>
 FHY_HD inline void correct(const KCParams& k, KCState<T>& s, double* dev,
-                           double ev, EOS trial, T* stress) {
+                           double ev, EOS trial, T* stress, double dif=1.) {
     const double q = sqrt(1.5*norm2(dev));
     const double c3 = q > 1.e-3 ? clamp_unit(13.5*determinant(dev)/(q*q*q)) : -1.;
     const double ct = cos(acos(c3)/3.);
@@ -197,17 +206,17 @@ FHY_HD inline void correct(const KCParams& k, KCState<T>& s, double* dev,
     double stretch = 1.;
     if (lam > k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
     const double eta = damage(k,lam,stretch).eta;
-    const double cut = cutoff(k,lam,eta);
+    const double cut = dif*cutoff(k,lam,eta);
     if (p < cut && q <= 1.e-6) {
         if (lam <= k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
         lam += k.b3*(cut-p)/trial.Ku;
-        p = cutoff(k,lam,damage(k,lam,stretch).eta);
+        p = dif*cutoff(k,lam,damage(k,lam,stretch).eta);
         scale = 0;
     } else {
-        const double over = q - surface(k,p,lam,eta,ct);
+        const double over = q - enhanced(k,p,lam,eta,ct,dif);
         if (over > 0) {
             if (lam <= k.lam_base[4]) stretch = k.post_stretch/fmax(1.,cbrt(double(s.V0))/k.wc);
-            const Trial t{k,p,q,trial.Ku,k.shear(trial.Ku),lam,stretch,ct};
+            const Trial t{k,p,q,trial.Ku,k.shear(trial.Ku),lam,stretch,ct,dif};
             const auto r = t.solve(over);
             scale = fmax(0.,q-3*t.G*r.dg)/q;
             lam = r.lam;

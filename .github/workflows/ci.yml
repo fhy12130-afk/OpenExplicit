@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (9/9)
+      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M6)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
@@ -47,6 +47,9 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          "$BIN" --check-deck examples/m6_rc_panel.k --json ci_m6_check.json
+          "$BIN" --deck examples/m6_rc_panel.k --prec fp32 --steps 1100 --save-ckpt ci_m6.bin
+          "$BIN" --deck examples/m6_rc_panel.k --prec fp32 --threads 4 --steps 1400 --load-ckpt ci_m6.bin --vtk ci_m6.vtk
           "$BIN" --mesh custom --nx 4 --ny 20 --nz 4 --threads 2 --material kc --delta 0.002 --tend 0.010 --save-ckpt ci_half.bin
           "$BIN" --mesh custom --nx 4 --ny 20 --nz 4 --threads 4 --material kc --delta 0.002 --load-ckpt ci_half.bin --tend 0.020 --vtk ci_bar.vtk --json ci_final.json
           "$PY" tools/gen_m3d_rc_column_deck.py --preset crater --out ci_crater.k

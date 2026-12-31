@@ -45,8 +45,12 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
 - [x] 混合三维实体拓扑：`Hex8`（`ELFORM=1` 单点沙漏 / `ELFORM=2` 8 点选择减缩积分）、`Wedge6`（`ELFORM=15` 退化五面体）、`Tet4`（`ELFORM=10` 单点 / `ELFORM=13` 按材料隔离的节点压力平均抗体积锁定四面体，锁死剪力下降 `61.6%`）及原生混合单元 VTK 导出。
 - [x] 6-DOF 四元数多刚体动力学（能量与空间角动量精确守恒隐式中点旋转积分）：统一支持 `*MAT_RIGID`、`*CONSTRAINED_RIGID_BODIES`、`*CONSTRAINED_EXTRA_NODES_*`、`*CONSTRAINED_NODAL_RIGID_BODY[_SPC]`、`*BOUNDARY_PRESCRIBED_MOTION_RIGID` 与 `*LOAD_RIGID_BODY`，含 v2 多高斯点与刚体无损断点续算。
 
-## v0.6 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式全子集演进计划
-- [ ] **M6 (`v0.6.0`) · 动态冲击抗爆层**：`*MAT_024` 分段线性弹塑性 + Cowper-Symonds 率效应、`*MAT_159 (CSCM)` 混凝土连续盖帽损伤模型 + Duvaut-Lions 粘塑性率效应、`*LOAD_BLAST_ENHANCED` ConWep 经验空爆/地爆冲击波、`*LOAD_SEGMENT[_SET]`、`*INITIAL_VELOCITY[_GENERATION]`、`*BOUNDARY_NON_REFLECTING` 无反射透射边界与多准则 `*MAT_ADD_EROSION`。
+## M6 · 动态率相关本构、CSCM 盖帽混凝土、ConWep 爆炸冲击与无反射边界（已完成 · `v0.6.0`）
+- [x] `*MAT_024` 分段线性硬化率敏感钢材、`*MAT_003` Cowper-Symonds 率效应、`*MAT_072R3` `LCRATE` 动态增强因子（DIF）、`*MAT_159`（`CSCM`）连续面盖帽混凝土模型（FHWA 自动生成与显式全卡输入 + `IRATE` 粘塑性）、10 准则复合 `*MAT_ADD_EROSION`（`NCS` / `NUMFIP`）与 v3 无损断点续算。
+- [x] ConWep 地爆（`BLAST=1`）与空爆（`BLAST=2`）斜入射冲击波（`*LOAD_BLAST_ENHANCED` + `*LOAD_BLAST_SEGMENT[_SET]`，压力与冲量对 R12 偏差 `0.015%–0.40%`）、瞬态跟随面压力（`*LOAD_SEGMENT[_SET]`）、曲线节点力/力矩、初速度场（`*INITIAL_VELOCITY[_GENERATION]`）与 Lysmer-Kuhlemeyer 无反射透射边界（`*BOUNDARY_NON_REFLECTING`）。参阅[算例与验证范围](STRUCTURAL.md#m6-dynamic-materials-and-loads)。
+- [x] 全平台 CPU 多线程（macOS / Linux GCC 13 / Windows MSVC）与 NVIDIA RTX 4080 CUDA GPU 对照及中场重启逐比特/机器精度验证。
+
+## v0.7 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式全子集演进计划
 - [ ] **M7 (`v0.7.0`) · 工程结构单元层**：4 节点 Belytschko-Tsay 壳（`ELFORM=2`）与 `C0` 三角壳（`ELFORM=4`）、通用矩形/箱形/工字钢截面 Hughes-Liu 梁与桁架（`ELFORM=3`）、只拉预应力钢束索（`ELFORM=6` + `*MAT_071`）及离散弹簧/粘滞阻尼器（`*ELEMENT_DISCRETE`）。
 - [ ] **M8 (`v0.8.0`) · GPU `LBVH` 通用三维多体接触层**：可变形体-可变形体 / 刚体-可变形体 `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE`、`NODES_TO_SURFACE`、`AUTOMATIC_SINGLE_SURFACE` 自接触、`ERODING_SURFACE_TO_SURFACE` 侵蚀实时外表面重构与 `TIED` 异构网格绑定接触。
 - [ ] **M9 (`v0.9.0`) · 现代二进制场与双向重启动生态**：零依赖二进制 XML `.vtu` + `.pvd` 严格 `1×` 真实变形尺度时间序列动画、LS-DYNA 兼容 `glstat/matsum/spcforc/rcforc/rbdout/nodout/secforc/elout` 时程 CSV 与完整双向 `dynain` 导出接棒。

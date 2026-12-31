@@ -2,6 +2,53 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
+## M6 dynamic materials and loads
+
+The [SI panel example](examples/m6_rc_panel.k) couples two selectively integrated CSCM bricks and two MAT_024 beam elements. The blast travels toward the top face. The bottom face has an absorbing boundary. This small case exercises the solver and restart path. Its coarse discretization is unsuitable for estimating structural capacity.
+
+```sh
+./build/openexplicit --check-deck examples/m6_rc_panel.k
+./build/openexplicit --deck examples/m6_rc_panel.k --prec fp64 --threads 1 --steps 1100 --save-ckpt panel.bin
+./build/openexplicit --deck examples/m6_rc_panel.k --prec fp64 --threads 4 --steps 1400 --load-ckpt panel.bin --vtk panel.vtk
+ctest --test-dir build -C Release -R test_m6_dynamic_blast --output-on-failure -V
+```
+
+### Materials and erosion
+
+- `*MAT_024` / `*MAT_PIECEWISE_LINEAR_PLASTICITY` accepts LCSS, inline EPS/ES pairs or SIGY and ETAN, in that order. Hardening curves must start at zero plastic strain. The final slope continues beyond the last point. LCSR overrides Cowper–Symonds, and rate curves hold their endpoint values. For VP=0 the steel update scales the current yield surface with the full symmetric rate, √(2 d:d / 3). The same update supports SRC and SRP on `*MAT_003`. FAIL and FS apply to equivalent plastic strain at a solid point or beam fiber.
+- `*MAT_072R3` reads LCRATE from field 6 of card 3. A curve with a negative branch uses negative rates in tension. The enhancement factor is at least one and scales the pressure axis, deviatoric strength and tensile cutoff.
+- `*MAT_CSCM_CONCRETE` uses a control card, PRED, then FPC, DAGG, UNITS. Nonpositive DAGG selects 19 mm. The unit indices 0 through 4 select GPa/mm/ms, MPa/mm/ms, MPa/mm/s, psi/in/s and Pa/m/s. Use consistent density, geometry, time and loading throughout the deck. The model converts the generated constants only. `*MAT_CSCM` and `*MAT_159` accept explicit shear, Rubin, cap, fracture energy and rate cards. The [CSCM implementation](src/common/cscm.hpp) uses the [FHWA equations](https://www.fhwa.dot.gov/publications/research/infrastructure/pavements/05062/chapt2b.cfm), a moving cap, a closest-point iteration over pressure and Lode angle, Duvaut–Lions relaxation, and a crack-band length of ∛V₀. The local integration uses at most 256 substeps per cycle. PRED initializes damage. ERODE above 1 requires both damage ≥ 0.99 and maximum logarithmic strain ≥ ERODE − 1.
+- `*MAT_ADD_EROSION` checks MXPRES, MNPRES, SIGP1, SIGVM, MXEPS, MNEPS, EFFEPS, VOLEPS, EPSSH and FAILTM on solids. Zero and EXCL omit a criterion. Pressure is positive in compression. VOLEPS uses signed log volume change, EPSSH the largest principal strain difference. EFFEPS uses equivalent plastic strain for steel and CSCM, and effective logarithmic strain otherwise. NCS counts simultaneous criteria. NUMFIP selects how many failed points delete the cell, with a default of one. For eight-point solids, 4, −50 and 0.5 all select four points. Partial failures persist. The solver retains lumped mass after deletion.
+
+### Excitation and boundaries
+
+- Use `*LOAD_SEGMENT` or `*LOAD_SEGMENT_SET` with `*SET_SEGMENT`. List the nodes with an outward normal. A positive pressure acts inward on the current area. Repeat the third node as the fourth for a triangle. AT delays the start of the curve. A mapped face becomes inactive when its last owning solid erodes.
+- `*LOAD_NODE_POINT` and `*LOAD_NODE_SET` accept global force DOFs 1–3 and moment DOFs 5–7 on nodes with rotations. Rigid forces act at the rotating lever arm. `*INITIAL_VELOCITY` supports a node set, exempt set and `*DEFINE_BOX`. `*INITIAL_VELOCITY_NODE` sets individual rates. `*INITIAL_VELOCITY_GENERATION` selects all parts (0), a part set (1), a part (2) or a node set (3). Use global axes and PHASE=0. Rigid bodies project the initial velocities using mass and inertia.
+- `*BOUNDARY_NON_REFLECTING` requires one adjacent deformable solid per face. AD=0 and AS=0 enable the longitudinal and shear impedances independently. Each half-kick uses current nodal velocities, physical density and initial elastic wave speeds.
+- `*LOAD_BLAST_ENHANCED` with `*LOAD_BLAST_SEGMENT[_SET]` evaluates the positive phase of a stationary hemispherical (1) or free-air (2) burst. NIDBO selects the reference location of a node. The code fits pulses using the reference centroid and normal, then follows the moving area vector. The surface fits cover Z from 0.06 to 40 m/kg⅓. The [free-air table](src/common/conwep_blast.hpp) samples the [Kingery–Bulmash coefficients in ARL-TR-1310](https://ntrl.ntis.gov/NTRL/dashboard/searchResults/titleDetail/ADA322344.xhtml) at 90 geometric grid points from 0.37 to 100 ft/lbm⅓. The original electronic 90-row table was unavailable for a row-wise comparison. Near-field durations at the low end of the surface fit are particularly sensitive to extrapolation. Out-of-range faces and unsupported burst modes are rejected.
+- Blast UNIT=2 uses kg/m/s/Pa. UNIT=1 uses lbm/ft/s/psi, 4 uses g/cm/µs/Mbar, 5 uses multipliers into lbm/ft/ms/psi, 6 uses kg/mm/ms/GPa and 8 uses g/mm/ms/MPa. **M6 maps both 3 and 7 to Mg/mm/s/MPa**. Check existing decks before import, since [LS-DYNA's unit table](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R13.pdf#page=3023) assigns 3 to inch-based units. Card 2 accepts DEATH in column 6 with NEGPHS=0 or 1, or in column 7 in the M6 layout.
+- The sampled `applied_fx`, `applied_fy`, `applied_fz` resultant includes pressure, impedance, nodal and rigid forces. It excludes gravity, contact and internal resistance. The solver uses deck units throughout. The legacy output column names assume SI.
+
+### M6 regression results
+
+These are AppleClang Release CPU FP64 results from [the M6 tests](tests/test_m6_dynamic_blast.cpp) using reconstructed decks and supplied R12 reference values. Both CPU precisions check the same acceptance bands. The reference values cover selected paths. General multiaxial CSCM response and the full scaled-distance range have no independent R12 validation here.
+
+| Observable | R12 | OpenExplicit |
+|---|---:|---:|
+| CSCM compression, peak / end (MPa) | −40.11 / −37.66 | −40.28 / −38.35 |
+| CSCM tension, peak / end (MPa) | 2.95 / 1.29 | 3.00 / 1.30 |
+| CSCM compression at 250/s, peak (MPa) | −65.27 | −66.93 |
+| MAT_024 at 2/s and 250/s, end (MPa) | 596.84 / 941.83 | 587.65 / 924.23 |
+| MAT_003 at 2/s and 250/s, end (MPa) | 418.19 / 664.01 | 414.54 / 648.33 |
+| Free air, normal, arrival / peak / impulse (ms, MPa, Pa·s) | 0.998 / 6.192 / 1335.0 | 0.998 / 6.187 / 1329.71 |
+| Free air, 45°, same units | 0.998 / 3.872 / 947.65 | 0.998 / 3.872 / 944.98 |
+| Surface, normal, same units | 0.882 / 9.868 / 2109.78 | 0.882 / 9.885 / 2105.09 |
+| End / peak mechanical energy, free / absorbing | 0.997 / 0.0745 | 0.99985 / 0.00074 |
+
+The wave test uses a 1 µs grid, zero bulk viscosity and kinetic plus recoverable elastic energy. The absorbing end returns substantially less energy than the supplied R12 case. The test checks the requested retention and absorption thresholds.
+
+Structural checkpoint v3 stores the pulse parameters, all point histories, latched failures and the FP64 clock. The same deck reconstructs the load curves, owner lists and impedances. Changes to these inputs invalidate the checkpoint. The test checks byte equality across one and four CPU threads and across mid-pulse restart. CUDA builds add backend comparisons and a CUDA restart check.
+
 ## M5 input and compatibility
 
 ```sh
@@ -25,7 +72,7 @@ The structural solver accepts arbitrary mixtures of the following formulations. 
 | 13 | `Tet4_NodalPressure` with material-specific nodal averaging | 1 | 10 |
 | 15 | `Wedge6_2Pt` with mean dilatation | 2 | 13 |
 
-`solid_materials` holds material configurations. `solid_material_id[e]` selects the configuration, and `model.cfg` supplies global integration controls. Models with an empty table continue to use `cfg` for material properties. The reader groups cells by form and material, preserves the external EIDs in `solid_ids`, and reorders inline initial histories with the cells. `state.solid_ip_state` stores the individual integration point histories for forms 2 and 15 in element order. `state.solid_state` stores volume-averaged stresses for those cells. Version 2 structural checkpoints include all these histories and the rigid states. The loader accepts compatible version 1 files.
+`solid_materials` holds material configurations. `solid_material_id[e]` selects the configuration, and `model.cfg` supplies global integration controls. Models with an empty table continue to use `cfg` for material properties. The reader groups cells by form and material, preserves the external EIDs in `solid_ids`, and reorders inline initial histories with the cells. `state.solid_ip_state` stores the individual integration point histories for forms 2 and 15 in element order. `state.solid_state` stores volume-averaged stresses for those cells. Structural checkpoints include all these histories and the rigid states. The v3 loader accepts compatible version 1 and 2 files.
 
 The signed accelerations in `load_body_x`, `load_body_y` and `load_body_z` include the negative sign of the deck's base acceleration. For `*LOAD_BODY_PARTS`, only the selected parts' physical mass participates, even at shared nodes. In the C++ API, assign the part IDs to `part_sets[psid]` and set `load_body_psid`. Each `SectionPlane{point,normal,psid}` in `section_planes` uses a normalized reference normal. The deck supplies a point and a second point on that normal. A zero PSID selects all elements. Samples contain the legacy `section_y` cuts first, then the general planes.
 
@@ -67,7 +114,7 @@ For an independent R12 comparison, run `lsdyna_mpp_sp_msmpi.exe i=rc_crater.k` i
 Two details matter when importing other decks.
 
 - The generated plate fixes X and Z with `CON1=6` and uses `CON2=0` with explicit zero motions for RX and RY. The reader follows the supplied deck convention that `CON2=0…3` leaves RZ free and `4…7` locks RZ. [R12 Vol. II, p. 2-206](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=272) defines 3 as a Z lock and 4 as an X/Y lock. Check these two values when transferring a plate.
-- The generator places `VOLEPS` in field 6 of the first `*MAT_ADD_EROSION` card, following [R12 Vol. II, p. 2-67](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=133). The reader also accepts field 5 when field 6 is absent or zero. R12 uses field 5 for effective strain, so check decks using that criterion.
+- The generator places `VOLEPS` in field 6 of the first `*MAT_ADD_EROSION` card, following [R12 Vol. II, p. 2-67](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=133). Field 5 selects effective strain. The legacy compact K&C layout with five fields, a fifth value above 1 and a positive MXEPS still selects VOLEPS.
 
 ## M4 execution and file formats
 
@@ -96,7 +143,7 @@ void run_deck(const std::string& path) {
 }
 ```
 
-The [VTK writer](src/io/vtk_writer.hpp) exports the deformable grid in legacy ASCII format. Points already include the reference translation and physical displacement. Applying a second warp by the displacement vector would double the displacement. Mixed solids precede beam lines. Dead cells retain their connectivity with `alive=0` and zero pressure and von Mises stress. The damage scalar stores K&C delta, J2 equivalent plastic strain or the maximum beam fiber plastic strain. The bar overload takes a mesh, configuration and checkpoint.
+The [VTK writer](src/io/vtk_writer.hpp) exports the deformable grid in legacy ASCII format. Points already include the reference translation and physical displacement. Applying a second warp by the displacement vector would double the displacement. Mixed solids precede beam lines. Dead cells retain their connectivity with `alive=0` and zero pressure and von Mises stress. The damage scalar stores K&C delta, active CSCM damage, J2 equivalent plastic strain or the maximum beam fiber plastic strain. The bar overload takes a mesh, configuration and checkpoint.
 
 The CSV and JSON mid-section values use the middle entry of the section list (upper middle for even counts). Without section planes they are zero. The terminal table uses mm and kN, and machine-readable files use SI units. Loop timing excludes setup and final state export. Elapsed wall time includes parsing, checkpoint I/O and VTK output through the start of reporting.
 
