@@ -66,7 +66,7 @@ struct Input {
 // NV3D, NV1D and NV2D (including any R12 extra history and strain slots).
 struct D3plotState {
     double time{};
-    std::vector<double> global, solids, beams, shells;
+    std::vector<double> global, temperature, solids, beams, shells;
     std::vector<std::array<double,3>> coordinates, velocity, acceleration;
     std::vector<std::uint8_t> solid_alive, beam_alive, shell_alive;
 };
@@ -83,7 +83,7 @@ class D3plotReader {
         title=in.text(10*word_size);
         for (int i=10; i<64; ++i) control[i]=in.integer();
         const auto& h=control;
-        if (h[11]!=1 || h[15]!=4 || h[17]!=6 || h[19] || h[37] || h[40] || h[47] ||
+        if (h[11]!=1 || h[15]!=4 || h[17]!=6 || h[19]>1 || h[37] || h[40] || h[47] ||
             h[48] || h[49] || h[50] || h[54] || h[55] || h[57] ||
             h[20]!=1 || (h[21]!=0 && h[21]!=1) || (h[22]!=0 && h[22]!=1) ||
             (h[36]<0 && h[36]>=-10000))
@@ -96,7 +96,7 @@ class D3plotReader {
         if (end>in.bytes/word_size || !nn || std::uint64_t(parts)>in.bytes/word_size ||
             h[27]>1000000 || h[30]>1000000 || h[33]>1000000)
             throw std::runtime_error("Invalid d3plot geometry or record dimensions");
-        stride=std::uint64_t(1+h[18]+3*nn*(h[20]+h[21]+h[22])+ns*h[27]+nb*h[30]+nq*h[33]+
+        stride=std::uint64_t(1+h[18]+nn*h[19]+3*nn*(h[20]+h[21]+h[22])+ns*h[27]+nb*h[30]+nq*h[33]+
                              (h[36]<0 ? ns+nb+nq : 0));
         reference.resize(std::size_t(nn));
         for (auto& p : reference) for (double& x : p) x=in.real();
@@ -196,6 +196,7 @@ public:
         };
         values(state.global,std::size_t(control[18]));
         points(state.coordinates);
+        if (control[19]) values(state.temperature,reference.size());
         if (control[21]) points(state.velocity);
         if (control[22]) points(state.acceleration);
         values(state.solids,ix8.size()*std::size_t(control[27]));

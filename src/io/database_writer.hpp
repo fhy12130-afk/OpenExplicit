@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/structural_model.hpp"
+#include "multiphysics_history.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <locale>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -292,6 +294,7 @@ class DatabaseWriter : private database_detail::Samples<T> {
     using Probe=database_detail::Probe;
     using StateType=StructuralState<T>;
     std::array<database_detail::Csv,8> csv;
+    std::unique_ptr<database_detail::Csv> thout, poreout;
 
     void energy(const StateType& s,unsigned mask) {
         const auto en=Base::energy(s);
@@ -308,6 +311,22 @@ class DatabaseWriter : private database_detail::Samples<T> {
         csv[0].row(s.step) << s.step.dt << ',' << en.all.ke << ',' << en.all.ie << ',' << en.all.hg << ','
             << en.spring << ',' << en.slide << ',' << en.work << ',' << en.total << ','
             << this->energy_ratio(en) << ',' << en.added << '\n';
+        if (thout) {
+            const database_detail::ThermalHistory h(m,s);
+            const auto& t=h.temperature;
+            thout->row(s.step) << t.low << ',' << t.high << ',' << t.mean() << ','
+                               << h.energy << ',' << h.plastic_heat << '\n';
+        }
+        if (poreout) {
+            const database_detail::PoreHistory h(m,s);
+            const auto& p=h.pressure;
+            auto& out=poreout->row(s.step);
+            out << p.low << ',' << p.high << ',' << p.mean() << ',';
+            if (h.ru.count)
+                out << h.effective_ratio.low << ',' << h.ru.high << ',' << int(h.ru.high>=1.);
+            else out << ",,"; // ratios require a positive initial effective stress
+            out << '\n';
+        }
     }
 
     void reactions(const StateType& s) {
@@ -465,6 +484,16 @@ public:
         csv[5].open(dir/"nodout.csv","nid,ux_m,uy_m,uz_m,vx_ms,vy_ms,vz_ms");
         csv[6].open(dir/"secforc.csv","secid,fx_n,fy_n,fz_n,normal_force_n,concrete_axial_n,rebar_axial_n");
         csv[7].open(dir/"elout.csv","eid,domain,sxx_pa,syy_pa,szz_pa,sxy_pa,syz_pa,szx_pa,epsp_or_dmg,axial_force_n");
+        if (model.multiphysics.thermal()) {
+            thout=std::make_unique<database_detail::Csv>();
+            thout->open(dir/"thout.csv","min_temperature_k,max_temperature_k,mean_temperature_k,"
+                                          "thermal_energy_j,plastic_heat_j");
+        }
+        if (model.multiphysics.pore) {
+            poreout=std::make_unique<database_detail::Csv>();
+            poreout->open(dir/"poreout.csv","min_pore_pressure_pa,max_pore_pressure_pa,mean_pore_pressure_pa,"
+                                              "min_effective_stress_ratio,max_ru,liquefaction");
+        }
     }
 
     void append(const StateType& s,const std::vector<SectionForce>& sections,unsigned mask=OutputSchedule::databases) {
@@ -480,6 +509,8 @@ public:
 
     void close() {
         for (auto& table : csv) if (table.out.is_open()) table.out.close();
+        if (thout && thout->out.is_open()) thout->out.close();
+        if (poreout && poreout->out.is_open()) poreout->out.close();
     }
 };
 

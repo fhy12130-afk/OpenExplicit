@@ -112,6 +112,7 @@ class D3plotWriter {
     std::uint64_t max_bytes, stride=0;
     std::size_t volume=0, previous_volumes=0;
     std::vector<Node> nodes;
+    std::vector<int> temperature_index;
     std::vector<Cell> solids, beams, shells;
     std::map<int,int> parts;
     std::vector<V> last_velocity;
@@ -207,6 +208,12 @@ class D3plotWriter {
         const auto by_id=[](const auto& a,const auto& b) { return a.id<b.id; };
         std::sort(nodes.begin(),nodes.end(),by_id);
         for (std::size_t j=0; j<nodes.size(); ++j) lookup.at(nodes[j].id)=j+1;
+        // Mechanical ownership may change at a shared beam or rigid node.
+        // Temperature always follows its original solid NID.
+        if (m.multiphysics.thermal()) {
+            temperature_index.assign(nodes.size(),-1);
+            for (int i=0; i<ns; ++i) temperature_index[lookup.at(sid(i))-1]=i;
+        }
         // Only emitted cells own material slots. In particular, an unassigned
         // point mass (PID 0) must not shift all IX material indices by one:
         // vtkLSDynaReader sizes the table from NUMMAT8 + NUMMAT2 + NUMMAT4.
@@ -231,16 +238,17 @@ class D3plotWriter {
         const std::int64_t nn=std::int64_t(nodes.size()), ns=std::int64_t(solids.size());
         const std::int64_t nb=std::int64_t(beams.size()), nq=std::int64_t(shells.size());
         const auto np=std::int64_t(parts.size()), n=nn+ns+nb+nq, global=6+7*np;
-        auto title=m.title.empty() ? std::string("OpenExplicit 1.3.0") : m.title;
+        auto title=m.title.empty() ? std::string("OpenExplicit 1.9.0") : m.title;
         for (char& c : title) if (c<32 || static_cast<unsigned char>(c)>126) c='?';
         nv2d=7*layers+12; // no shell strain block (ISTRN=0)
-        stride=std::uint64_t(1+global+9*nn+7*ns+6*nb+nv2d*nq+ns+nb+nq);
+        const int it=m.multiphysics.thermal() ? 1 : 0;
+        stride=std::uint64_t(1+global+(9+it)*nn+7*ns+6*nb+nv2d*nq+ns+nb+nq);
         out.open(base);
         out.words(title.substr(0,40),10);
         out.integer(std::time(nullptr)); out.integer(1);
         out.integer(-971000190); out.words(" R12",1); out.real(960.);
         std::int64_t h[64]{};
-        h[15]=4; h[16]=nn; h[17]=6; h[18]=global;
+        h[15]=4; h[16]=nn; h[17]=6; h[18]=global; h[19]=it;
         h[20]=h[21]=h[22]=1;
         h[23]=ns; h[24]=np8; h[27]=7;
         h[28]=nb; h[29]=np2; h[30]=6;
@@ -333,6 +341,8 @@ class D3plotWriter {
             out.xyz(x);
             v[j]=motion.v;
         }
+        // On disk IU precedes IT despite their reverse header order.
+        for (int i:temperature_index) out.real(eigenmode || i<0 ? 0. : double(s.node_temp[i]));
         for (auto speed : v) out.xyz(speed);
         for (auto accel : a) out.xyz(accel);
         if (!eigenmode && (!m.database.enabled || db.nodes.empty())) last_velocity=std::move(v);
@@ -459,6 +469,7 @@ public:
             throw std::invalid_argument("Invalid d3plot frame time or closed writer");
         if (!eigenmode && volume && s.step.time==last_time) return; // sw2 on a scheduled frame
         if (s.solid_state.size()!=m.solid.nodes.size()/8 || s.solid_alive.size()!=s.solid_state.size() ||
+            (!eigenmode && s.node_temp.size()!=(m.multiphysics.thermal() ? m.solid.X0.size() : 0)) ||
             s.solid_u.size()!=m.solid.X0.size() || s.solid_v.size()!=m.solid.X0.size() ||
             s.beam_u.size()!=m.beam_x.size() || s.beam_v.size()!=m.beam_x.size() ||
             s.beam_omega.size()!=m.beam_x.size() || s.beam_state.size()!=m.beams.size() ||

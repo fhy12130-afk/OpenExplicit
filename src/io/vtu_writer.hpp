@@ -88,7 +88,7 @@ struct GridData {
         finish_cell(count==8 ? 12 : count==6 ? 13 : 10,id,Solid,data);
     }
 
-    void write(const std::string& path) const {
+    void write(const std::string& path,const StructuralState<T>* state=nullptr) const {
         static_assert(sizeof(double)==8 && sizeof(float)==4,"VTU requires Float64 and Float32");
         const std::uint16_t word=1;
         if (*reinterpret_cast<const unsigned char*>(&word)!=1)
@@ -120,6 +120,22 @@ struct GridData {
                "      <PointData>\n";
         array("displacement",real,displacement,3);
         array("velocity",real,velocity,3);
+        // Solid nodes form the first contiguous point range. A shared NID
+        // keeps its value, points solely in other domains have zero scalar.
+        std::vector<T> temp, pore;
+        const auto scalar=[&](const char* name,const std::vector<T>& values,std::vector<T>& padded) {
+            if (values.empty()) return;
+            if (values.size()==points.size()/3) array(name,real,values);
+            else {
+                padded=values;
+                padded.resize(points.size()/3);
+                array(name,real,padded);
+            }
+        };
+        if (state) {
+            scalar("temperature_k",state->node_temp,temp);
+            scalar("pore_pressure_pa",state->node_pore_pressure,pore);
+        }
         out << "      </PointData>\n      <CellData>\n";
         array("part_id","Int32",part);
         array("element_id","Int32",eid);
@@ -188,6 +204,8 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
     const auto& mesh=m.solid;
     const auto ns=mesh.X0.size(), nb=m.beam_x.size(), es=mesh.nodes.size()/8, eb=m.beams.size();
     if (s.solid_u.size()!=ns || s.solid_v.size()!=ns || s.beam_u.size()!=nb || s.beam_v.size()!=nb ||
+        s.node_temp.size()!=(m.multiphysics.thermal() ? ns : 0) ||
+        s.node_pore_pressure.size()!=(m.multiphysics.pore ? ns : 0) ||
         s.solid_state.size()!=es || s.solid_alive.size()!=es ||
         s.beam_state.size()!=eb || s.beam_alive.size()!=eb ||
         s.shell_state.size()!=m.shells.size() || s.shell_alive.size()!=m.shells.size() ||
@@ -297,7 +315,7 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         }
         add_rigid_cells(m.plate_mesh,index,m.plate_mesh.pid);
     }
-    grid.write(path);
+    grid.write(path,&s);
 }
 
 // Keep a readable collection after every complete frame, including during

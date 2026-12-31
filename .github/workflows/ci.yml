@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M14)
+      - name: Run full CTest suite (M1–M15)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI smoke test (decks, native databases, live control and restart)
@@ -79,6 +79,54 @@ jobs:
           assert 0 < impact["eroded_shells"] < impact["shell_count"]
           assert impact["contact_interfaces"][0]["peak_abs_n"][2] > 0
           PYTHON
+          for name in m15_fire_column m15_terzaghi_consolidation; do
+            dir="ci_m15/$name"
+            mkdir -p "$dir"
+            "$BIN" --check-deck "examples/$name.k" --json "$dir/check.json"
+            "$BIN" --deck "examples/$name.k" --threads 2 --sample-every 5 --json "$dir/result.json" \
+              --db-dir "$dir" --lsdyna-ascii-dir "$dir" --d3plot "$dir/d3plot" \
+              --pvd "$dir/states.pvd" --vtu "$dir/last.vtu"
+            # Restart after plastic flow begins in the column and during drainage in the soil.
+            "$BIN" --deck "examples/$name.k" --threads 2 --steps 185 --save-ckpt "$dir/state.bin"
+            "$BIN" --deck "examples/$name.k" --threads 2 --load-ckpt "$dir/state.bin" --vtu "$dir/resumed.vtu"
+          done
+          "$PY" - <<'PYTHON'
+          import csv, json, struct, xml.etree.ElementTree as ET
+          from pathlib import Path
+          fire = Path("ci_m15/m15_fire_column")
+          soil = Path("ci_m15/m15_terzaghi_consolidation")
+          for folder, field in [(fire, "temperature_k"), (soil, "pore_pressure_pa")]:
+              assert not json.loads((folder/"check.json").read_text())["unsupported_blockers"]
+              result = json.loads((folder/"result.json").read_text())
+              assert result["implicit_steps"] > 0 and (folder/"state.bin").read_bytes()[:8] == b"FHYSTR06"
+              frames = ET.parse(folder/"states.pvd").findall("Collection/DataSet")
+              last = (folder/"last.vtu").read_bytes()
+              assert len(frames) > 1 and (folder/frames[-1].get("file")).read_bytes() == last
+              assert (folder/"resumed.vtu").read_bytes() == last
+              assert field.encode() in last.split(b"</PointData>", 1)[0]
+              table = "thout.csv" if folder == fire else "poreout.csv"
+              with (folder/table).open(newline="") as stream:
+                  rows = list(csv.DictReader(stream))
+              peak = "max_" + field
+              assert float(rows[-1][peak]) == result[peak]
+              h = struct.unpack_from("<64i", (folder/"d3plot").read_bytes())
+              assert h[19] == int(folder == fire)
+              if folder == fire:
+                  assert result[peak] > 800 and float(rows[-1]["plastic_heat_j"]) > 0
+                  assert (folder/"thout").stat().st_size > 0
+                  # Read the IT=1 block independently at IU + 3 * NUMNP.
+                  data = (folder/"d3plot01").read_bytes()
+                  initial = struct.unpack_from(f"<{h[16]}f", data, 4*(1+h[18]+3*h[16]))
+                  assert all(abs(t-293.15) < 1e-3 for t in initial)
+              else:
+                  assert float(rows[1][peak]) > 98000 and 10000 < result[peak] < 12000
+                  assert 0.1 < float(rows[-1]["max_ru"]) < 0.12
+          PYTHON
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            for name in thermal_solver pore_fluid; do
+              printf '#include "multiphysics/%s.hpp"\n' "$name" | c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Isrc -x c++ -fsyntax-only -
+            done
+          fi
           for name in eos history_pool material_dispatch johnson_cook geotech hyperelastic foam composite brittle; do
             if [ "${{ runner.os }}" != "Windows" ]; then
               printf '#include "common/%s.hpp"\n' "$name" | c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Isrc -x c++ -fsyntax-only -
@@ -218,7 +266,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})

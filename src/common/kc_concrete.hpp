@@ -198,7 +198,8 @@ struct Trial {
 // pressure, damage and plastic dilation together, entirely in FP64.
 template<class T>
 FHY_HD inline void correct(const KCParams& k, KCState<T>& s, double* dev,
-                           double ev, EOS trial, T* stress, double dif=1.) {
+                           double ev, EOS trial, T* stress, double dif=1.,
+                           double* work=nullptr,double weight=0.) {
     const double q = sqrt(1.5*norm2(dev));
     const double c3 = q > 1.e-3 ? clamp_unit(13.5*determinant(dev)/(q*q*q)) : -1.;
     const double ct = cos(acos(c3)/3.);
@@ -227,6 +228,11 @@ FHY_HD inline void correct(const KCParams& k, KCState<T>& s, double* dev,
     s.eta_slope = T(damage(k,lam,stretch).slope);
     s.ev_p = T(double(s.ev_p)+(p-trial.p)/trial.Ku);
     s.ev_min = T(fmin(double(s.ev_min),ev-double(s.ev_p)));
+    if (work) {
+        const double shear=scale*(1.-scale)*norm2(dev)/(2.*k.shear(trial.Ku));
+        const double dilation=(p-trial.p)/trial.Ku;
+        *work+=weight*fmax(0.,shear-p*dilation);
+    }
     for (int i = 0; i < 6; ++i) stress[i] = T(scale*dev[i] - (i < 3 ? p : 0.));
 }
 

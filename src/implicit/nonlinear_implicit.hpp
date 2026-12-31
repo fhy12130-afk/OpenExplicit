@@ -1,6 +1,8 @@
 #pragma once
 #include "tangent_assembly.hpp"
 #include "pcg_solver.hpp"
+#include "biot_tangent.hpp"
+#include "multiphysics/thermal_solver.hpp"
 #include "io/runtime_control.hpp"
 #include <numeric>
 
@@ -29,7 +31,8 @@ struct Secants {
         history.push_back({std::move(step),std::move(change),1/sy,0});
         return true;
     }
-    Vector direction(ImplicitLinearSolver& solver,Vector r) {
+    template<class Solver>
+    Vector direction(Solver& solver,Vector r) {
         for (auto p=history.rbegin();p!=history.rend();++p) {
             p->alpha=p->rho*product(p->s,r);
             axpy(r,-p->alpha,p->y);
@@ -51,6 +54,8 @@ struct Equilibrium {
     bool nonlinear,dynamic;
     double alpha=0, a0=0, a1=0, damping=0;
     Vector imposed,previous_v,previous_a,predictor,previous_net,previous_load;
+    std::unique_ptr<PoreStep> pore;
+    std::vector<T> conducted;
     struct Trial {
         StructuralState<T> state;
         System a;
@@ -113,6 +118,11 @@ struct Equilibrium {
             }
         }
         d.update(w,s,t.increment,v);
+        if (pore) pore->update([&](int i){ return d.get(t.increment,i); },s.node_pore_pressure);
+        if (!conducted.empty()) {
+            s.node_temp=conducted;
+            std::fill(s.thermal_lag.begin(),s.thermal_lag.end(),T(0));
+        }
         t.a=assemble(d,w,old,s,t.increment,dt,a1,nonlinear,tangent,false,cfg.consistent_mass);
         t.net=t.a.external;
         axpy(t.net,-1,t.a.internal);
@@ -168,6 +178,18 @@ struct Equilibrium {
     }
 
     int solve(ThreadPool& pool,const ImplicitGpuOps* gpu) {
+        // Heat transport is independent of the displacement trial. Only the
+        // accepted trial contributes plastic heat or advances the histories.
+        std::unique_ptr<BiotTangent> biot;
+        if (w.model.multiphysics.thermal()) {
+            auto heated=old;
+            advance_thermal(w.model,heated,dt,time,gpu);
+            conducted=std::move(heated.node_temp);
+        }
+        if (w.model.multiphysics.pore) {
+            pore=std::make_unique<PoreStep>(w.model,old,dt,time,gpu);
+            biot=std::make_unique<BiotTangent>(*pore,d);
+        }
         Vector x(d.count);
         Trial current=evaluate(x,true);
         if (!d.count || norm(current.r)<=cfg.abstol) { commit(current); return 1; }
@@ -183,11 +205,12 @@ struct Equilibrium {
                 if (it) current=evaluate(x,true);
                 effective=d.matrix(current.a.k,current.a.kg,nonlinear && cfg.igs?1:0,
                                    current.a.mass,a0/(1+alpha)+damping*a1);
-                solver.factorize(effective,cfg.solver,false,d.rotational,gpu,&pool);
+                if (biot) biot->factorize(effective,cfg.solver,gpu,pool);
+                else solver.factorize(effective,cfg.solver,false,d.rotational,gpu,&pool);
                 secants.history.clear();
             }
-            Vector step=secants.direction(solver,current.r);
-            w.result.implicit_solver=solver.uses_pcg()?"pcg":"ldl";
+            Vector step=biot?secants.direction(*biot,current.r):secants.direction(solver,current.r);
+            w.result.implicit_solver=(biot?biot->uses_pcg():solver.uses_pcg())?"pcg":"ldl";
             for (double& v:step) v/=1+alpha;
             const double slope=product(step,current.r);
             if (!it) first_work=std::abs(slope);

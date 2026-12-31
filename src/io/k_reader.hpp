@@ -2,6 +2,7 @@
 
 #include "common/mixed_solid.hpp"
 #include "common/dynain_io.hpp"
+#include "multiphysics/config.hpp"
 #include "k_preprocessor.hpp"
 #include <algorithm>
 #include <array>
@@ -163,7 +164,7 @@ struct BeamRule {
     Card header, dims{};
     std::vector<Card> fibers;
 };
-struct Part { int section, mid, eosid, hg; DeckLocation source{}; };
+struct Part { int section, mid, eosid, hg; DeckLocation source{}; int tmid=0; };
 enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S03, S04, S05, S06, S07, S08,
                   JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap,
                   MooneyRivlin, Ogden, Crushable, LowDensity, Brittle, Composite };
@@ -239,6 +240,14 @@ class Reader {
     Table<CSCMParams> caps;
     Table<DynamicStrength> beam_strength;
     Table<TimeCurve> curves;
+    struct ThermalCards { Card data, properties; };
+    Table<ThermalCards> thermal;
+    Table<Card> expansion, degradation;
+    Card thermal_step{};
+    enum class Scalar { InitialTemp, Temperature, Constant, Variable, Convection, Radiation,
+                        InitialPore, Pressure };
+    struct ScalarCard { Scalar kind; bool set; Card data; };
+    std::vector<ScalarCard> scalar_cards;
     struct FaceCard { SurfaceLoad::Kind kind; bool set; Card data; };
     std::vector<FaceCard> face_cards;
     Table<std::vector<Card>> segment_sets;
@@ -1503,6 +1512,238 @@ class Reader {
         }
     }
 
+    void read_physics(const std::string& key) {
+        auto& p=model.multiphysics;
+        // Missing fields and explicit zero differ for FWORK and the principal
+        // permeabilities (zero in one direction means no flow).
+        if (key=="*CONTROL_SOLUTION") {
+            p.soln=integer(card(1)[0]);
+            if (p.soln<0 || p.soln>2) throw std::runtime_error("Expected SOLN=0, 1 or 2");
+        } else if (key=="*CONTROL_THERMAL_SOLVER") {
+            const bool missing=blank_column(line,6);
+            const auto a=card(7);
+            p.atype=integer(a[0]); p.ptype=integer(a[1]); p.solver=integer(a[2]);
+            if (a[3]) p.cgtol=a[3];
+            p.gpt=integer(a[4]); p.eqheat=scale(a[5]);
+            if (!missing && a.count>6) p.fwork=a[6];
+            if (p.solver<0 || p.solver>2 || p.gpt<0 || p.cgtol<=0 || p.eqheat<=0 ||
+                p.fwork<0 || p.fwork>1)
+                throw std::runtime_error("Invalid thermal solver, tolerance, EQHEAT or FWORK");
+        } else if (key=="*CONTROL_THERMAL_TIMESTEP") {
+            thermal_step=card();
+            const auto& a=thermal_step;
+            p.ts=integer(a[0]); p.tip=scale(a[1]); p.its=a[2]; p.tmin=a[3]; p.tmax=a[4];
+            p.dtemp=a[5]; p.tscp=a[6];
+            if ((p.ts!=0 && p.ts!=1) || p.tip<.5 || p.tip>1 || p.its<0 || p.tmin<0 ||
+                p.tmax<0 || (p.tmax && p.tmin>p.tmax) || p.dtemp<0 || p.tscp<0)
+                throw std::runtime_error("Invalid thermal time step or TIP outside [0.5,1]");
+        } else if (key=="*MAT_THERMAL_ISOTROPIC") {
+            const auto a=card(8,2), b=card(2,2);
+            if (a[0]<=0 || a[1]<=0 || b[0]<=0 || b[1]<0 ||
+                !thermal.emplace(integer(a[0]),ThermalCards{a,b}).second) {
+                where=a.source;
+                throw std::runtime_error("Invalid or duplicate thermal material (TMID, TRO, HC, TC)");
+            }
+        } else if (key=="*MAT_ADD_THERMAL_EXPANSION" || key=="*MAT_ADD_THERMAL_DEGRADATION") {
+            const auto a=card(7,2);
+            auto& table=key=="*MAT_ADD_THERMAL_EXPANSION" ? expansion : degradation;
+            if (!table.emplace(integer(a[0]),a).second)
+                throw std::runtime_error("Duplicate thermal property on part");
+        } else if (key=="*CONTROL_PORE_FLUID") {
+            const auto a=card(6);
+            p.pore=true; p.pore_atype=integer(a[0]); p.wtype=integer(a[1]);
+            if (a[2]) p.rho_w=a[2];
+            if (a[3]) p.k_w=a[3];
+            if (a[4]) p.grav=a[4];
+            p.sigv0=a[5];
+            if ((p.wtype!=0 && p.wtype!=1) || p.rho_w<=0 || p.k_w<=0 || p.grav<=0 || p.sigv0<0)
+                throw std::runtime_error("Invalid pore fluid parameters or WTYPE outside 0..1");
+        } else if (key=="*MAT_ADD_PERMEABILITY") {
+            const bool missing_y=blank_column(line,2), missing_z=blank_column(line,3);
+            const bool missing_biot=blank_column(line,5), missing_visc=blank_column(line,6);
+            const auto a=card(8,5);
+            Permeability law;
+            law.perm[0]=a[1];
+            law.perm[1]=missing_y ? a[1] : a[2];
+            law.perm[2]=missing_z ? a[1] : a[3];
+            law.porosity=a[4];
+            if (!missing_biot && a.count>5) law.biot=a[5];
+            if (!missing_visc && a.count>6) law.visc=a[6];
+            law.ks=a[7];
+            if (a[0]<=0 || a[1]<0 || a[2]<0 || a[3]<0 || law.porosity<=0 || law.porosity>=1 ||
+                law.biot<0 || law.biot>1 || law.visc<=0 || law.ks<0 ||
+                !p.permeability.emplace(integer(a[0]),law).second) {
+                where=a.source;
+                throw std::runtime_error("Invalid or duplicate permeability, porosity or Biot parameters");
+            }
+        } else {
+            const bool set=key.find("_SET")!=std::string::npos;
+            Scalar kind;
+            if (key=="*INITIAL_TEMPERATURE_NODE" || key=="*INITIAL_TEMPERATURE_SET")
+                kind=Scalar::InitialTemp;
+            else if (key=="*BOUNDARY_TEMPERATURE_NODE" || key=="*BOUNDARY_TEMPERATURE_SET")
+                kind=Scalar::Temperature;
+            else if (key=="*LOAD_THERMAL_CONSTANT_NODE") kind=Scalar::Constant;
+            else if (key=="*LOAD_THERMAL_VARIABLE_NODE") kind=Scalar::Variable;
+            else if (key=="*BOUNDARY_CONVECTION_SET") kind=Scalar::Convection;
+            else if (key=="*BOUNDARY_RADIATION_SET") kind=Scalar::Radiation;
+            else if (key=="*INITIAL_PORE_PRESSURE_SET") kind=Scalar::InitialPore;
+            else if (key=="*BOUNDARY_PORE_PRESSURE_SET") kind=Scalar::Pressure;
+            else return;
+            while (data()) scalar_cards.push_back({kind,set,card(6,2)});
+        }
+    }
+
+    // Resolve after all includes, parts, sets and curves are available. Keep
+    // external node indices until partition() has compacted the solid mesh.
+    void resolve_physics() {
+        auto& p=model.multiphysics;
+        if (!p.thermal() && !p.pore) return;
+        if (p.soln==1 && p.pore)
+            throw std::runtime_error("Pore fluid coupling requires structural DOFs (SOLN=0 or 2)");
+        if (p.thermal() && thermal_step[7]) {
+            where=thermal_step.source;
+            p.lcts=curve(thermal_step[7]);
+            for (auto point:p.lcts) if (point.value<=0)
+                throw std::runtime_error("LCTS requires positive time steps");
+        }
+        const auto value=[&](double id,double mult) -> TimeCurve {
+            if (!id) return {{0,mult}};
+            auto c=curve(id,scale(mult));
+            for (auto point:c) if (!std::isfinite(point.value))
+                throw std::runtime_error("Nonfinite scaled multiphysics curve");
+            return c;
+        };
+        std::vector<unsigned char> domain(nodes.size());
+        std::set<int> active;
+        for (const auto& e:solids) {
+            if (deleted_parts.count(e.pid) || deleted_solids.count(e.eid)) continue;
+            where=e.source;
+            const auto& part=lookup(parts,e.pid,"part");
+            if (materials.count(part.mid) && materials.at(part.mid).kind==Kind::Rigid) continue;
+            where=part.source;
+            const int tmid=part.tmid ? part.tmid : part.mid;
+            const bool hot=p.thermal() && (part.tmid || thermal.count(tmid));
+            if (active.insert(e.pid).second && hot) {
+                const auto& law=lookup(thermal,tmid,"thermal material");
+                auto& out=p.thermal_material[e.pid];
+                out.rho=law.data[1]; out.cp=law.properties[0]; out.k=law.properties[1];
+                where=law.data.source;
+                if (law.data[2] || law.data[3]) out.generation=value(law.data[2],law.data[3]);
+                for (int i=0;i<4;++i) out.t[i]=law.data[4+i];
+            }
+            const unsigned char mask=static_cast<unsigned char>((hot ? 1 : 0) |
+                                                               (p.permeability.count(e.pid) ? 2 : 0));
+            where=e.source;
+            for (int nid:e.n) if (nid) domain[lookup(node_ids,nid,"solid node")]|=mask;
+        }
+        if (p.thermal()) {
+            if (p.thermal_material.empty()) throw std::runtime_error("No thermally active solid part");
+            for (const auto& row:expansion) {
+                const auto& a=row.second;
+                where=a.source;
+                auto& mat=thermal_part(row.first);
+                mat.alpha[0]=value(a[1],a[2]);
+                for (int i=1;i<3;++i) {
+                    const int k=2*i+1;
+                    mat.alpha[i]=a[k] || a[k+1] ? value(a[k],a[k+1]) : mat.alpha[0];
+                }
+            }
+            for (const auto& row:degradation) {
+                const auto& a=row.second;
+                where=a.source;
+                auto& mat=thermal_part(row.first);
+                mat.modulus=curve(a[1]); mat.yield=a[2] ? curve(a[2]) : mat.modulus;
+                for (auto point:mat.modulus) if (point.value<=0)
+                    throw std::runtime_error("Thermal modulus factors must be positive");
+                for (auto point:mat.yield) if (point.value<0)
+                    throw std::runtime_error("Negative thermal strength factor");
+            }
+        }
+        if (p.pore) {
+            if (p.permeability.empty()) throw std::runtime_error("Missing *MAT_ADD_PERMEABILITY");
+            for (const auto& row:p.permeability) {
+                if (!active.count(row.first))
+                    throw std::runtime_error("Permeability requires an active solid part");
+                const double storage=pore_storage(p,row.second);
+                if (!(storage>0 && std::isfinite(storage)))
+                    throw std::runtime_error("Expected positive finite Biot storage");
+            }
+        }
+        for (const auto& row:scalar_cards) {
+            const auto& a=row.data;
+            where=a.source;
+            const int id=integer(a[0]);
+            const auto kind=row.kind;
+            const bool pore=kind==Scalar::InitialPore || kind==Scalar::Pressure;
+            if (pore ? !p.pore : !p.thermal()) continue;
+            const auto node=[&](int nid) {
+                const int i=lookup(node_ids,nid,"scalar node");
+                if (!(domain[i]&(pore ? 2 : 1)))
+                    throw std::runtime_error("Scalar load or boundary outside active solid domain");
+                return i;
+            };
+            if (kind==Scalar::Convection || kind==Scalar::Radiation) {
+                ThermalFace face;
+                face.radiation=kind==Scalar::Radiation;
+                const int k=face.radiation ? 2 : 1;
+                if (face.radiation) face.type=integer(a[1]);
+                face.coefficient=value(a[k],a[k+1]); face.ambient=value(a[k+2],a[k+3]);
+                for (auto pt:face.coefficient) if (pt.value<0 || (face.radiation && pt.value>1))
+                    throw std::runtime_error("Invalid convection coefficient or emissivity");
+                for (auto pt:face.ambient) if (pt.value<0)
+                    throw std::runtime_error("Expected absolute ambient temperature");
+                for (const auto& s:lookup(segment_sets,id,"thermal segment set")) {
+                    where=s.source;
+                    face.count=(!s[3] || s[3]==s[2]) ? 3 : 4;
+                    for (int i=0;i<face.count;++i) {
+                        const int n=node(integer(s[i]));
+                        if (std::find(face.node,face.node+i,n)!=face.node+i)
+                            throw std::runtime_error("Repeated thermal segment node");
+                        face.node[i]=n;
+                    }
+                    p.surfaces.push_back(face);
+                }
+                continue;
+            }
+            const bool pressure_curve=kind==Scalar::Pressure && a.count>=3;
+            const bool variable=kind==Scalar::Temperature || kind==Scalar::Variable || pressure_curve;
+            auto data=variable ? value(a[1],a[2]) : TimeCurve{{0,a[1]}};
+            int loc=0;
+            if (pore) {
+                // Optional HEAD=1 converts pressure head in metres to Pa.
+                const int head=integer(a[pressure_curve ? 3 : 2]);
+                if (head!=0 && head!=1) throw std::runtime_error("Expected HEAD=0 or 1");
+                if (head) for (auto& pt:data) pt.value*=p.rho_w*p.grav;
+            } else if (kind==Scalar::Temperature || kind==Scalar::InitialTemp) {
+                loc=integer(a[variable ? 3 : 2]);
+                for (auto pt:data) if (pt.value<0)
+                    throw std::runtime_error("Expected absolute nodal temperature");
+            }
+            auto& out=kind==Scalar::InitialTemp ? p.initial_temp : kind==Scalar::Temperature ?
+                p.temp_bc : kind==Scalar::InitialPore ? p.initial_pore :
+                kind==Scalar::Pressure ? p.pore_bc : p.heat;
+            if (row.set) {
+                for (int nid:lookup(node_sets,id,"scalar node set")) out.push_back({node(nid),data,loc});
+            } else out.push_back({node(id),std::move(data),loc});
+        }
+    }
+
+    ThermalMaterial& thermal_part(int pid) {
+        auto& table=model.multiphysics.thermal_material;
+        const auto it=table.find(pid);
+        if (it==table.end()) throw std::runtime_error("Expected thermally active part ID "+std::to_string(pid));
+        return it->second;
+    }
+
+    void compact_scalar_nodes() {
+        auto& p=model.multiphysics;
+        for (auto* rows:{&p.initial_temp,&p.temp_bc,&p.heat,&p.initial_pore,&p.pore_bc})
+            for (auto& item:*rows) item.node=nodes[item.node].solid;
+        for (auto& face:p.surfaces)
+            for (int j=0;j<face.count;++j) face.node[j]=nodes[face.node[j]].solid;
+    }
+
     void block(const std::string& key, DeckLocation header) {
         auto& cfg = model.cfg;
         if (key=="*TITLE") { require_data(); info.title = source.variables.expand(trim(line),true); }
@@ -1519,9 +1760,9 @@ class Reader {
         else if (key=="*INITIAL_STRESS_SHELL") read_shell_stress();
         else if (key=="*PART_COMPOSITE") read_stack();
         else if (key=="*PART") {
-            const auto a = card(5,3);
+            const auto a = card(8,3);
             if (!parts.emplace(integer(a[0]),Part{integer(a[1]),integer(a[2]),integer(a[3]),
-                                                   integer(a[4]),a.source}).second) {
+                                                   integer(a[4]),a.source,integer(a[7])}).second) {
                 where=a.source;
                 throw std::runtime_error("Duplicate part ID");
             }
@@ -1716,6 +1957,7 @@ class Reader {
             section_planes.push_back(card(7,7));
         } else if (key.find("*DATABASE_")==0) database_card(key);
         else if (key=="*INTERFACE_SPRINGBACK_LSDYNA") model.springback=true;
+        else read_physics(key);
     }
 
     // *PART normally has an implicit title card. Compact decks sometimes
@@ -1789,6 +2031,7 @@ class Reader {
         if (implicit.imflag<0 || implicit.imflag==2)
             implicit.switch_curve=curve(std::abs(double(implicit.imflag)));
         implicit.validate();
+        resolve_physics();
         // Resolve only after all includes and forward references are known.
         // Run these checks in --check-deck as well as in the solver.
         for (auto& item : soils) {
@@ -2259,17 +2502,27 @@ class Reader {
             where=e.source;
             const auto& part=lookup(parts,e.pid,"part");
             where=part.source;
-            const auto& mat=lookup(materials,part.mid,"material");
+            const bool thermal_only=model.multiphysics.soln==1 && !materials.count(part.mid);
+            const bool rigid=!thermal_only && lookup(materials,part.mid,"material").kind==Kind::Rigid;
             where=e.source;
             connectivity(e,part.section);
-            if (mat.kind==Kind::Rigid) {
+            if (rigid) {
                 rigid_pids.insert(e.pid);
                 rigid_solids.push_back(e);
                 continue;
             }
-            const auto inserted=material_index.emplace(std::array<int,3>{part.mid,part.hg,part.eosid},
+            const auto inserted=material_index.emplace(std::array<int,3>{thermal_only ? -e.pid : part.mid,
+                                                       part.hg,part.eosid},
                                                        int(model.solid_materials.size()));
-            if (inserted.second) model.solid_materials.push_back(solid_material(part));
+            if (inserted.second) {
+                if (thermal_only) {
+                    // The common mesh stores physical inertia even when no
+                    // constitutive law is needed by a SOLN=1 deck.
+                    auto law=model.cfg;
+                    law.rho=thermal_part(e.pid).rho;
+                    model.solid_materials.push_back(std::move(law));
+                } else model.solid_materials.push_back(solid_material(part));
+            }
             e.material=inserted.first->second;
             for (int a=0; a<solid_corners(e.form); ++a) nodes[e.n[a]].solid=0;
             solids[kept++]=e;
@@ -3412,6 +3665,7 @@ public:
             parse();
             const int rigid_pid = partition();
             mesh();
+            compact_scalar_nodes();
             make_beams();
             make_shells();
             make_discrete();

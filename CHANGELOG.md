@@ -2,6 +2,19 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.9.0] - 2027-01-01
+
+### Added
+
+- [M15 solid multiphysics](STRUCTURAL.md#m15-solid-multiphysics) adds transient heat conduction, convection, radiation, thermal strain, temperature-dependent material response and plastic heat generation.
+- Saturated solids use Biot effective stress, anisotropic Darcy flow and implicit fluid storage. Static consolidation includes pressure feedback in the mechanical tangent. Explicit steps account for the fast undrained wave in the CFL limit.
+- The [fire column](examples/m15_fire_column.k) and [consolidation column](examples/m15_terzaghi_consolidation.k) run through the CLI. [M15 verification](tests/test_m15_multiphysics.cpp) includes Fourier and Terzaghi series, thermal stress, plastic work, pushdown, modal response, a saturated impulse and restart checks.
+
+### Changed
+
+- Both backends reuse M12 sparse solvers. Coupled CUDA cycles exchange the fields needed for the scalar solves. Mechanical-only runs retain their device batching and allocate no scalar field buffers.
+- Structural v6 checkpoints carry an optional MPX1 block. VTU/PVD add nodal temperature and pressure. Native d3plot supports IT=1. GLSTAT sampling drives `thout.csv`, ASCII `thout` and `poreout.csv`.
+
 ## [1.7.0] - 2026-12-31
 
 ### Added

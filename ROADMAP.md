@@ -94,9 +94,15 @@
 - [x] 支持显式与 M12 隐式求解、结构检查点 v6、dynain 和原尺度输出。新增[支座循环剪切](examples/m14_lrb_rubber.k)与[层合板冲击](examples/m14_cfrp_impact.k)算例。
 - [x] AppleClang Release 18/18、M14 ASan/UBSan 与 Ubuntu `g++ 13.3 -Wall -Wextra -Wpedantic -Werror` 零告警通过，Windows MSVC 与 CUDA 12.1 由 CI 自动编译验证。[验证说明](STRUCTURAL.md#m14-history-and-verification)区分了有限体积模量与严格不可压解。
 
-## M15–M16 · v2.0 Kernel-First 路线
+## M15 · 热力耦合与饱和土固结（`v1.9.0`）
+
+- [x] 隐式热传导支持后向欧拉和 Crank–Nicolson，接入热膨胀、温度折减、塑性生热、对流与辐射。[受火钢柱](examples/m15_fire_column.k)在受热后压下、部分卸载并可计算残余模态。
+- [x] 土骨架按有效应力更新，内力计入孔压。显式冲击每步更新孔压，[隐式固结](examples/m15_terzaghi_consolidation.k)在平衡迭代中联立位移和孔压。
+- [x] 接入 CPU 与 CUDA、v6 检查点、VTU/PVD、d3plot 温度和两类时程。见[关键字和解析解对照](STRUCTURAL.md#m15-solid-multiphysics)。
+- [ ] 在具备 CUDA 设备的环境实测 M15 全套后端对照，补充独立求解器对照。
+
+## M16 · v2.0 Kernel-First 路线
 
 优先在 CLI 内核逐段打通广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
 
-- [ ] **M15 · `v1.9.0`** 热-力双向耦合（绝热温升 + 隐式向后欧拉热传导 + 热膨胀 + 温度折减 + `thout`）与饱和岩土孔压-有效应力耦合（Biot $u$-$p$）。
 - [ ] **M16 · `v2.0.0`** 动态 CUDA 插件拆分（`openexplicit_cuda.{dll,so}`，无 N 卡零崩溃退回 CPU）与 **OpenExplicit Desktop**（Tauri v2 类 LS-Run 跨平台软件，三端安装包自动发布）。

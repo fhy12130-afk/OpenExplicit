@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structural_checkpoint.hpp"
+#include "multiphysics/initial_fields.hpp"
 #include "dynain_io.hpp"
 #include "structural_steps.hpp"
 #include "rigid_setup.hpp"
@@ -63,6 +64,7 @@ struct Workspace {
     std::vector<int> bptr, bidx, shell_ptr, shell_idx, to_solid, to_beam;
     std::vector<ShellForces<T>> shell_force;
     std::vector<T> shell_part, point_mass;
+    std::vector<T> reference_temp;
     double discrete_dt=DBL_MAX;
     std::vector<T> solid_part, beam_part, solid_phys, beam_phys, inertia;
     std::vector<double> stable;
@@ -408,7 +410,8 @@ struct Workspace {
                 throw std::invalid_argument("Invalid solid element or material");
             if (!initial && !inactive) {
                 auto& v0 = s.solid_state[e].kc.V0;
-                if ((mat.kc || m.material(e).history_size() || mesh.form(e)==SolidForm::Tet4_NodalPressure ||
+                if ((m.multiphysics.pore || m.multiphysics.thermal() ||
+                     mat.kc || m.material(e).history_size() || mesh.form(e)==SolidForm::Tet4_NodalPressure ||
                      !m.initial_solid_data.empty())
                     && v0<=0) v0 = g.volume;
                 s.step.stable_dt = std::min(s.step.stable_dt,double(g.length)/mat.cp);
@@ -581,6 +584,7 @@ struct Workspace {
             }
         }
         setup_history(initial!=nullptr);
+        initialize_scalars(m,s,reference_temp,initial!=nullptr);
         applied.setup(m.applied,mesh,m.beam_x,m.shells,shell_ptr,shell_idx,x,materials,m.solid_material_id,m.rigid_bodies,
                       curves,s.blast_pulses,initial!=nullptr);
         pressure.setup(mesh,m.solid_material_id,s.solid_state,m.cfg.assembly==AssemblyMode::Atomic);

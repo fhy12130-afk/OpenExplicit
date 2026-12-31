@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.7.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.9.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DY
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.7.0）
+## 核心架构与已落地特性（v1.9.0）
 
 ```mermaid
 flowchart TD
@@ -36,10 +36,26 @@ flowchart TD
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>动态接续 · JSONL 与运行控制"]
     GPU --> Output
     Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
+    Core <--> Scalars["T · Biot u–p<br/>src/multiphysics"]
+    Scalars --> Implicit
     Implicit --> Output
     Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
+```
+
+### M15 热传导、热应力与饱和土固结
+
+[受火钢柱](examples/m15_fire_column.k)通过对流和辐射升温，再压下 10 mm 并部分卸载。CPU 双精度回归中，相同压下位移对应的反力从常温的 3.63 MN 降至受火后的 1.23 MN，卸载后一阶频率从 105.05 Hz 降至 44.74 Hz。[饱和土柱](examples/m15_terzaghi_consolidation.k)在 100 kPa 阶跃荷载下从顶面排水，沉降逐渐接近 20 mm。
+
+`SOLN=1` 单独求温度场，`SOLN=2` 启用热膨胀、材料温度折减和塑性生热。孔隙水可独立启用。下面的命令会输出 `thout.csv`、ASCII `thout`、带温度的 d3plot、`poreout.csv` 和带超孔压的 VTU 时序。详见[卡片、单位、验证与适用范围](STRUCTURAL.md#m15-solid-multiphysics)。
+
+```sh
+./build/openexplicit --check-deck examples/m15_fire_column.k
+./build/openexplicit --deck examples/m15_fire_column.k --db-dir out/fire --db-dt 10 \
+  --lsdyna-ascii-dir out/fire --d3plot out/fire/d3plot --post-modal 2 --eigout out/fire/eigout --d3eigv out/fire/d3eigv
+./build/openexplicit --deck examples/m15_terzaghi_consolidation.k --db-dir out/soil --db-dt 1 --pvd out/soil/soil.pvd
+ctest --test-dir build -R test_m15_multiphysics --output-on-failure
 ```
 
 ### M14 支座循环剪切与层合板冲击
@@ -114,7 +130,7 @@ M6 支持 MAT_024 钢材、MAT_159 混凝土、应变率效应、ConWep 爆炸�
 
 ### 1. 硬件普惠的双后端：多核 CPU 线程池 + 全驻留 CUDA GPU
 - **零依赖多线程 CPU（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池，单线程零同步开销，多线程下对 `Gather` 采用固定归约顺序，确保 **`1 / 2 / 4 / 8` 线程结果及跨线程断点续算 100% 逐比特全等**；对 `Atomic` 采用跨平台硬件无锁原子累加（通过 TSan / ASan / UBSan 严格并发检验）。
-- **全显存驻留 CUDA GPU（`--backend gpu`）**：显式时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。
+- **全显存驻留 CUDA GPU（`--backend gpu`）**：纯力学显式时间积分循环（节点推进、Hex8 实体、Hughes-Liu 钢筋梁、CBIS 动量投影、三维空间哈希接触、二维分桶刚板摩擦接触、截面力监测与动态 CFL 步长归约）100% 驻留显存，消除每步 `Host ↔ Device` 往返瓶颈，并默认嵌入 PTX 以保障新架构显卡 JIT 前向兼容。热力或孔压耦合时，每步同步场变量，PCG 可调用 CUDA 稀疏矩阵乘法。
 
 ### 2. 大坐标单精度零吃步（`X0 + u` 参考/增量分离）
 - 在米级结构（如柱顶 $y = 3.0\text{ m}$）的准静态推覆中，`FP32` 的 `1 ULP ≈ 0.238 μm` 会吞噬亚微米级单步位移增量（`~0.117 μm/step`）。OpenExplicit 将参考坐标 `X0` 与位移增量 `u` 严格分离，局部几何由 `(X0_j - X0_0) + (u_j - u_0)` 求取，步进时钟与边界插值全程保持 `FP64`，平移 `--y-offset 3.0` 后数万步 `FP32` 结果逐字节零偏差。
@@ -310,14 +326,14 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
 | `--d3plot PATH` | 空 | 原始网格与真实变形分卷，和 PVD 共用动画间隔 |
 | `--d3plot-prec sp\|dp`、`--d3plot-max-mb N` | `sp`、1024 | 四或八字节字长，按 MiB 分卷，单帧不拆分 |
-| `--binout PATH`、`--lsdyna-ascii-dir DIR` | 空 | LSDA 二进制库、八份 ASCII 时程与 `d3hsp`，与 CSV 共用各表采样间隔 |
+| `--binout PATH`、`--lsdyna-ascii-dir DIR` | 空 | LSDA 二进制库、结构 ASCII 时程、热分析 `thout` 与 `d3hsp`，与 CSV 共用各表采样间隔 |
 | `--save-restart-deck DIR` | 空 | 配合 `--deck` 导出中途状态与下一阶段输入卡 |
 | `--ipc-jsonl PATH`、`--control-file PATH` | 空 | 逐行推送状态（`-` 输出到 stderr），接受 `pause`、`resume`、`sw1`、`sw2`、`sw3` 和 `stop` |
 | `--vtu PATH.vtu` | 空 | 终态二进制 VTK XML，保留混合拓扑、刚体、外部单元号与侵蚀标记 |
 | `--pvd PATH.pvd` | 空 | 时间序列索引与同级 `PATH_frames/frame_00000.vtu` 等帧文件 |
 | `--plot-dt S` 或 `--plot-every N` | 卡片或采样间隔 | 按秒或步数指定动画间隔，覆盖 `*DATABASE_BINARY_D3PLOT` |
-| `--db-dir DIR` | 空 | 输出八张独立时程 CSV，使用各自的 `*DATABASE_*` 时间间隔 |
-| `--db-dt S` | 空 | 统一八张表的时间间隔，优先于显式 `--sample-every N` 和卡片 |
+| `--db-dir DIR` | 空 | 输出八张结构时程及启用的温度、孔压 CSV，使用各自的 `*DATABASE_*` 时间间隔 |
+| `--db-dt S` | 空 | 统一各表的时间间隔，优先于显式 `--sample-every N` 和卡片 |
 | `--vtk PATH.vtk` | 空 | 导出终态实体（`VTK_HEXAHEDRON`）与钢筋梁（`VTK_LINE`）非结构网格，严格固定 **`1×` 真实变形尺度** |
 | `--mesh s\|l\|custom` | `s` | 结构化直杆网格 `s` (`10×50×10`)、`l` (`50×250×50`) 或 `custom`（配合 `--nx --ny --nz`） |
 | `--prec fp32\|fp64` | `fp64` | 场变量精度（时间步进钟、位移边界插值与能量归约始终保持 `FP64`） |
@@ -376,10 +392,11 @@ OpenExplicit/
 │   │   ├── output_writer.hpp        # 直杆与耦合结构采样输出
 │   │   ├── vtu_writer.hpp           # 二进制 VTU 与 PVD 动画
 │   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度混合拓扑 VTK 非结构网格导出器
+│   ├── multiphysics/                # 实体热传导、塑性生热、Biot 孔压与排水
 │   ├── implicit/                    # 稀疏求解、切线装配、隐式积分、特征值与阶段切换
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
 │   └── gpu/                         # CUDA 显式求解器和隐式 PCG 稀疏矩阵运算
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 17 项 / CUDA 18 项)
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 19 项 / CUDA 20 项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -405,6 +422,7 @@ OpenExplicit/
 - [x] **M12 / v1.3.0** 增加隐式静动力、模态与屈曲分析、隐显式内存切换及损伤后频率对比。
 - [x] **M13 / v1.5.0** 增加 Johnson–Cook、三种独立 EOS、四种岩土材料及按需分配的扩展历史。
 - [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
+- [x] **M15 / v1.9.0** 支持实体热力双向耦合、饱和土有效应力、孔压消散与场变量续算。
 
 ---
 

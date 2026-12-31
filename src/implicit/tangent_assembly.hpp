@@ -2,6 +2,7 @@
 #include "dof_map.hpp"
 #include "geometry_error.hpp"
 #include "mixed_assembly.hpp"
+#include "multiphysics/thermal_solver.hpp"
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -31,11 +32,11 @@ double retention(const Material<T>& mat,const State<T>& h) {
 // along the trial relative stress. The returned relative stress is collinear.
 template<class T>
 void material_tangent(double (&c)[6][6],const Material<T>& mat,const State<T>& h,
-                      double dp,double rate,bool modal) {
+                      double dp,double rate,bool modal,double strength=1.) {
     const double g=mat.shear, bulk=mat.lambda+2*g/3;
     double scale=1, normal=0, eta[6]{};
     if (mat.model==MaterialModel::J2Plastic && (dp>0 || (modal && h.epsp>0))) {
-        const double factor=mat.dynamic.factor(mat.points,rate);
+        const double factor=strength*mat.dynamic.factor(mat.points,rate);
         double hardening=mat.H;
         if (mat.dynamic.tabulated()) {
             const auto* p=mat.flow_points();
@@ -130,7 +131,12 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
         }
         const auto g=solid_detail::tet(x);
         const auto& law=w.model.material(e);
-        const Material<double> mat(law);
+        Material<double> mat(law);
+        if (w.model.multiphysics.soln==2) {
+            const auto c=coupled_solid(w.model,s,s.node_temp,{},w.reference_temp,e);
+            mat.lambda*=c.modulus;
+            mat.shear*=c.modulus;
+        }
         const double volume=law.history_size() ? solid_detail::tet(current).volume : g.volume;
         if (!(volume>0)) throw InvalidGeometry();
         double k=mat.lambda+2*mat.shear/3;
@@ -212,6 +218,10 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
     HostPointers host;
     if (!w.pressure.tet.empty()) smooth_pressure(a,d,w,s,dx,dt,nonlinear,tangent);
     const auto pressure=w.pressure.view(host);
+    // Defer the heat source until all elements have sampled the same
+    // nodal temperatures. Rejected Newton trials discard their copy of s.
+    std::vector<double> work;
+    if (m.multiphysics.soln==2 && dt>0) work.resize(ne);
     if (tangent) a.k.reserve(std::size_t(ne)*576);
     for (int e=0;e<ne;++e) {
         const auto kind=mesh.form(e);
@@ -244,6 +254,11 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
         auto& cell=s.solid_state[e];
         auto* ip=nip?s.solid_ip_state.data()+w.ip_offset[e]:&cell;
         const auto* previous=nip?old.solid_ip_state.data()+w.ip_offset[e]:&old.solid_state[e];
+        CoupledSolid coupling{};
+        if (m.multiphysics.soln==2 || m.multiphysics.pore) {
+            coupling=coupled_solid(m,s,old.node_temp,old.thermal_lag,w.reference_temp,e);
+            prepare_coupled(coupling,mat,ext,cell,ip,nip,dt);
+        }
         const bool smooth=kind==SolidForm::Tet4_NodalPressure && !finite;
         if (dt>0) {
             const auto g=solid_geometry(kind,mid);
@@ -251,17 +266,21 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
             if (!(g.volume>0)) throw InvalidGeometry();
             // The midpoint spatial gradient gives the Hughes-Winget
             // incremental strain. Trial histories always start at n.
-            if (ext.law) {
+            if (ext.law || (mat.kc && coupling.thermal)) {
                 // The stress rate uses midpoint gradients, but a total
                 // volume law must see the end of the candidate increment.
                 Vec<T> current[8]{};
                 for (int i=1;i<n;++i)
                     current[i]=ref[i]+(s.solid_u[mesh.nodes[i*ne+e]]-s.solid_u[first]);
-                ext.volume_ratio=smooth ? std::exp(pr.y) : double(solid_geometry(kind,current).volume)/cell.kc.V0;
+                const double current_volume=solid_geometry(kind,current).volume;
+                ext.volume_ratio=smooth ? std::exp(pr.y) : current_volume/cell.kc.V0;
                 if (!(ext.volume_ratio>0)) throw InvalidGeometry();
+                if (mat.kc && coupling.thermal && !smooth)
+                    coupling.volume_factor*=current_volume/g.volume;
             }
             const double cp=advance_solid(kind,mid,vel,g,mat,dt,cell,scratch,nip?ip:nullptr,
                                          pr.x,pr.y,ref,s.step.time,ext);
+            if (!work.empty()) work[e]=coupling.work;
             if (mat.check_failure() && (cell.failed || (!nip &&
                 erosion_detail::fails(mat,cell,s.step.time,x,solid_geometry(kind,ref),n)))) {
                 erosion_detail::remove(cell); s.solid_alive[e]=0; continue;
@@ -291,6 +310,8 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                     if (mat.dynamic.rate_sensitive()) l[k]=l[k]+point.grad[i]*T(axis(rigid::fp64(vel[i]),k));
                 }
                 if (!tangent) continue;
+                // The reference-domain Biot load has no geometry derivative.
+                // Its pressure derivative is included in BiotTangent.
                 const V traction{sig[0]*grad.x+sig[3]*grad.y+sig[5]*grad.z,
                                  sig[3]*grad.x+sig[1]*grad.y+sig[4]*grad.z,
                                  sig[5]*grad.x+sig[4]*grad.y+sig[2]*grad.z};
@@ -308,10 +329,15 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                 const double k=branch.bulk(h[i]);
                 mat.lambda=T(std::max(k,1.e-12*double(mat.shear))-2.*mat.shear/3.);
             }
+            if (coupling.thermal && dt>0 && mat.dynamic.rate_sensitive()) {
+                l[0].x-=T(coupling.strain[0]/dt);
+                l[1].y-=T(coupling.strain[1]/dt);
+                l[2].z-=T(coupling.strain[2]/dt);
+            }
             if (finite)
                 finite_tangent(c,law,ext.h.ip(p),old.point(e,law.history_size()).ip(p),ip[p],dt);
             else material_tangent(c,mat,ip[p],double(ip[p].epsp-previous[p].epsp),
-                             mat.dynamic.rate_sensitive()?effective_rate(l[0],l[1],l[2]):0,modal);
+                             mat.dynamic.rate_sensitive()?effective_rate(l[0],l[1],l[2]):0,modal,coupling.yield);
             if (smooth) for (int i=0;i<3;++i) for (int j=0;j<3;++j)
                 c[i][j]-=mat.lambda+2*mat.shear/3.;
             for (int i=0;i<3*n;++i) {
@@ -341,6 +367,12 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                 }
             }
         }
+        if (coupling.pore!=0.) {
+            Vec<T> pf[8]{};
+            add_pore_force(kind,ref,coupling.pore,pf);
+            for (int i=0;i<n;++i) for (int j=0;j<3;++j)
+                f[3*i+j]+=axis(rigid::fp64(pf[i]),j);
+        }
         for (int i=0;i<n;++i) {
             if (!w.corner_force.empty()) w.corner_force[i*ne+e]={T(f[3*i]),T(f[3*i+1]),T(f[3*i+2])};
             for (int j=0;j<3;++j) a.internal[id[3*i+j]]+=f[3*i+j];
@@ -355,6 +387,7 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
             }
         }
     }
+    if (!work.empty()) deposit_plastic_heat(m,s,work);
 }
 
 template<class T>

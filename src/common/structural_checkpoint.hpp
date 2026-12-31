@@ -20,6 +20,47 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     add(checkpoint_detail::topology(m.solid));
     add(checkpoint_detail::setup(m.solid,m.cfg));
     add(m.cfg.material);
+    // The extension is opt-in. Inactive models retain their v6 fingerprint
+    // and record layout bit for bit, including the existing EXT1 histories.
+    const auto& mp=m.multiphysics;
+    if (mp.thermal() || mp.pore) {
+        add('U'); add(mp.soln); add(mp.pore); field(m.solid_part_id);
+        const auto nodes=[&](const std::vector<ScalarNode>& list) {
+            add(std::uint64_t(list.size()));
+            for (const auto& n:list) { add(n.node); field(n.value); add(n.loc); }
+        };
+        if (mp.thermal()) {
+            add(mp.atype); add(mp.ptype); add(mp.solver); add(mp.gpt); add(mp.ts);
+            add(mp.cgtol); add(mp.eqheat); add(mp.fwork); add(mp.tip); add(mp.its);
+            add(mp.tmin); add(mp.tmax); add(mp.dtemp); add(mp.tscp); field(mp.lcts);
+            add(std::uint64_t(mp.thermal_material.size()));
+            for (const auto& entry:mp.thermal_material) {
+                const auto& mat=entry.second;
+                add(entry.first); add(mat.rho); add(mat.cp); add(mat.k);
+                for (const auto& c:mat.alpha) field(c);
+                field(mat.modulus); field(mat.yield); field(mat.generation);
+                for (double t:mat.t) add(t);
+            }
+            nodes(mp.initial_temp); nodes(mp.temp_bc); nodes(mp.heat);
+            add(std::uint64_t(mp.surfaces.size()));
+            for (const auto& face:mp.surfaces) {
+                add(face.count); add(face.radiation); add(face.type);
+                for (int n:face.node) add(n);
+                field(face.coefficient); field(face.ambient);
+            }
+        }
+        if (mp.pore) {
+            add(mp.pore_atype); add(mp.wtype); add(mp.rho_w); add(mp.k_w); add(mp.grav); add(mp.sigv0);
+            add(std::uint64_t(mp.permeability.size()));
+            for (const auto& entry:mp.permeability) {
+                const auto& mat=entry.second;
+                add(entry.first);
+                for (double k:mat.perm) add(k);
+                add(mat.porosity); add(mat.biot); add(mat.visc); add(mat.ks);
+            }
+            nodes(mp.initial_pore); nodes(mp.pore_bc);
+        }
+    }
     for (const auto& entry:m.beam_jc) { add('j'); add(entry.first); add(entry.second); }
     for (const auto& entry:m.shell_jc) { add('J'); add(entry.first); add(entry.second); }
     for (const auto& entry:m.shell_rubber) { add('R'); add(entry.first); add(entry.second); }
@@ -246,6 +287,12 @@ void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
     const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
     s.blast_pulses.resize(pulse_count(m.applied));
     s.solid_u.resize(ns); s.solid_v.resize(ns); s.solid_force.resize(ns);
+    const auto& mp=m.multiphysics;
+    s.node_temp.resize(mp.thermal() ? ns : 0);
+    s.plastic_heat.resize(mp.soln==2 ? ns : 0);
+    s.thermal_lag.resize(mp.soln==2 ? ns : 0);
+    s.node_pore_pressure.resize(mp.pore ? ns : 0);
+    s.vertical_effective_reference.resize(mp.pore ? ns : 0);
     s.contact_force.resize(m.contact ? ns : 0);
     s.beam_rotation.resize(nb);
     s.beam_u.resize(nb); s.beam_v.resize(nb); s.beam_omega.resize(nb);
@@ -273,6 +320,18 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
         throw std::runtime_error("Incompatible extended history layout");
     for (T value:s.ext_history)
         if (!std::isfinite(value)) throw std::runtime_error("Invalid extended material history");
+    const auto check_scalar=[&](const auto& field,bool active) {
+        if (field.size()!=(active ? ns : 0))
+            throw std::runtime_error("Incompatible multiphysics checkpoint field size");
+        for (auto x:field)
+            if (!std::isfinite(x)) throw std::runtime_error("Nonfinite multiphysics checkpoint field");
+    };
+    const auto& mp=m.multiphysics;
+    check_scalar(s.node_temp,mp.thermal());
+    check_scalar(s.plastic_heat,mp.soln==2);
+    check_scalar(s.thermal_lag,mp.soln==2);
+    check_scalar(s.node_pore_pressure,mp.pore);
+    check_scalar(s.vertical_effective_reference,mp.pore);
     if (s.contact_resultants.size()!=m.contacts.size() ||
         s.rigid_contact.size()!=(m.contacts.empty()?0:m.rigid_bodies.size()) ||
         (m.contacts.empty() && !s.contact_springs.empty()) ||
@@ -369,6 +428,13 @@ void payload(S& s, IO io, int version=6) {
             if (tag!=0x31545845) throw std::runtime_error("Invalid v6 history extension");
             field(s.ext_history);
         }
+        if (!s.node_temp.empty() || !s.node_pore_pressure.empty()) {
+            std::uint32_t tag=0x3158504d; // MPX1
+            io(&tag,sizeof(tag));
+            if (tag!=0x3158504d) throw std::runtime_error("Invalid v6 multiphysics extension");
+            field(s.node_temp); field(s.plastic_heat); field(s.thermal_lag);
+            field(s.node_pore_pressure); field(s.vertical_effective_reference);
+        }
     }
 }
 
@@ -403,6 +469,7 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
     std::uint64_t header[3];
     read(magic,8); read(header,sizeof(header));
     if (header[0]<1 || header[0]>6 || (header[0]<5 && !m.contacts.empty()) || std::memcmp(magic,"FHYSTR0",7) ||
+        (header[0]<6 && (m.multiphysics.thermal() || m.multiphysics.pore)) ||
         magic[7]!='0'+int(header[0]) || header[1]!=sizeof(T) ||
         (header[0]==1 && (structural_detail::ip_count(m.solid) || !m.rigid_bodies.empty())) ||
         header[2]!=structural_detail::fingerprint(m,header[0]<3,header[0]<4))

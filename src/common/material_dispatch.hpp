@@ -4,6 +4,17 @@
 
 namespace fhy {
 
+// Scratch for one mechanical force evaluation. Interpolate prescribed
+// fields on the host and share the same quadrature update on CPU/CUDA.
+// No per-point thermal or pressure columns are added to State or Material.
+struct CoupledSolid {
+    double pore=0, undrained=0;
+    double temperature=0, strain[3]{}, volume_factor=1;
+    double modulus=1, yield=1, modulus_change=1, yield_change=1;
+    double work=0;
+    bool thermal=false;
+};
+
 // A point view is passed down the element stack. It never becomes part of
 // State, Material or any per-cell legacy record. Null law is the old path.
 template<class T>
@@ -12,7 +23,8 @@ struct SolidHistory {
     HistoryPoint<T> h{};
     double volume_ratio=0.;
     const double* deformation=nullptr;
-    FHY_HD SolidHistory ip(int p) const { return {law,h.ip(p),volume_ratio,nullptr}; }
+    CoupledSolid* thermal=nullptr;
+    FHY_HD SolidHistory ip(int p) const { return {law,h.ip(p),volume_ratio,nullptr,thermal}; }
 };
 
 namespace dispatch_detail {
@@ -108,7 +120,7 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
     const int slots=strength_slots(mat.model);
     const double g=mat.shear, rho=mat.rho;
     const double bulk=double(mat.lambda)+2.*g/3.;
-    const double j=ext.volume_ratio;
+    const double j=ext.volume_ratio*(ext.thermal ? ext.thermal->volume_factor : 1.);
     if (dt==0) {
         if (!coupled) return mat.cp;
         const auto b=eos.branch(rho,ext.h[slots+2],ext.h[slots+1]);
@@ -127,6 +139,7 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
 
     jc_detail::Return result{};
     if (mat.model==MaterialModel::JohnsonCook) {
+        if (ext.thermal) ext.h[2]=T(ext.thermal->temperature);
         double dev[6]{}, norm=0.;
         for (int i=0;i<6;++i) {
             dev[i]=double(rotated[i])+2*g*de[i]+(i<3 ? p0-2*g*tr/3. : 0.);
@@ -173,6 +186,19 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
         if (it==23) return 0.;
     }
     if (soil) {
+        if (ext.thermal) {
+            // Recover the plastic increment by subtracting elastic
+            // compliance from the strain in the corotated frame.
+            const double dp=pressure(s.stress)-p0;
+            double work=0.;
+            for (int i=0;i<6;++i) {
+                const double dev=double(s.stress[i])-rotated[i]+(i<3 ? dp : 0.);
+                const double trace_correction=coupled ? -tr/3. : dp/(3*bulk);
+                const double plastic=de[i]-dev/(2*g)+(i<3 ? trace_correction : 0.);
+                work+=(i<3 ? 1. : 2.)*s.stress[i]*plastic;
+            }
+            ext.thermal->work+=fmax(0.,work)*weight;
+        }
         for (int i=0;i<slots;++i) ext.h[i]=geo[i];
         s.epsp=geo[mat.model==MaterialModel::SoilFoam || mat.model==MaterialModel::GeologicCap ? 1 : 0];
     }
@@ -181,7 +207,8 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
         set_pressure(s.stress,p);
     }
     if (mat.model==MaterialModel::JohnsonCook) {
-        if (jc_detail::commit(law.jc,ext.h,rho,dt,result,pressure(s.stress))) s.failed=1;
+        if (ext.thermal) ext.thermal->work+=result.q*result.dp*weight;
+        if (jc_detail::commit(law.jc,ext.h,rho,dt,result,pressure(s.stress),!ext.thermal)) s.failed=1;
         s.epsp=ext.h[0];
     }
     return speed;

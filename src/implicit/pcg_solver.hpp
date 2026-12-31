@@ -203,12 +203,12 @@ public:
     // Return iterations. Check the true residual on convergence and restart
     // if cancellation has separated it from the recursive residual.
     int solve(const std::vector<double>& rhs,std::vector<double>& x,
-              double tolerance=1e-11,int max_iterations=0) const {
+              double tolerance=1e-11,int max_iterations=0,bool matrix_free=false) const {
         if (rhs.size()!=std::size_t(a_.n) || !(tolerance>0))
             throw std::invalid_argument("Invalid PCG solve parameters");
         if (&rhs==&x) {
             const auto b=rhs;
-            return solve(b,x,tolerance,max_iterations);
+            return solve(b,x,tolerance,max_iterations,matrix_free);
         }
         const int n=a_.n;
         if (max_iterations<=0) max_iterations=std::max(1000,std::min(n,20000));
@@ -234,7 +234,9 @@ public:
             }
             previous=rz;
             if (std::sqrt(inner(r,r))>tolerance*norm_b) continue;
-            a_.matvec(x,r,pool_);
+            // For a Schur operator a_ supplies only the preconditioner.
+            if (matrix_free) product(x,r);
+            else a_.matvec(x,r,pool_);
             double rounding=0;
             for (int i=0; i<n; ++i) {
                 r[i]=rhs[i]-r[i];

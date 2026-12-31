@@ -277,9 +277,9 @@ class BinoutWriter : private database_detail::Histories<T> {
         title.resize(80,' ');
         out.text("title",title);
         out.text("version","OpenExplicit");
-        out.text("revision","1.3.0     ");
-        out.text("date","12/31/2026");
-        out.text("build_id","OpenExplicit v1.3.0  ");
+        out.text("revision","1.9.0     ");
+        out.text("date","01/01/2027");
+        out.text("build_id","OpenExplicit v1.9.0  ");
         if (slot==0) {
             // R12 time-step controller enumeration, including reserved positions.
             out.text("element_types","node,solid,beam,shell,tshell,discrete,beam,sph,incpNS,CESEfl,"

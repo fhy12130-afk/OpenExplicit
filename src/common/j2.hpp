@@ -8,7 +8,8 @@ namespace fhy {
 // The trial Cauchy stress already contains the Jaumann and elastic increments.
 template<class T>
 FHY_HD inline void radial_return(T* stress, T* back, T& epsp, const Material<T>& m,
-                                 T h, T a, T b, T c, double rate=0.) {
+                                 T h, T a, T b, T c, double rate=0.,
+                                 double strength=1.,double* work=nullptr,double volume=0.) {
     if (h == 0) return; // A restart or initial assembly only reconstructs forces.
     const T xx = back[0], yy = back[1], zz = back[2];
     const T xy = back[3], yz = back[4], zx = back[5];
@@ -22,7 +23,7 @@ FHY_HD inline void radial_return(T* stress, T* back, T& epsp, const Material<T>&
 
     // Store the reference backstress. Scale the translated surface and
     // its radius together so a rate change does not accumulate in history.
-    const T factor = T(m.dynamic.factor(m.points,rate));
+    const T factor = T(strength*m.dynamic.factor(m.points,rate));
     const T mean = (stress[0] + stress[1] + stress[2])/T(3);
     T eta[6];
     for (int i = 0; i < 6; ++i)
@@ -43,6 +44,14 @@ FHY_HD inline void radial_return(T* stress, T* back, T& epsp, const Material<T>&
         }
         project_back(back);
         epsp += dp;
+        if (work) {
+            // Associated flow dEp = (3/2) dp eta / q. Contract with the
+            // returned stress, including translation of a kinematic surface.
+            double power=0.;
+            for (int i=0;i<6;++i)
+                power+=(i<3 ? 1. : 2.)*(double(stress[i])-(i<3 ? mean : 0.))*eta[i];
+            *work+=volume*1.5*dp*fmax(0.,power)/eq;
+        }
     }
 }
 

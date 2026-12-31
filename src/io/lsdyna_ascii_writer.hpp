@@ -2,6 +2,7 @@
 
 #include "lsdyna_database.hpp"
 #include <cstdint>
+#include <memory>
 
 namespace fhy {
 
@@ -11,6 +12,7 @@ template<class T>
 class LsdynaAsciiWriter : private database_detail::Histories<T> {
     using History=database_detail::History;
     std::array<std::ofstream,9> files;
+    std::unique_ptr<std::ofstream> thout;
     std::array<bool,8> started{};
     Step last{};
 
@@ -222,13 +224,20 @@ public:
         std::filesystem::create_directories(dir);
         std::string title=model.title.empty() ? "OpenExplicit" : model.title;
         title.resize(72,' ');
-        for (std::size_t i=0;i<files.size();++i) {
-            auto& out=files[i];
+        const auto open=[&](std::ofstream& out,const char* name) {
             out.exceptions(std::ios::badbit|std::ios::failbit);
             out.imbue(std::locale::classic());
-            out.open(dir/(i==8 ? "d3hsp" : database_detail::branches[i]));
-            out << ' ' << title << "\n                         OpenExplicit v1.3.0    LS-DYNA ASCII\n"
+            out.open(dir/name);
+            out << ' ' << title << "\n                         OpenExplicit v1.9.0    LS-DYNA ASCII\n"
                 << std::scientific << std::uppercase << std::setprecision(5);
+        };
+        for (std::size_t i=0;i<files.size();++i)
+            open(files[i],i==8 ? "d3hsp" : database_detail::branches[i]);
+        if (model.multiphysics.thermal()) {
+            thout=std::make_unique<std::ofstream>();
+            open(*thout,"thout");
+            *thout << "\n cycle  time_s  min_temperature_k  max_temperature_k  mean_temperature_k"
+                      "  thermal_energy_j  plastic_heat_j\n";
         }
         files[8] << "\n deformable solids  = " << model.solid.element_count()
                  << "\n beams              = " << model.beams.size()
@@ -240,11 +249,19 @@ public:
     void append(const StructuralState<T>& s,const std::vector<SectionForce>& sections,
                 unsigned mask=OutputSchedule::databases) {
         this->sample(s,sections,mask,[&](int slot,const History& h) { write(slot,h,s.step); });
+        if (thout && (mask&OutputSchedule::glstat)) {
+            const database_detail::ThermalHistory h(this->m,s);
+            const auto& t=h.temperature;
+            *thout << std::setw(8) << std::int64_t(s.step.step) << ' ' << s.step.time << ' '
+                   << t.low << ' ' << t.high << ' ' << t.mean() << ' '
+                   << h.energy << ' ' << h.plastic_heat << '\n';
+        }
         last=s.step;
     }
 
     void close() {
         if (!files[8].is_open()) return;
+        if (thout) thout->close();
         for (int i=0;i<8;++i) files[i].close();
         files[8] << " Problem time       = " << last.time << "\n Problem cycle      = "
                  << std::int64_t(last.step) << "\n\n N o r m a l    t e r m i n a t i o n\n";

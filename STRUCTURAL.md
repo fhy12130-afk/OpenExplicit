@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.7.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v1.9.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -43,7 +43,7 @@ Use commas to preserve empty columns or supply fixed-width fields. Most numeric 
 | `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
 | `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
 | `*PART_COMPOSITE` | Optional title, `PID,ELFORM,SHRF,0,0,HGID` then 1–16 centered shell plies. See [ply cards](#ply-cards-and-failure). |
-| `*PART` | Optional heading followed by `PID,SECID,MID,EOSID,HGID`. Supply section and material definitions for active parts. |
+| `*PART` | Optional heading followed by `PID,SECID,MID,EOSID,HGID,,,TMID`. Supply section and material definitions for active parts. See [M15](#m15-solid-multiphysics) for thermal-only parts. |
 | `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
 | `*SET_SEGMENT`, `*SET_SEGMENT_LIST` | SID, then one ordered face per line. Use three or four NIDs, repeating N3 or omitting N4 for a triangle. Two NIDs can select a tied slave edge. |
 | `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, `*DELETE_ELEMENT_BEAM`, `*DELETE_ELEMENT_SHELL` | Direct PID or EID lists. Normal input removes matching records before assembly. Springback element deletions preserve inactive topology. M11 dynamic packages use set IDs in version 2 dynain. Older direct EID histories remain readable. |
@@ -187,6 +187,72 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 
 For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
 
+## M15 solid multiphysics
+
+The [thermal](src/multiphysics/thermal_solver.hpp) and [pore-fluid](src/multiphysics/pore_fluid.hpp) engines operate on deformable Hex8, Tet4 and Wedge6 solids. The equations use the reference mesh, SI units and absolute temperatures in K. Shared solid nodes carry a single scalar value. Shells, beams and rigid bodies may participate mechanically but have no independent scalar equations. Each scalar field is active only on parts with its own property card. Unspecified exterior fluxes are zero.
+
+### Thermal cards
+
+Use the following OpenExplicit card layouts. A zero curve ID selects a constant given by its multiplier. For a nonzero curve ID the multiplier scales the ordinates, with a blank or zero multiplier interpreted as one. Time curves use seconds. Temperature-property curves use K as their abscissa.
+
+| Keyword | Fields and behavior |
+|---|---|
+| `*CONTROL_SOLUTION` | `SOLN` selects structural (0, default), thermal-only (1) or coupled (2). Thermal-only steps bypass structural equilibrium and CFL control. |
+| `*CONTROL_THERMAL_SOLVER` | `ATYPE,PTYPE,SOLVER,CGTOL,GPT,EQHEAT,FWORK`. SOLVER 0 selects automatically, 1 uses sparse LDLᵀ, 2 uses PCG. The default relative tolerance is 1e−10. One thermal energy unit corresponds to EQHEAT mechanical work units (default 1). FWORK defaults to 0.9 and accepts an explicit zero. |
+| `*CONTROL_THERMAL_TIMESTEP` | `TS,TIP,ITS,TMIN,TMAX,DTEMP,TSCP,LCTS`. TIP is θ, from 0.5 to 1 (default 1). A positive time-step curve LCTS overrides ITS. A positive TSCP scales the proposal before the TMIN and TMAX bounds. TS=1 allows cutbacks for changes above DTEMP at free nodes. With no ITS or LCTS the interval defaults to the mechanical step or to the requested time interval in thermal-only mode. Scalar steps clip to the enclosing step. |
+| `*MAT_THERMAL_ISOTROPIC` | `TMID,TRO,TGRLC,TGMULT,T1,T2,T3,T4` / `HC,TC`. Supply density in kg/m³, specific heat in J/(kg K) and conductivity in W/(m K). Optional TGRLC and TGMULT prescribe generation in W/m³. Set field 8 of `*PART` to TMID or match TMID to MID. SOLN=1 permits omission of the mechanical material. |
+| `*MAT_ADD_THERMAL_EXPANSION` | `PID,LCID,MULT,LCIDY,MULTY,LCIDZ,MULTZ`. Expansion in K⁻¹ may be constant or piecewise linear in temperature. Missing Y and Z pairs inherit the first coefficient. Directions are global. |
+| `*MAT_ADD_THERMAL_DEGRADATION` | OpenExplicit extension `PID,LCID_E,LCID_Y`. Positive elastic and nonnegative strength factors multiply the reference properties. Omit LCID_Y to reuse LCID_E. The [steel example](examples/m15_fire_column.k) provides illustrative reduction curves. |
+| `*INITIAL_TEMPERATURE_NODE`, `*INITIAL_TEMPERATURE_SET` | `NID or NSID,TEMP,LOC`. Defaults to 293.15 K or the Johnson–Cook reference temperature. Initial temperatures define the stress-free thermal reference. |
+| `*BOUNDARY_TEMPERATURE_NODE`, `*BOUNDARY_TEMPERATURE_SET` | `NID or NSID,LCID,CMULT,LOC`. An initial jump from the supplied initial value acts during the first step. |
+| `*BOUNDARY_CONVECTION_SET` | `SSID,HLCID,HMULT,TLCID,TMULT` supplies the film coefficient in W/(m² K) and ambient temperature. |
+| `*BOUNDARY_RADIATION_SET` | `SSID,TYPE,FLCID,FMULT,TLCID,TMULT` supplies effective emissivity (0–1) and radiative surroundings temperature. |
+| `*LOAD_THERMAL_CONSTANT_NODE`, `*LOAD_THERMAL_VARIABLE_NODE` | `NID,power` or `NID,LCID,scale`. Positive power adds heat in W. |
+
+The implementation solves transient conduction with constant HC and TC. ATYPE, PTYPE, GPT, T1–T4, LOC and radiation TYPE are retained as card metadata. They do not select other formulations, through-thickness layers or enclosure view factors.
+
+### Heat balance and mechanical coupling
+
+[Scalar integration](src/multiphysics/scalar_fem.hpp) uses eight Gauss points for a hex, a triangle rule times two axial points for a wedge and the constant gradient for a tet. Row-sum lumping gives $C_i=\int N_i\rho c_p\,dV$. The θ method solves for the increment with $C/\Delta t+\theta K$ and the residual of the previous field. θ=1 gives backward Euler and θ=0.5 gives Crank–Nicolson. The boundary integral uses $h(T-T_a)$ and $\epsilon\sigma(T^4-T_a^4)$ with $\sigma=5.670374419\times10^{-8}$ W/(m² K⁴). Newton iterations use the radiation tangent $4\epsilon\sigma T^3$ at each surface quadrature point.
+
+The [solid update](src/common/coupled_solid.hpp) interpolates the cell-mean temperature and subtracts $\int_{T_n}^{T_{n+1}}\alpha_i(T)\,dT$ from each normal strain increment. The rate-based elastic, J2, K&C and CSCM updates use the reduced elastic properties and the applicable strength factors. The residual modal tangent uses the same temperature field. MAT_015 samples the nodal field for its homologous temperature and disables its separate adiabatic update. The finite-strain rubber, foam and brittle laws have no calibrated thermal expansion or strength model in this release.
+
+After conduction and the stress return, each thermal solid distributes its accepted plastic work times FWORK/EQHEAT by nodal volume weights. A prescribed-temperature node exchanges its share with the thermostat. The next mechanical increment includes the temperature rise from this split source. Rejected Newton trials leave the committed thermal field and heat tally unchanged. Physical density controls heat capacity even with mechanical mass scaling.
+
+### Saturated solids and drainage
+
+| Keyword | Fields and behavior |
+|---|---|
+| `*CONTROL_PORE_FLUID` | `ATYPE,WTYPE,RHO_W,K_W,GRAV,SIGV0` activates pore pressure for SOLN 0 or 2. Defaults are 1000 kg/m³, 2.2 GPa and 9.81 m/s². ATYPE is metadata. Optional positive SIGV0 gives the reference vertical effective stress in Pa for diagnostics. |
+| `*MAT_ADD_PERMEABILITY` | `PID,PERM_X,PERM_Y,PERM_Z,POROSITY,BIOT_ALPHA,VISC,KS`. WTYPE=0 uses hydraulic conductivity in m/s divided by water unit weight. WTYPE=1 uses intrinsic permeability in m² divided by viscosity (default 0.001 Pa s). Missing Y/Z use X. Explicit zeros block flow. BIOT_ALPHA defaults to 1. The optional last field is grain bulk modulus in Pa, zero for rigid grains. |
+| `*INITIAL_PORE_PRESSURE_SET` | `NSID,P,HEAD`. The default excess pressure is zero. HEAD=1 converts metres of pressure head to Pa using water unit weight. |
+| `*BOUNDARY_PORE_PRESSURE_SET` | `NSID,P` or `NSID,LCID,CMULT,HEAD`. Use `NSID,0` for drainage. Unspecified boundaries are impermeable. |
+
+The skeleton stores effective Cauchy stress with tension positive. Soil yielding (MAT_005/173/193/025) uses that stress. The internal force includes the pressure load corresponding to $\sigma=\sigma'-\alpha_B p I$. The small-strain Biot projection uses cell-average pressure and the matching volumetric gradient. This field is independent of the ELFORM 13 volumetric projection. The lumped storage integrates $S_s=n/K_w+(\alpha_B-n)/K_s$ and must be positive.
+
+The backward-Euler step solves $(S+\Delta t H)p_{n+1}=S p_n-G\Delta u$, with Darcy matrix $H$ and coupling $G$ from the reference volume. Explicit cycles use the drift increment and include $\alpha_B^2/S_s$ in the undrained longitudinal stiffness for the wave-speed bound. In implicit equilibrium each trial satisfies fluid balance. The [coupled tangent](src/implicit/biot_tangent.hpp) uses a symmetric augmented LDLᵀ solve or applies $K+G^T(S+\Delta t H)^{-1}G$ in PCG. The pressure equation models excess pressure, with no water inertia, cavitation or unsaturated flow. Very low permeability and nearly incompressible grains warrant time-step and mesh refinement checks for oscillatory pressure.
+
+### Execution, output and verification
+
+Mechanical-only runs retain their device view and allocate zero nodal scalar buffer bytes. Empty host containers still occupy descriptor space. In a CUDA coupled cycle the host assembles scalar systems from the active elements and the drift velocities, transfers interpolated fields for the CUDA stress update, and gathers plastic work. PCG can use CUDA matrix products. Direct factorization and nonlinear control run on the CPU.
+
+* VTU/PVD point arrays are `temperature_k` and `pore_pressure_pa`. Thermal d3plot writes IT=1 with nodal temperatures between coordinates and velocities. Coordinates use physical displacement at 1×. Cell stress output remains the skeleton stress.
+* `--db-dir` adds `thout.csv` and/or `poreout.csv` on the GLSTAT schedule. `--lsdyna-ascii-dir` adds `thout`. Temperature statistics include $\sum_i C_i T_i$ and cumulative plastic heat. Pore statistics include the minimum current-to-initial effective stress ratio, maximum $r_u=p/\sigma'_{v0}$ and a flag for $r_u\ge1$. The default denominator is the initial compressive Z stress projected by tributary volume. Without a positive reference, ratio and indicator columns are blank. The flag alone does not establish liquefaction.
+* Use `--save-ckpt` and `--load-ckpt` for exact continuation. The optional v6 MPX1 record preserves nodal fields, accumulated heat, pending thermal strain input and reference stresses. A dry v6 record retains its earlier layout. The mechanical dynain format does not transfer these additional fields.
+
+Run `ctest --test-dir build -R test_m15_multiphysics -V`. The [suite](tests/test_m15_multiphysics.cpp) registers alongside the previous tests for a total of 19 CPU tests or 20 including CUDA smoke. CPU FP64 checks include the following.
+
+| Case | Check |
+|---|---|
+| Unit slab with a sine initial condition | Maximum error relative to the decaying amplitude was 0.3221% for backward Euler and 0.0791% for Crank–Nicolson. The step/Robin case uses the roots of $\lambda\cos\lambda+2\sin\lambda=0$. |
+| 200 K temperature rise | Free axial extension and zero stress, or clamped stress $-E\alpha\Delta T$, under both implicit static and damped explicit loading. |
+| Insulated two-cell bar | MAT_015 and MAT_024 plastic work, nodal heating, subsequent diffusion, thermal softening and total heat balance. |
+| [Steel column](examples/m15_fire_column.k) | ISO-834-style heating followed by 10 mm compression and partial unloading. Hot and ambient reactions at that displacement are 1.23 and 3.63 MN. Residual first frequencies are 44.74 and 105.05 Hz. The comparison isolates material degradation by omitting expansion. |
+| [Terzaghi column](examples/m15_terzaghi_consolidation.k) | $H=2$ m, 100 kPa surcharge, drained top and sealed base. The test adjusts conductivity for finite water compressibility to give $c_v=0.01$ m²/s. It compares base pressure and integrated consolidation at $T_v=0.05,0.2,0.5,1$ against the series measured from the drained surface. The final settlement approaches 20 mm. |
+| Oblique impulse | Drained and sealed MAT_173 columns compared with dry material under the same load. Checks include pressure buildup, effective confinement, plastic strain and subsequent drainage. |
+
+The tests also check both checkpoint precisions, M11 d3plot readback and conditional CUDA comparisons. The engineering examples are numerical regressions without a claim of experimental calibration.
+
 ## M14 finite strain and layered shells
 
 Use the structural solver and consistent units. The direct-input subset below follows the card layouts in the [LS-DYNA material manual](https://lsdyna.ansys.com/wp-content/uploads/2025/04/LS-DYNA_Manual_Vol_II_R16.pdf) and [PART_COMPOSITE reference](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R13.pdf#page=3227). The equations, history fields and extensions here define OpenExplicit behavior. Leave EOSID zero for these materials.
@@ -243,7 +309,7 @@ These field counts are per point in [HistoryPool](src/common/history_pool.hpp). 
 
 Use `cfg.extended().rubber`, `.foam` or `.brittle` for solids and `model.shell_rubber` or `model.laminates` for shells. Access a ply with `shell_point(model,state,e,k)` for all 16 possible layers. Checkpoint v6 carries the history in EXT1. OpenExplicit dynain stores the above point fields with the solid stress or after five shell backstress fields. The original solid reference volume and the laminate reference time step use OpenExplicit comments. These ASCII conventions support stage transfer between OpenExplicit runs. Use binary checkpoints for exact continuation. VTU uses physical coordinates at 1×. The scalar channel reports compaction for MAT_063, worst tensile stiffness loss per point for MAT_096 and a failed-ply indicator for laminates. The d3plot shell record includes layer stresses and integrated resultants. Full point history is available in checkpoints and dynain.
 
-Run `ctest --test-dir build -R test_m14_hyper_foam_composite -V`. The [suite](tests/test_m14_hyper_foam_composite.cpp) covers both precisions and conditionally compares CUDA when a device is available. The full project registers 18 CPU tests and 19 with CUDA.
+Run `ctest --test-dir build -R test_m14_hyper_foam_composite -V`. The [suite](tests/test_m14_hyper_foam_composite.cpp) covers both precisions and conditionally compares CUDA when a device is available. At v1.7.0 the project registered 18 CPU tests and 19 with CUDA.
 
 * The rubber sweep checks $\lambda=0.6$ to 2.0. At prescribed $J=1$ the pressure-independent axial traction $\sigma_{11}-\sigma_{22}$ equals the incompressible uniaxial solution $s(\lambda)$. With free sides, $3KJ(J-1)=s(\lambda/J^{1/3})$ and $\sigma_{11}=s(\lambda/J^{1/3})/J$. The explicit patch prescribes the analytically computed transverse stretch and checks both transverse tractions. The implicit patch solves for that stretch with free transverse degrees of freedom. At PR=0.495 and stretch 2 the finite-K predictions for the test cards are 2.8773 and 4.7737 MPa versus 2.9750 and 4.9371 MPa in the strictly incompressible limit. The differences of 3.28% and 3.31% exceed 1.5%. The free-side test also checks the 1.5% incompressible tolerance at PR=0.4995.
 * The [bearing](examples/m14_lrb_rubber.k) has two 25 mm rubber layers, a 4 mm steel shim and a 40 mm square MAT_024 lead core. The cap shortens the bearing by 0.1 mm, holds the shortening and cycles through ±10 mm. Both faces of the shim follow half the cap displacement horizontally. The measured generalized reaction includes half of both guide reactions. On AppleClang CPU, implicit and explicit work were approximately 371.58 and 371.65 J and secant stiffness was 1.710 MN/m. Full integration eliminates hourglass modes. The dissipation comes from the lead core. Rubber alone is conservative.
@@ -276,7 +342,7 @@ The [return mapping](src/common/johnson_cook.hpp) uses a bracketed Newton solve 
 
 $$Y=[A+B(\bar\varepsilon_p+d)^n](1+Cr)[1-(T^*)^m].$$
 
-M=0 disables thermal softening. The solve uses the committed temperature. For CP>0 the accepted update adds $0.9qd/(\rho C_p)$ to the temperature once. Any nonzero D coefficient enables fracture. With $\eta=\mathrm{clamp}(-p/\max(q,1\,\mathrm{Pa}),-1.5,3)$, the accumulated damage increment uses the updated temperature,
+M=0 disables thermal softening. Outside the [coupled thermal domain](#m15-solid-multiphysics) the solve uses the committed temperature. For CP>0 in this adiabatic mode the accepted update adds $0.9qd/(\rho C_p)$ to the temperature once. Any nonzero D coefficient enables fracture. With $\eta=\mathrm{clamp}(-p/\max(q,1\,\mathrm{Pa}),-1.5,3)$, the accumulated damage increment uses the updated temperature,
 
 $$\Delta D=\frac{d}{\max(\mathrm{EFMIN},(D_1+D_2\exp(D_3\eta))(1+D_4r)(1+D_5T^*))}.$$
 

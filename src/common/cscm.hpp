@@ -369,7 +369,8 @@ FHY_HD inline void soften(const CSCMParams& p, CSCMState<T>& h, const double* st
 
 template<class T>
 FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
-                                T& epsp, T volume, double dt, Vec<T> x, Vec<T> y, Vec<T> z) {
+                                T& epsp, T volume, double dt, Vec<T> x, Vec<T> y, Vec<T> z,
+                                double* work=nullptr,double weight=0.) {
     using namespace cscm_detail;
     if (h.V0==0) {
         h.V0=volume;
@@ -401,6 +402,7 @@ FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
     const double max_inc=p.incre>0 ? p.incre : (p.alpha-p.lambda)/(4*p.G);
     const int n=int(fmin(256.,fmax(1.,ceil(dt*sqrt(kc_detail::norm2(d))/max_inc))));
     const double step=dt/n;
+    double dissipation=0.;
     const T initial_dt=h.dt, initial_dc=h.dc;
     for (int k=0; k<n; ++k) {
         double dev[6];
@@ -456,6 +458,18 @@ FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
                     ep[j]+=shift;
                 }
             }
+            if (work) {
+                // Recover the plastic strain correction via C^-1 in
+                // each return subincrement, before updating vp in place.
+                const double dm=gamma*(trace(vp)-trace(ep))/3.;
+                double dw=0.;
+                for (int j=0;j<6;++j) {
+                    const double delta=gamma*(vp[j]-ep[j]);
+                    const double plastic=(delta-(j<3 ? dm : 0.))/(2*p.G)+(j<3 ? dm/(3*p.K) : 0.);
+                    dw+=(j<3 ? 1. : 2.)*(vp[j]-delta)*plastic;
+                }
+                dissipation+=fmax(0.,dw);
+            }
             for (int j=0; j<6; ++j) vp[j]+=gamma*(ep[j]-vp[j]);
             // Compaction alone cannot initiate fracture.
             if (r.I<0 || (de<=0 && r.q>0)) soften(p,h,strain,ep,r,p.young()*rate*eta);
@@ -472,6 +486,7 @@ FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
     const bool closed=trace(vp)<0 && (p.recov<10 || trace(strain)<0);
     const double recover=p.recov>=10 ? p.recov-10 : p.recov;
     h.damage=T(fmax(double(h.dc),double(h.dt)*(closed ? recover : 1.)));
+    if (work) *work+=weight*(1.-h.damage)*dissipation;
     for (int j=0; j<6; ++j) {
         h.vp[j]=T(vp[j]);
         h.strain[j]=T(strain[j]);

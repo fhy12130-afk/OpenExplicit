@@ -1,6 +1,7 @@
 #pragma once
 
 #include "beam_hl.hpp"
+#include "multiphysics/config.hpp"
 #include "unified_state.hpp"
 #include "implicit/eigen_mode.hpp"
 #include "discrete.hpp"
@@ -74,6 +75,7 @@ template<class T>
 struct StructuralModel {
     SolverConfig cfg{};
     ImplicitConfig implicit{};
+    MultiphysicsConfig multiphysics{};
     Mesh<T> solid{};
     std::vector<Vec<T>> beam_x;
     std::vector<BeamElement<T>> beams;
@@ -164,6 +166,10 @@ struct StructuralState : HistoryPool<T> {
     std::uint64_t setup_hash = 0;
     Step step{};
     UnifiedState unified{};
+    // Solid node order. No field buffers or history records in a dry mechanical run.
+    std::vector<T> node_temp, node_pore_pressure, vertical_effective_reference;
+    std::vector<double> plastic_heat; // cumulative converted work, J/node
+    std::vector<T> thermal_lag; // local plastic heating since the last stress update
     std::vector<Vec<T>> beam_rotation;
     std::vector<BlastPulse> blast_pulses; // fitted on the original reference faces
     std::vector<Vec<T>> solid_u, solid_v, solid_force, contact_force;

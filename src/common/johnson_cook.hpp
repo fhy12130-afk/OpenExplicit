@@ -82,11 +82,13 @@ FHY_HD inline Return project(const JohnsonCookConfig& j,double ep,double temp,do
 // Only the accepted plastic work heats the point, exactly once.
 template<class T>
 FHY_HD inline bool commit(const JohnsonCookConfig& j,HistoryPoint<T> h,double rho,double dt,
-                          const Return& r,double pressure) {
+                          const Return& r,double pressure,bool adiabatic=true) {
     if (dt<=0) return h[1]>=1;
     const double rate=r.dp/dt, tri=fmin(3.,fmax(-1.5,-pressure/fmax(1.,r.q)));
     h[0]+=T(r.dp);
-    if (j.cp>0) h[2]+=T(.9*r.q*r.dp/(rho*j.cp));
+    // With a nodal thermal solve the Taylor-Quinney source is assembled
+    // on the global mesh. Adding it locally as well would count it twice.
+    if (adiabatic && j.cp>0) h[2]+=T(.9*r.q*r.dp/(rho*j.cp));
     h[3]=T(rate);
     h[4]=T(fmax(double(h[4]),tri));
     if (r.dp>0 && j.fracture()) {

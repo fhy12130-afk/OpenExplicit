@@ -83,6 +83,48 @@ std::vector<EigenMode> analyze(structural_detail::Workspace<T>& w,const Structur
     return modes;
 }
 
+// Thermal-only analysis owns its clock. No mechanical kick, tangent,
+// wave-speed restriction or fictitious constraint is needed.
+template<class T>
+StructuralResult<T> thermal_only(const StructuralModel<T>& m,const StructuralState<T>* initial,
+                                 StructuralOutput<T>* out,const ImplicitGpuOps* gpu) {
+    const auto start=std::chrono::steady_clock::now();
+    structural_detail::Workspace<T> w(m,initial,1);
+    w.result.solid_mass=w.solid_phys;
+    w.result.beam_mass=w.beam_phys;
+    auto& s=w.result.state;
+    const auto& c=m.multiphysics;
+    const auto schedule=out?out->schedule:OutputSchedule{};
+    unsigned written=schedule.enabled;
+    record(w,out,written,false);
+    while (!s.step.finished(m.cfg)) {
+        if (out && out->control && out->control->poll([&](bool stop) {
+            record(w,out,OutputSchedule::sense|(stop?schedule.enabled&~written:0u),stop);
+        })) break;
+        const double t=s.step.time;
+        double dt=scalar_fem::thermal_dt(c,t,m.cfg.dt>0?m.cfg.dt:m.cfg.tend);
+        double end=t+dt;
+        if (!m.cfg.steps) {
+            if (m.cfg.tend-end<=16*DBL_EPSILON*m.cfg.tend) end=m.cfg.tend;
+            schedule.clip(t,end,dt);
+        }
+        dt=end-t;
+        advance_thermal(m,s,dt,end,gpu);
+        ++s.step.step;
+        s.step.time=end; s.step.kick=s.step.dt=dt;
+        ++s.unified.implicit_steps;
+        s.unified.implicit_dt=dt;
+        w.clock.step=s.step;
+        const bool done=s.step.finished(m.cfg);
+        written=schedule.due(t,s.step,done);
+        record(w,out,written,done || (m.cfg.sample_every && int(s.step.step)%m.cfg.sample_every==0));
+    }
+    if (gpu) w.result.device_bytes=gpu->device_bytes();
+    w.result.implicit_solver=(c.solver==2 || (!c.solver && (gpu || m.solid.node_count()>18000)))?"pcg":"ldl";
+    w.result.loop_seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    return w.finish();
+}
+
 struct Segment { double end; bool implicit; };
 
 inline std::vector<Segment> partition(const ImplicitConfig& c,double start,double end) {
@@ -189,6 +231,7 @@ StructuralResult<T> solve_unified(const StructuralModel<T>& m,const StructuralSt
     const auto start=std::chrono::steady_clock::now();
     const auto& c=m.implicit;
     c.validate();
+    if (m.multiphysics.soln==1) return thermal_only(m,initial,output,gpu);
     const bool buckle=c.imflag==1 && c.buckling_modes>0;
     const bool modal=c.imflag==1 && c.neig>0;
     if ((buckle || modal) && c.post_modal)

@@ -48,7 +48,7 @@ T binary(const std::string& file,std::size_t p) {
     return value;
 }
 
-inline Data parse(const Path& path) {
+inline Data parse(const Path& path,bool thermal=false,bool pore=false) {
     const auto file=read(path);
     const std::string raw="<AppendedData encoding=\"raw\">_";
     const auto start=file.find(raw);
@@ -76,7 +76,9 @@ inline Data parse(const Path& path) {
         const bool xyz=name=="Points" || name=="displacement" || name=="velocity";
         const auto count=bytes/width;
         check(std::stoi(attribute(tag,"NumberOfComponents"))==(xyz ? 3 : 1),"VTU vector width");
-        if (name!="connectivity") check(count==(xyz ? 3*points : name=="deformation_scale" ? 1 : cells),
+        const bool scalar=(thermal && name=="temperature_k") || (pore && name=="pore_pressure_pa");
+        if (scalar) check(end<xml.find("</PointData>"),"VTU nodal scalar location");
+        if (name!="connectivity") check(count==(xyz ? 3*points : scalar ? points : name=="deformation_scale" ? 1 : cells),
                                          "VTU tuple count");
         check(!data.count(name),"Duplicate VTU array");
         auto& values=data[name];
@@ -90,7 +92,9 @@ inline Data parse(const Path& path) {
         }
     }
     check(file.substr(cursor)=="\n  </AppendedData>\n</VTKFile>\n","Unexpected bytes following VTU blocks");
-    check(data.at("deformation_scale")==Array{1.} && data.size()==15,"VTU field data");
+    check(data.at("deformation_scale")==Array{1.} && data.size()==15u+thermal+pore &&
+          data.count("temperature_k")==std::size_t(thermal) &&
+          data.count("pore_pressure_pa")==std::size_t(pore),"VTU field data");
     const char* required[]={"part_id","element_id","element_kind","alive","pressure_pa","von_mises_pa",
                             "damage_or_epsp","axial_force_n","velocity","displacement","Points"};
     for (const auto name : required) check(data.count(name)==1,"Missing VTU field");
@@ -108,7 +112,7 @@ inline Data parse(const Path& path) {
 
 template<class T>
 Data verify(const Path& path,const StructuralModel<T>& m,const StructuralState<T>* state) {
-    const auto d=parse(path);
+    const auto d=parse(path,m.multiphysics.thermal(),m.multiphysics.pore);
     const auto& u=d.at("displacement");
     const auto& v=d.at("velocity");
     const auto& x=d.at("Points");

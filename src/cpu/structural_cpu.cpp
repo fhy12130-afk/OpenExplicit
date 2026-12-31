@@ -4,6 +4,7 @@
 #include <algorithm>
 #include "thread_pool.hpp"
 #include "common/structural_setup.hpp"
+#include "multiphysics/explicit_coupling.hpp"
 #include <chrono>
 #include <cstdint>
 
@@ -57,7 +58,7 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
-    if (m.implicit.enabled || m.implicit.post_modal) {
+    if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         return solve_unified(m,initial,output,solve_structural_cpu_stream<T>,nullptr);
     }
     const bool handoff=initial && initial->unified.phase!=UnifiedState::Phase::Explicit;
@@ -74,10 +75,23 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
     Host host;
     const auto v = w.view(host);
     Cpu<T> cpu{v,m.cfg.threads};
+    ExplicitCoupling<T> scalar(m);
+    const auto coupled=[&](bool start) {
+        if (scalar.fields.empty()) return false;
+        if (!w.clock.active) return true;
+        auto& s=w.result.state;
+        scalar.prepare(m,s,w.reference_temp,w.clock.step,start,nullptr);
+        cpu.pool.parallel_for(v.es,[&](int e,int) {
+            v.template evaluate_solid<true,true>(e,scalar.fields.data(),
+                                                  scalar.work.empty()?nullptr:scalar.work.data());
+        });
+        if (!start && !scalar.work.empty()) deposit_plastic_heat(m,s,scalar.work);
+        return true;
+    };
     if (initial && !handoff) {
         cpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) cpu.template launch<Phase::JoinMass>(v.shared_count);
-    } else cycle(cpu,v,true,false);
+    } else cycle(cpu,v,true,false,coupled);
     if ((first&OutputSchedule::databases) || (!initial && output && output->plot_energy))
         initial_diagnostics(cpu,v);
     if (first) w.output(*output,first);
@@ -93,7 +107,7 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
             }
             w.output(*output,OutputSchedule::sense | (stop ? output->schedule.enabled & ~written : 0u));
         })) break;
-        cycle(cpu,v,false,true);
+        cycle(cpu,v,false,true,coupled);
         if (w.clock.failed) throw std::runtime_error("Structural time step cannot advance");
         if (w.clock.count) w.collect();
         written=w.clock.pending;

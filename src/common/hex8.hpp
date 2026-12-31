@@ -75,11 +75,19 @@ FHY_HD inline T mode_sign(int mode, int corner) {
 
 template<class T>
 FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double dt,
-                                Vec<T> x, Vec<T> y, Vec<T> z, double dif=1.) {
+                                Vec<T> x, Vec<T> y, Vec<T> z, double dif=1.,
+                                CoupledSolid* thermal=nullptr,double weight=0.) {
     auto& h = s.kc;
     if (h.V0 == 0) h.V0 = volume; // Direct point tests may start at reference.
-    const double ev = log(double(volume)/h.V0);
-    const auto trial = kc_detail::eos(k,ev-h.ev_p,h.ev_min);
+    // The EOS uses total log volume. Remove the integrated free expansion
+    // since the reference state, keeping the physical V0 for crack length.
+    const double ev = log(double(volume)/h.V0*(thermal ? thermal->volume_factor : 1.));
+    auto trial = kc_detail::eos(k,ev-h.ev_p,h.ev_min);
+    if (thermal) {
+        trial.Ku*=thermal->modulus;
+        trial.p*=thermal->modulus;
+        dif*=thermal->yield;
+    }
     const double speed = k.speed(trial.Ku);
     if (dt == 0) return speed; // Reassemble a dynain state without integrating it.
     h.V_prev = volume;
@@ -106,8 +114,21 @@ FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double
     dev[3] += gh*xy;
     dev[4] += gh*yz;
     dev[5] += gh*zx;
-    kc_detail::correct(k,h,dev,ev,trial,s.stress,dif);
+    kc_detail::correct(k,h,dev,ev,trial,s.stress,dif,thermal ? &thermal->work : nullptr,weight);
     return speed;
+}
+
+// Apply modulus and strength reductions separately. Rescale stress-valued
+// parameters and inverse-stress slopes together so the pressure-sensitive
+// failure surface retains its shape in normalized stress coordinates.
+FHY_HD inline CSCMParams thermal_cscm(CSCMParams p,const CoupledSolid& t) {
+    const double y=t.yield;
+    p.K*=t.modulus; p.G*=t.modulus;
+    p.alpha*=y; p.lambda*=y; p.X0*=y;
+    p.beta/=y; p.theta1/=y; p.theta2/=y; p.beta1/=y; p.beta2/=y;
+    p.overc*=y; p.overt*=y;
+    p.D1/=y; p.D2/=y*y;
+    return p;
 }
 
 // Point constitutive update shared by the reduced and mixed formulations.
@@ -117,6 +138,13 @@ template<bool Plastic, bool Concrete, bool ExactSpin, class T, bool Extended=tru
 FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                                     T volume, T length, T weight, const Material<T>& m,
                                     double dt, State<T>& s, T& q, SolidHistory<T> ext={}) {
+    auto* thermal=Extended ? ext.thermal : nullptr;
+    const T physical_trace=lx.x+ly.y+lz.z;
+    if (thermal && dt>0) {
+        lx.x-=T(thermal->strain[0]/dt);
+        ly.y-=T(thermal->strain[1]/dt);
+        lz.z-=T(thermal->strain[2]/dt);
+    }
     const T tr = lx.x + ly.y + lz.z;
     const T xy = lx.y + ly.x, yz = ly.z + lz.y, zx = lz.x + lx.z;
     const T xx0 = s.stress[0], yy0 = s.stress[1], zz0 = s.stress[2];
@@ -124,11 +152,16 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
 
     double speed = m.cp;
     if constexpr (Concrete) {
-        if (m.cscm) advance_cscm(*m.cscm,s.cscm,s.stress,s.epsp,volume,dt,lx,ly,lz);
+        if (m.cscm) {
+            if (thermal)
+                advance_cscm(thermal_cscm(*m.cscm,*thermal),s.cscm,s.stress,s.epsp,volume,dt,lx,ly,lz,
+                             &thermal->work,weight);
+            else advance_cscm(*m.cscm,s.cscm,s.stress,s.epsp,volume,dt,lx,ly,lz);
+        }
         else {
             const double dif=m.dynamic.rate_sensitive()
                 ? m.dynamic.dif(m.points,effective_rate(lx,ly,lz),tr>0) : 1.;
-            speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz,dif);
+            speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz,dif,thermal,weight);
         }
     } else if (m.model<MaterialModel::JohnsonCook) {
         const T h = T(dt), G = m.shear;
@@ -154,7 +187,8 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                 rigid_spin(s.stress,s.back,h,a,b,c,spin2);
             } else if constexpr (Plastic) {
                 radial_return(s.stress,s.back,s.epsp,m,h,a,b,c,
-                              m.dynamic.rate_sensitive() ? effective_rate(lx,ly,lz) : 0.);
+                              m.dynamic.rate_sensitive() ? effective_rate(lx,ly,lz) : 0.,
+                              thermal ? thermal->yield : 1.,thermal ? &thermal->work : nullptr,weight);
             }
         }
     }
@@ -167,8 +201,10 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
 
-    q = m.rho * length * tr *
-        ((tr < 0 ? m.q1 * length * tr : T(0)) - m.q2 * T(speed));
+    // Artificial bulk viscosity responds to actual volume change only.
+    // Heating a fixed body creates stress but no shock dissipation.
+    q = m.rho * length * physical_trace *
+        ((physical_trace < 0 ? m.q1 * length * physical_trace : T(0)) - m.q2 * T(speed));
     if constexpr (Concrete) {
         if (dt == 0) q = s.kc.visc_p;
         else s.kc.visc_p = q;
@@ -178,8 +214,11 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                    + (yz0 + yz1)*yz + (zx0 + zx1)*zx;
     // Exact reference work already includes the MAT_057 hysteresis loop.
     if (rubber_model(m.model) || dispatch_detail::potential_foam(m,ext.law))
-        s.ie-=double(q)*tr*weight*dt;
-    else s.ie += 0.5 * double(power2) * double(weight) * dt;
+        s.ie-=double(q)*physical_trace*weight*dt;
+    else {
+        s.ie += 0.5 * double(power2) * double(weight) * dt;
+        if (thermal) s.ie-=double(q)*(physical_trace-tr)*weight*dt;
+    }
     return speed;
 }
 

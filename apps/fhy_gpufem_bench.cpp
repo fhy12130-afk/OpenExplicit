@@ -69,7 +69,7 @@ constexpr char usage_body[] = R"( [options]
   --d3plot-prec sp|dp          Four- or eight-byte words (default sp)
   --d3plot-max-mb N            Maximum volume in MiB (default 1024, states never split)
   --binout PATH                Native binary LSDA histories (e.g. out/binout0000)
-  --lsdyna-ascii-dir DIR       Eight LS-DYNA ASCII histories and d3hsp
+  --lsdyna-ascii-dir DIR       LS-DYNA ASCII histories, thermal thout and d3hsp
   --ipc-jsonl PATH             Live status stream, use - for stderr
   --control-file PATH          Command mailbox (pause, resume, sw1, sw2, sw3, stop)
   --vtu PATH.vtu               Final binary XML unstructured grid at true 1x deformation
@@ -309,6 +309,11 @@ void check_outputs(const Options& o,const std::string& dynain,const ImplicitConf
         if (!out.lsdyna_ascii_dir.empty()) paths.push_back((fs::path(out.lsdyna_ascii_dir)/name).string());
     }
     if (!out.lsdyna_ascii_dir.empty()) paths.push_back((fs::path(out.lsdyna_ascii_dir)/"d3hsp").string());
+    if (!out.db_dir.empty()) {
+        paths.push_back((fs::path(out.db_dir)/"thout.csv").string());
+        paths.push_back((fs::path(out.db_dir)/"poreout.csv").string());
+    }
+    if (!out.lsdyna_ascii_dir.empty()) paths.push_back((fs::path(out.lsdyna_ascii_dir)/"thout").string());
     fs::path restart=out.restart_dir;
     if (!out.control_file.empty()) {
         if (o.save_ckpt.empty()) paths.emplace_back("openexplicit_sw1.bin");
@@ -802,6 +807,19 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("solid_node_count",m.solid.node_count());
     emit("beam_node_count",m.beam_x.size());
     emit("deformable_solid_count",es);
+    if (!a.node_temp.empty()) {
+        const database_detail::ThermalHistory heat(m,a);
+        emit("min_temperature_k",heat.temperature.low);
+        emit("max_temperature_k",heat.temperature.high);
+        emit("thermal_energy_j",heat.energy);
+        emit("plastic_heat_j",heat.plastic_heat);
+    }
+    if (!a.node_pore_pressure.empty()) {
+        const database_detail::PoreHistory water(m,a);
+        emit("min_pore_pressure_pa",water.pressure.low);
+        emit("max_pore_pressure_pa",water.pressure.high);
+        if (water.ru.count) emit("max_ru",water.ru.high);
+    }
     emit("ext_history_bytes",a.ext_history.size()*sizeof(T));
     if (!a.ext_history.empty()) {
         double temp=0, damage=0, epsp=0;
@@ -830,9 +848,9 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("eroded_shells",std::count(a.shell_alive.begin(),a.shell_alive.end(),0));
     emit("requested_steps",c.steps);
     emit("executed_steps",executed);
-    if (m.implicit.enabled || m.implicit.post_modal) {
+    if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         const auto& u=a.unified;
-        const char* phase=m.implicit.buckling_modes ? "buckling" : m.implicit.neig ? "modal" :
+        const char* phase=m.multiphysics.soln==1 ? "thermal" : m.implicit.buckling_modes ? "buckling" : m.implicit.neig ? "modal" :
                           u.phase==UnifiedState::Phase::Static ? "implicit_static" :
                           u.phase==UnifiedState::Phase::Dynamic ? "implicit_dynamic" : "explicit";
         emit("imflag",m.implicit.imflag);

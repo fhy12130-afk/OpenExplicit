@@ -7,6 +7,7 @@
 #include <cmath>
 #include "structural_gpu.hpp"
 #include "common/structural_setup.hpp"
+#include "multiphysics/explicit_coupling.hpp"
 
 namespace fhy {
 namespace structural_detail {
@@ -55,6 +56,14 @@ template<Phase P, bool Extended, class T>
 __global__ void execute(const View<T>* v, int count, bool reset) {
     const int i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i<count) v->template run<P,Extended>(i,reset);
+}
+
+// The coupled path has separate kernel arguments so the mechanical
+// device view and allocations have exactly their original sizes.
+template<class T>
+__global__ void execute_coupled(const View<T>* v,CoupledSolid* fields,double* work) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v->es && v->clock->active) v->template evaluate_solid<true,true>(i,fields,work);
 }
 
 // Two passes for the current geometry / EOS wave speed minimum. The clock
@@ -166,7 +175,7 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
-    if (m.implicit.enabled || m.implicit.post_modal) {
+    if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         const auto ops=implicit_gpu_ops();
         return solve_unified(m,initial,output,solve_structural_gpu_stream<T>,&ops);
     }
@@ -190,11 +199,35 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
     Device mem;
     const auto v = w.view(mem);
     Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.wave_count()))};
+    ExplicitCoupling<T> scalar(m);
+    auto* fields=mem.copy<CoupledSolid>(nullptr,scalar.fields.size());
+    auto* work=mem.copy<double>(nullptr,scalar.work.size());
+    const auto ops=fields ? implicit_gpu_ops() : ImplicitGpuOps{};
+    const auto coupled=[&](bool start) {
+        if (!fields) return false;
+        auto& s=w.result.state;
+        if (!start) {
+            read(&w.clock,v.clock);
+            if (!w.clock.active) return true;
+            read(s.solid_alive,v.alive);
+            if (m.multiphysics.pore) read(s.solid_v,v.solid.v);
+        }
+        scalar.prepare(m,s,w.reference_temp,w.clock.step,start,&ops);
+        checked(cudaMemcpy(fields,scalar.fields.data(),scalar.fields.size()*sizeof(CoupledSolid),
+                           cudaMemcpyHostToDevice));
+        execute_coupled<<<blocks(v.es),threads>>>(gpu.device_view,fields,work);
+        if (work && !start) {
+            read(scalar.work,work);
+            read(s.solid_alive,v.alive);
+            deposit_plastic_heat(m,s,scalar.work);
+        }
+        return true;
+    };
     w.result.device_bytes = mem.bytes;
     if (initial && !handoff) {
         gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) gpu.template launch<Phase::JoinMass>(v.shared_count);
-    } else cycle(gpu,v,true,false);
+    } else cycle(gpu,v,true,false,coupled);
     if ((first&OutputSchedule::databases) || (!initial && output && output->plot_energy))
         initial_diagnostics(gpu,v);
     if (first || (output && output->control)) {
@@ -208,8 +241,8 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
     }
     checked(cudaStreamSynchronize(0));
     const auto start = std::chrono::steady_clock::now();
-    // Do not transfer mesh fields, histories, forces or per-element minima
-    // during integration. Only the clock and requested output leave a batch.
+    // Ordinary mechanical batches transfer only the clock and selected
+    // output. Scalar feedback requires one drift/solve/force per batch.
     auto* const control=output ? output->control : nullptr;
     unsigned written=first;
     bool stopped=false;
@@ -231,8 +264,8 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
         })) break;
         const auto& s=w.clock.step;
         const int available=m.cfg.steps ? std::min(batch_size,int(m.cfg.steps-s.step)) : batch_size;
-        const int count=w.clock.schedule.batch(s,m.cfg.dt>0 ? m.cfg.dt : m.cfg.tssfac*s.stable_dt,available);
-        for (int i=0; i<count; ++i) cycle(gpu,v,false,i==0);
+        const int count=fields ? 1 : w.clock.schedule.batch(s,m.cfg.dt>0 ? m.cfg.dt : m.cfg.tssfac*s.stable_dt,available);
+        for (int i=0; i<count; ++i) cycle(gpu,v,false,i==0,coupled);
         checked(cudaGetLastError());
         read(&w.clock,v.clock);
         if (w.clock.failed) throw std::runtime_error("Invalid CUDA structural geometry or time step");
@@ -252,6 +285,7 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
     }
     w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     if (!stopped && !w.clock.pending) download_state(w.result,v);
+    if (fields) w.result.device_bytes+=ops.device_bytes();
     return w.finish();
 }
 

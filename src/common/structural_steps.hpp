@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structural_model.hpp"
+#include "coupled_solid.hpp"
 #include "contact_3d.hpp"
 #include "structural_atomic.hpp"
 #include "nodal_pressure.hpp"
@@ -336,12 +337,12 @@ struct View {
         return forms ? forms[e] : SolidForm::Hex8_1Pt;
     }
 
-    template<bool Extended>
-    FHY_HD void evaluate_solid(int e) const {
+    template<bool Extended,bool Coupled=false>
+    FHY_HD void evaluate_solid(int e,CoupledSolid* fields=nullptr,double* work=nullptr) const {
         const int id=material_id ? material_id[e] : 0;
         const auto& mat=materials[id];
         SolidHistory<T> ext{};
-        if constexpr (Extended) {
+        if constexpr (Extended) if (extensions) {
             const int width=extensions[id].slots(mat.model);
             if (width) ext={extensions+id,history.point(e,width),0.};
         }
@@ -360,7 +361,7 @@ struct View {
             const auto g = solid_geometry(kind,x);
             Vec<T> ref[8]{};
             const bool check=mat.check_failure();
-            if (mat.enable_erosion || check || finite_solid(mat.model))
+            if (mat.enable_erosion || check || finite_solid(mat.model) || (Coupled && fields[e].pore!=0.))
                 for (int a=0; a<8; ++a) if (a<count) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
             if (mat.enable_erosion) {
                 if (solid_erodes(kind,x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
@@ -374,9 +375,26 @@ struct View {
                 if (g.length > 0) {
                     const Vec<double> projected = kind==SolidForm::Tet4_NodalPressure ?
                         pressure.average(e,es) : Vec<double>{};
-                    const double speed = advance_solid<T,Extended>(kind,x,v,g,mat,clock->step.dt,h,f,
-                        ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y,
-                        (check || finite_solid(mat.model)) ? ref : nullptr,clock->step.time,ext);
+                    auto* points=ip ? ip+ip_offset[e] : nullptr;
+                    auto* original=(check || finite_solid(mat.model)) ? ref : nullptr;
+                    double speed;
+                    if constexpr (Coupled) {
+                        auto& c=fields[e];
+                        auto local=mat;
+                        prepare_coupled(c,local,ext,h,points,solid_extra_ips(kind),clock->step.dt);
+                        speed=advance_solid(kind,x,v,g,local,clock->step.dt,h,f,points,projected.x,
+                                            projected.y,original,clock->step.time,ext);
+                        // Return mapping, erosion and history all see effective
+                        // stress. Only the weak form takes the isotropic load.
+                        if (c.pore!=0.) add_pore_force(kind,ref,c.pore,f);
+                        // Fast undrained longitudinal wave is the CFL limit,
+                        // including at the initial zero-duration assembly.
+                        if (speed>0 && c.undrained>0)
+                            speed=sqrt(speed*speed+c.undrained/local.rho);
+                    } else {
+                        speed=advance_solid<T,Extended>(kind,x,v,g,mat,clock->step.dt,h,f,points,
+                            projected.x,projected.y,original,clock->step.time,ext);
+                    }
                     if (check && (h.failed || (!solid_extra_ips(kind) &&
                         erosion_detail::fails(mat,h,clock->step.time,x,solid_geometry(kind,ref),count)))) {
                         erosion_detail::remove(h);
@@ -388,6 +406,7 @@ struct View {
             }
             if (interfaces.nl && !alive[e]) contact3d::exchange(interfaces.dirty,1);
         }
+        if constexpr (Coupled) if (work) work[e]=fields[e].work;
         stable[e] = scaled(dt,solid_scale[e]);
         for (int a=0; a<count; ++a) {
             const int slot = a*es+e;
@@ -763,8 +782,8 @@ void initial_diagnostics(Backend& b, const View<T>& v) {
 // Every phase boundary is a synchronization point, a loop boundary on CPU
 // and a same-stream kernel dependency on CUDA. The initial zero-duration
 // assembly also prepares the first kick for imported and prestressed models.
-template<class Backend, class T>
-void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
+template<class Backend, class T, class CoupledStep>
+void cycle(Backend& b, const View<T>& v, bool initial, bool reset,CoupledStep&& coupled) {
     const int nn = v.ns+v.nb, nq = v.coupling.nq, nr=v.rigid.count;
     if (!initial) {
         b.template launch<Phase::Plan>(1,reset);
@@ -791,7 +810,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
     if (v.atomic) b.template launch<Phase::ClearAssembly>(nn);
     // Select once on the host. Legacy kernels never load the extension
     // pointers, offsets or history columns from the device view.
-    if (v.es) {
+    if (v.es && !coupled(initial)) {
         if (v.extensions) b.template launch<Phase::Solids,true>(v.es);
         else b.template launch<Phase::Solids>(v.es);
     }

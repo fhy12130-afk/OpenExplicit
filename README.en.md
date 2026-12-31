@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.7.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.9.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit is a C++17 implicit and explicit finite element solver for impact, 
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.7.0)
+## Architecture & Features (v1.9.0)
 
 ```mermaid
 flowchart TD
@@ -36,10 +36,26 @@ flowchart TD
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>Dynamic restart · JSONL + controls"]
     GPU --> Output
     Core --> Implicit["Newton · BFGS · Newmark · HHT<br/>LDLᵀ / PCG · Lanczos<br/>src/implicit"]
+    Core <--> Scalars["T · Biot u–p<br/>src/multiphysics"]
+    Scalars --> Implicit
     Implicit --> Output
     Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
+```
+
+### M15 heat transfer, thermal stress and saturated soil
+
+The [fire column](examples/m15_fire_column.k) heats a steel section by convection and radiation, then compresses it by 10 mm and partially unloads it. In the CPU FP64 regression the force at 10 mm falls from 3.63 MN at ambient temperature to 1.23 MN after heating. The first frequency after unloading falls from 105.05 to 44.74 Hz. The [soil column](examples/m15_terzaghi_consolidation.k) drains through its top under a 100 kPa step load. Settlement approaches 20 mm.
+
+Use `SOLN=1` for heat transfer alone and `SOLN=2` for thermal strain, material softening and plastic heating. Pore fluid can be activated independently. See [card layouts, units, verification and scope](STRUCTURAL.md#m15-solid-multiphysics). The commands below write `thout.csv`, `thout`, nodal temperature in d3plot, `poreout.csv` and a VTU time series with excess pressure.
+
+```sh
+./build/openexplicit --check-deck examples/m15_fire_column.k
+./build/openexplicit --deck examples/m15_fire_column.k --db-dir out/fire --db-dt 10 \
+  --lsdyna-ascii-dir out/fire --d3plot out/fire/d3plot --post-modal 2 --eigout out/fire/eigout --d3eigv out/fire/d3eigv
+./build/openexplicit --deck examples/m15_terzaghi_consolidation.k --db-dir out/soil --db-dt 1 --pvd out/soil/soil.pvd
+ctest --test-dir build -R test_m15_multiphysics --output-on-failure
 ```
 
 ### M14 cyclic bearing and laminate impact
@@ -112,7 +128,7 @@ M7 adds quadrilateral and triangular shells, general beam sections, trusses, pre
 
 M6 adds rate-sensitive steel and concrete, MAT_159 CSCM, ConWep pulses, pressure loads, initial velocities, multi-criterion erosion and absorbing boundaries. Start with the [reinforced concrete panel](examples/m6_rc_panel.k) and review the [unit conventions and R12 comparisons](STRUCTURAL.md#m6-dynamic-materials-and-loads).
 
-- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, the explicit integration loop stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
+- **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). Mechanical-only explicit cycles stay resident on CUDA. Coupled cycles synchronize at scalar solves and can use CUDA SpMV for PCG.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
 - **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import and export), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
@@ -243,11 +259,11 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 | `--threads auto` or `--threads N` | Use hardware concurrency or set the CPU worker count. The default is one. |
 | `--prec fp64\|fp32`, `--assembly gather\|atomic` | Choose field precision and assembly. Defaults are FP64 and deterministic Gather. |
 | `--d3plot PATH` | Write geometry and numbered volumes at true scale. `--d3plot-prec sp\|dp` defaults to SP. `--d3plot-max-mb N` defaults to 1024 MiB. |
-| `--binout PATH`, `--lsdyna-ascii-dir DIR` | Write LSDA and/or eight ASCII histories plus `d3hsp`. Both use the CSV database intervals. |
+| `--binout PATH`, `--lsdyna-ascii-dir DIR` | Write LSDA and/or eight ASCII histories plus `d3hsp`. Thermal runs add ASCII `thout`. Both use the CSV database intervals. |
 | `--save-restart-deck DIR` | With `--deck`, export the dynamic state and the new stage's input files. |
 | `--ipc-jsonl PATH`, `--control-file PATH` | Stream events (`-` for stderr) and accept `pause`, `resume`, `sw1`, `sw2`, `sw3` and `stop`. |
 | `--vtu FILE.vtu`, `--pvd FILE.pvd` | Write the final grid and/or a time series. Use `--plot-dt S` or `--plot-every N` to override the deck interval. |
-| `--db-dir DIR` | Write eight SI history tables. `--db-dt S` sets a common sampling interval. |
+| `--db-dir DIR` | Write eight structural tables and active thermal or pore histories. `--db-dt S` sets a common sampling interval. |
 | `--save-dynain FILE` | Export deformed coordinates and material state for a new stage. Include the file with topology and new loads at time zero. |
 | `--save-ckpt FILE`, `--load-ckpt FILE` | Save or resume a binary state with the same model and precision, including the step clock and contact history. |
 
@@ -284,6 +300,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M12 / v1.3.0** adds implicit statics and dynamics, modal and buckling analysis, in-memory phase transfer and post-impact frequencies.
 - [x] **M13 / v1.5.0** adds Johnson–Cook, three independent equations of state, four soil models and optional history storage.
 - [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
+- [x] **M15 / v1.9.0** adds thermal and Biot coupling for solids, with scalar histories and restart.
 
 ---
 
