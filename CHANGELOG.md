@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.0.0] - 2027-01-01
+
+### Added
+
+- [OpenExplicit Desktop](desktop/README.md) provides a bilingual Tauri v2 queue, source-level preflight, CPU/GPU/SSH configuration, uPlot telemetry, control commands and searchable logs. Solver processes run in separate output directories.
+- The built-in Canvas preview reads uncompressed binary VTU frames at true 1× deformation. Artifacts can be opened externally or used for a dynain stage. The dump wizard generates an LS-DYNA extraction deck and script for a licensed matching installation.
+- [Hardware inspection and deck estimates](STRUCTURAL.md#m16-portable-backend-and-inspection) add `--detect-hardware`, `--peek-lines`, grouped mesh counts and three memory estimates. Bare `--json` prints a preflight report on stdout.
+- [Release automation](.github/workflows/release.yml) stages native installers, portable CLI archives, CUDA modules and SHA256SUMS.txt for Windows x64, Linux x64 and macOS arm64.
+
+### Changed
+
+- Portable builds enable `OPENEXPLICIT_DYNAMIC_CUDA_PLUGIN`. Driver and compatible module discovery happen at runtime. Unavailable GPU backends fall back to CPU before solving. The default CMake build keeps direct linkage for CUDA tests.
+- Existing `--check-deck FILE --json PATH` output fields and 0/1/2 exit codes remain supported. The solver's model, checkpoint and VTU layouts are unchanged.
+
 ## [1.9.0] - 2027-01-01
 
 ### Added

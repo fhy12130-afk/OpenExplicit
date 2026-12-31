@@ -1,3 +1,8 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+*.vtu binary
+*.png binary
+*.ico binary
+*.icns binary

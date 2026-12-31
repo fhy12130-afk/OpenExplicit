@@ -1,0 +1,29 @@
+import { Box, Cpu, FilePlus2, FolderPlus, Import, Moon, Settings2, Sun } from "lucide-react";
+import { preview } from "../api/tauri";
+import { useText } from "../locale";
+import type { HardwareInfo, Settings } from "../types";
+
+export default function TopBar({hardware, settings, update, add, configure, bridge, busy}: {
+  hardware?: HardwareInfo; settings: Settings; update: (patch: Partial<Settings>) => void;
+  add: (folder: boolean) => void; configure: () => void; bridge: () => void; busy: boolean;
+}) {
+  const t = useText();
+  return <header className="topbar row">
+    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.0</span></div>
+    <button onClick={() => add(false)}><FilePlus2/>{t("添加 .k", "Add .k")}</button>
+    <button onClick={() => add(true)}><FolderPlus/>{t("批量导入", "Batch folder")}</button>
+    <button onClick={bridge} disabled={busy}><Import/>{t("导入 d3dump", "Import d3dump")}</button>
+    <div className="grow"/>
+    {preview && <strong className="warning">{t("模拟预览", "Simulation demo")}</strong>}
+    <button className="ghost hw" onClick={configure}>
+      <Cpu/>{hardware ? hardware.cpu_cores + " CPU" + (hardware.cuda_available ? " · CUDA" : "") : t("硬件", "Hardware")}
+    </button>
+    <button className="icon" title="中文 / English" onClick={() => update({lang: settings.lang === "zh" ? "en" : "zh"})}>
+      {t("EN", "中")}
+    </button>
+    <button className="icon" title={t("切换明暗", "Toggle theme")} onClick={() => update({dark: !settings.dark})}>
+      {settings.dark ? <Sun/> : <Moon/>}
+    </button>
+    <button className="icon" title={t("设置", "Settings")} onClick={configure}><Settings2/></button>
+  </header>;
+}

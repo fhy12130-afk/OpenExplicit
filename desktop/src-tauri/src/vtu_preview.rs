@@ -1,0 +1,406 @@
+//! Reader for the raw little-endian UInt64-prefixed blocks in src/io/vtu_writer.hpp.
+//! Points already contain X0 + u, including the translated Y datum.
+use serde::Serialize;
+use std::{collections::HashMap, fs::File, io::Read};
+
+const MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_FACES: usize = 18000;
+const RAW: &[u8] = b"<AppendedData encoding=\"raw\">_";
+
+#[derive(Serialize)]
+pub struct Preview {
+    point_count: usize,
+    cell_count: usize,
+    face_count: usize,
+    sampled_count: usize,
+    points: Vec<[f64; 3]>,
+    faces: Vec<Face>,
+    // Full-resolution, unfiltered ranges for VM stress, damage/epsp, and |u|.
+    ranges: [[f64; 2]; 3],
+}
+
+#[derive(Serialize)]
+struct Face {
+    // Vertices, line segments and triangles. A quad's diagonal is the
+    // closing edge of both half-triangles and is omitted when stroking.
+    nodes: Vec<usize>,
+    half_quad: bool,
+    element: u32,
+    alive: bool,
+    // Interior interface revealed only when dead cells are hidden.
+    exposed: bool,
+    values: [f64; 3],
+}
+
+struct Vtu<'a> {
+    header: &'a str,
+    blocks: &'a [u8],
+}
+
+fn number(tag: &str, attr: &str) -> Result<usize, String> {
+    tag.split_once(&format!("{attr}=\""))
+        .and_then(|(_, rest)| rest.split('"').next())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("Invalid VTU {attr}"))
+}
+
+struct Array<'a> {
+    data: &'a [u8],
+    width: usize,
+}
+
+impl Array<'_> {
+    // All arrays are length checked against Piece counts before traversal.
+    fn word<const N: usize>(&self, i: usize) -> [u8; N] {
+        self.data[N * i..N * (i + 1)].try_into().unwrap()
+    }
+    fn index(&self, i: usize) -> u32 {
+        u32::from_le_bytes(self.word(i))
+    }
+    fn real(&self, i: usize) -> f64 {
+        if self.width == 8 {
+            f64::from_le_bytes(self.word(i))
+        } else {
+            f32::from_le_bytes(self.word(i)) as f64
+        }
+    }
+    fn xyz(&self, i: usize) -> [f64; 3] {
+        [self.real(3 * i), self.real(3 * i + 1), self.real(3 * i + 2)]
+    }
+}
+
+impl<'a> Vtu<'a> {
+    fn open(bytes: &'a [u8]) -> Result<Self, String> {
+        let pos = bytes[..bytes.len().min(65536)]
+            .windows(RAW.len())
+            .position(|w| w == RAW)
+            .ok_or("Expected OpenExplicit raw appended VTU")?;
+        let header = std::str::from_utf8(&bytes[..pos]).map_err(|e| e.to_string())?;
+        if !header.contains("byte_order=\"LittleEndian\"")
+            || !header.contains("header_type=\"UInt64\"")
+            || header.contains("compressor=")
+        {
+            return Err("Unsupported VTU encoding".into());
+        }
+        Ok(Self {
+            header,
+            blocks: &bytes[pos + RAW.len()..],
+        })
+    }
+
+    fn array(&self, name: &str, ty: &str, n: usize) -> Result<Array<'a>, String> {
+        let key = format!("Name=\"{name}\"");
+        let tag = self
+            .header
+            .lines()
+            .find(|s| s.contains(&key) && s.contains("format=\"appended\""))
+            .ok_or_else(|| format!("Missing VTU field {name}"))?;
+        let width = match (
+            ty,
+            tag.split_once("type=\"")
+                .and_then(|(_, s)| s.split('"').next()),
+        ) {
+            ("real" | "Float64", Some("Float64")) => 8,
+            ("real", Some("Float32")) | ("Int32", Some("Int32")) => 4,
+            ("UInt8", Some("UInt8")) => 1,
+            _ => return Err(format!("Invalid type for {name}")),
+        };
+        let block = self
+            .blocks
+            .get(number(tag, "offset")?..)
+            .filter(|s| s.len() >= 8)
+            .ok_or("Invalid VTU offset")?;
+        let len = u64::from_le_bytes(block[..8].try_into().unwrap());
+        if len > (block.len() - 8) as u64 || n.checked_mul(width) != Some(len as usize) {
+            return Err(format!("Invalid VTU length for {name}"));
+        }
+        Ok(Array {
+            data: &block[8..8 + len as usize],
+            width,
+        })
+    }
+}
+
+fn topology(kind: u8) -> Result<(usize, &'static [&'static [usize]]), String> {
+    Ok(match kind {
+        1 => (1, &[&[0]]),
+        3 => (2, &[&[0, 1]]),
+        5 => (3, &[&[0, 1, 2]]),
+        9 => (4, &[&[0, 1, 2, 3]]),
+        10 => (4, &[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[2, 0, 3]]),
+        12 => (
+            8,
+            &[
+                &[0, 1, 2, 3],
+                &[4, 5, 6, 7],
+                &[0, 1, 5, 4],
+                &[1, 2, 6, 5],
+                &[2, 3, 7, 6],
+                &[3, 0, 4, 7],
+            ],
+        ),
+        13 => (
+            6,
+            &[
+                &[0, 1, 2],
+                &[3, 4, 5],
+                &[0, 1, 4, 3],
+                &[1, 2, 5, 4],
+                &[2, 0, 3, 5],
+            ],
+        ),
+        _ => return Err(format!("Unsupported VTK cell type {kind}")),
+    })
+}
+
+fn extend(range: &mut [f64; 2], value: f64) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err("Non-finite VTU data".into());
+    }
+    range[0] = range[0].min(value);
+    range[1] = range[1].max(value);
+    Ok(())
+}
+
+fn parse(bytes: &[u8]) -> Result<Preview, String> {
+    let v = Vtu::open(bytes)?;
+    let np = number(v.header, "NumberOfPoints")?;
+    let nc = number(v.header, "NumberOfCells")?;
+    if np == 0 || nc == 0 || np > bytes.len() / 24 || nc > bytes.len() / 4 {
+        return Err("Invalid or empty VTU mesh".into());
+    }
+    if v.array("deformation_scale", "Float64", 1)?.real(0) != 1.0 {
+        return Err("Only true 1× coordinates are supported".into());
+    }
+    let points = v.array("Points", "Float64", np * 3)?;
+    let u = v.array("displacement", "real", np * 3)?;
+    let offsets = v.array("offsets", "Int32", nc)?;
+    let conn = v.array("connectivity", "Int32", offsets.index(nc - 1) as usize)?;
+    let kinds = v.array("types", "UInt8", nc)?.data;
+    let alive = v.array("alive", "UInt8", nc)?.data;
+    let ids = v.array("element_id", "Int32", nc)?;
+    let vm = v.array("von_mises_pa", "real", nc)?;
+    let damage = v.array("damage_or_epsp", "real", nc)?;
+    let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+    let magnitude = |i| {
+        let [x, y, z] = u.xyz(i);
+        (x * x + y * y + z * z).sqrt()
+    };
+    for i in 0..np {
+        if !points.xyz(i).iter().all(|p| p.is_finite()) {
+            return Err("Non-finite point".into());
+        }
+        extend(&mut ranges[2], magnitude(i))?;
+    }
+    // Sort compact node keys for volume faces only. Shells and lines are
+    // independent cells even when coincident with a solid boundary.
+    let volume_faces = kinds.iter().try_fold(0usize, |sum, &kind| {
+        topology(kind).map(|(_, faces)| sum + if kind >= 10 { faces.len() } else { 0 })
+    })?;
+    let mut volumes = Vec::new();
+    volumes
+        .try_reserve_exact(volume_faces)
+        .map_err(|e| e.to_string())?;
+    let mut surface = Vec::new();
+    let mut start = 0;
+    for (i, &kind) in kinds.iter().enumerate() {
+        let (size, faces) = topology(kind)?;
+        let end = offsets.index(i) as usize;
+        if end != start + size
+            || end > conn.data.len() / 4
+            || (start..end).any(|n| conn.index(n) as usize >= np)
+        {
+            return Err("Invalid VTU connectivity".into());
+        }
+        extend(&mut ranges[0], vm.real(i))?;
+        extend(&mut ranges[1], damage.real(i))?;
+        if kind < 10 {
+            surface.push((i as u32, 0u8, false));
+        } else {
+            for (j, face) in faces.iter().enumerate() {
+                let mut key = [u32::MAX; 4];
+                for (k, &local) in face.iter().enumerate() {
+                    key[k] = conn.index(start + local);
+                }
+                key.sort_unstable();
+                volumes.push((key, i as u32, j as u8));
+            }
+        }
+        start = end;
+    }
+    volumes.sort_unstable();
+    let mut i = 0;
+    while i < volumes.len() {
+        let (key, cell, face) = volumes[i];
+        if i + 1 < volumes.len() && volumes[i + 1].0 == key {
+            let (_, other, side) = volumes[i + 1];
+            if (alive[cell as usize] != 0) != (alive[other as usize] != 0) {
+                surface.push(if alive[cell as usize] != 0 {
+                    (cell, face, true)
+                } else {
+                    (other, side, true)
+                });
+            }
+            i += 2;
+        } else {
+            surface.push((cell, face, false));
+            i += 1;
+        }
+    }
+    drop(volumes);
+    let mut result = Preview {
+        point_count: np,
+        cell_count: nc,
+        face_count: surface.len(),
+        sampled_count: surface.len().min(MAX_FACES),
+        points: vec![],
+        faces: vec![],
+        ranges,
+    };
+    let mut remap = HashMap::new();
+    let n = result.sampled_count;
+    for sample in 0..n {
+        let (cell, side, exposed) = surface[sample * surface.len() / n];
+        let c = cell as usize;
+        let (size, faces) = topology(kinds[c])?;
+        let base = offsets.index(c) as usize - size;
+        let mut nodes = Vec::new();
+        let mut displacement = 0.;
+        for &local in faces[side as usize] {
+            let vertex = conn.index(base + local) as usize;
+            displacement += magnitude(vertex);
+            nodes.push(*remap.entry(vertex).or_insert_with(|| {
+                result.points.push(points.xyz(vertex));
+                result.points.len() - 1
+            }));
+        }
+        let values = [
+            vm.real(c),
+            damage.real(c),
+            displacement / nodes.len() as f64,
+        ];
+        let half_quad = nodes.len() == 4;
+        let mut emit = |vertices| {
+            result.faces.push(Face {
+                element: ids.index(c),
+                alive: alive[c] != 0,
+                exposed,
+                values,
+                nodes: vertices,
+                half_quad,
+            })
+        };
+        if half_quad {
+            emit(vec![nodes[2], nodes[3], nodes[0]]);
+            nodes.truncate(3);
+        }
+        emit(nodes);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn read_vtu_preview(path: String) -> Result<Preview, String> {
+    // Switching frames rapidly must not load several large arrays at once.
+    static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let _permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        if len > MAX_BYTES {
+            return Err("Preview limit is 1 GiB. Open this frame in ParaView.".into());
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(len)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        parse(&bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // openexplicit --deck examples/m9_impact.k --steps 120 --vtu m9_impact_120.vtu
+    const IMPACT: &[u8] = include_bytes!("../tests/fixtures/m9_impact_120.vtu");
+    #[test]
+    fn mixed_impact_true_coordinates_and_full_ranges() {
+        let p = parse(IMPACT).unwrap();
+        assert_eq!((p.point_count, p.cell_count), (21, 8));
+        assert_eq!(p.face_count, 3 * 6 + 4 + 3 + 1 - 2);
+        assert_eq!(p.faces.iter().filter(|f| f.half_quad).count(), 34);
+        assert!(p.faces.iter().all(|f| (1..=3).contains(&f.nodes.len())));
+        assert_eq!(p.ranges[0], [0., 33342699.30302945]);
+        assert_eq!(p.ranges[1], [0., 0.]);
+        assert!(p.points.contains(&[
+            -1.3088359912849288e-7,
+            -3.9422616377030114e-7,
+            0.019999723383661648
+        ]));
+    }
+    #[test]
+    fn erosion_reveals_an_interior_face() {
+        let mut data = IMPACT.to_vec();
+        let v = Vtu::open(&data).unwrap();
+        let mask = v.array("alive", "UInt8", 8).unwrap();
+        let offset = mask.data.as_ptr() as usize - data.as_ptr() as usize;
+        data[offset + 7] = 0;
+        let p = parse(&data).unwrap();
+        assert_eq!(p.faces.iter().filter(|f| f.exposed && f.alive).count(), 2);
+        assert_eq!(p.faces.iter().filter(|f| !f.alive).count(), 10);
+    }
+    #[test]
+    fn fp32_sidecar_fields_use_double_precision_points() -> Result<(), String> {
+        let Some(cli) = std::env::var_os("OPENEXPLICIT_TEST_CLI") else {
+            return Ok(());
+        };
+        let temp =
+            crate::solver::run_directory(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+        let path = temp.join("bar.vtu");
+        let output = crate::solver::command(cli)
+            .args([
+                "--mesh",
+                "custom",
+                "--nx",
+                "1",
+                "--ny",
+                "2",
+                "--nz",
+                "1",
+                "--prec",
+                "fp32",
+                "--steps",
+                "20",
+                "--y-offset",
+                "100000",
+                "--vtu",
+            ])
+            .arg(&path)
+            .output()
+            .map_err(|e| e.to_string())?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        std::fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
+        let preview = parse(&bytes)?;
+        assert_eq!(
+            (preview.cell_count, preview.point_count, preview.face_count),
+            (2, 12, 10)
+        );
+        assert!(preview.points.iter().all(|p| p[1] >= 99999.));
+        assert!(preview.ranges[0][1] > 0. && preview.ranges[2][1] > 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_input_is_an_error() {
+        for n in [0, 128, IMPACT.len() / 2, IMPACT.len() - 70] {
+            assert!(parse(&IMPACT[..n]).is_err());
+        }
+    }
+}

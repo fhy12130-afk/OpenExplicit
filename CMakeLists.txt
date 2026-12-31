@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 1.9.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,6 +9,7 @@ set(OPENEXPLICIT_TEST_TIMEOUT 180 CACHE STRING "Per-test timeout in seconds (rai
 
 include(CheckLanguage)
 option(OPENEXPLICIT_ENABLE_CUDA "Probe for and enable the CUDA backend" ON)
+option(OPENEXPLICIT_DYNAMIC_CUDA_PLUGIN "Load CUDA from an optional sibling plugin in the CLI" OFF)
 if(DEFINED FHY_ENABLE_CUDA)
     set(OPENEXPLICIT_ENABLE_CUDA "${FHY_ENABLE_CUDA}")
 endif()
@@ -42,25 +43,60 @@ if(OPENEXPLICIT_ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
     if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
         target_compile_options(fhy_gpu PRIVATE --fmad=false --expt-relaxed-constexpr)
     endif()
+    if(OPENEXPLICIT_DYNAMIC_CUDA_PLUGIN)
+        set_target_properties(fhy_cpu fhy_gpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        add_library(openexplicit_cuda SHARED src/gpu/cuda_plugin.cu)
+        target_compile_definitions(openexplicit_cuda PRIVATE FHY_EXPORT_CUDA_PLUGIN=1)
+        target_link_libraries(openexplicit_cuda PRIVATE fhy_gpu)
+        # Distribute a self-contained plugin. Only the system NVIDIA driver is required.
+        set_target_properties(openexplicit_cuda PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+        if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+            target_compile_options(openexplicit_cuda PRIVATE --fmad=false --expt-relaxed-constexpr)
+        endif()
+    else()
+        target_sources(fhy_gpu PRIVATE src/gpu/cuda_plugin.cu)
+    endif()
 else()
     message(STATUS "OpenExplicit: building CPU backend only (no CUDA required)")
 endif()
 
+add_library(fhy_cuda_loader STATIC src/gpu/cuda_plugin_loader.cpp)
+target_include_directories(fhy_cuda_loader PUBLIC src)
+target_link_libraries(fhy_cuda_loader PRIVATE ${CMAKE_DL_LIBS})
+if(OPENEXPLICIT_DYNAMIC_CUDA_PLUGIN)
+    # Even a host without nvcc can build the portable, driverless executable.
+    target_compile_definitions(fhy_cuda_loader PUBLIC FHY_DYNAMIC_CUDA_PLUGIN=1)
+    if(TARGET openexplicit_cuda)
+        add_dependencies(fhy_cuda_loader openexplicit_cuda)
+        target_compile_definitions(fhy_cuda_loader PUBLIC FHY_BUNDLED_CUDA_PLUGIN=1)
+    endif()
+elseif(TARGET fhy_gpu)
+    target_link_libraries(fhy_cuda_loader PUBLIC fhy_gpu)
+endif()
+
 add_executable(openexplicit apps/fhy_gpufem_bench.cpp)
 add_executable(fhy_gpufem_bench apps/fhy_gpufem_bench.cpp)
+if(MSVC)
+    # Keep paths passed from Tauri and serialized back to UTF-8 JSON intact.
+    target_sources(openexplicit PRIVATE apps/utf8.manifest)
+    target_sources(fhy_gpufem_bench PRIVATE apps/utf8.manifest)
+endif()
 set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m3b_beam_cbis test_m3c_contact_controls test_m3d_rc_column test_m4_io_threads
               test_m5_frontend_multimat_rigid_tet test_m6_dynamic_blast
               test_m7_shells_cables_discrete test_m8_contact_3d
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
-              test_m14_hyper_foam_composite test_m15_multiphysics)
+              test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})
     set_tests_properties(${test} PROPERTIES TIMEOUT "${OPENEXPLICIT_TEST_TIMEOUT}")
 endforeach()
 
+add_dependencies(test_m16_hardware_plugin openexplicit)
+target_compile_definitions(test_m16_hardware_plugin PRIVATE
+    M16_CLI="$<TARGET_FILE:openexplicit>" M16_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 target_compile_definitions(test_m15_multiphysics PRIVATE
     M15_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 target_compile_definitions(test_m14_hyper_foam_composite PRIVATE
@@ -85,6 +121,7 @@ target_compile_definitions(test_m6_dynamic_blast PRIVATE
 # The library, CLI and inline parser fixtures build without an interpreter.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    target_compile_definitions(test_m16_hardware_plugin PRIVATE M16_PYTHON="$<TARGET_FILE:Python3::Interpreter>")
     set(generator "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_m3d_rc_column_deck.py")
     foreach(preset IN ITEMS intact pre_damaged crater)
         set(deck "${CMAKE_CURRENT_BINARY_DIR}/m4_${preset}.k")
@@ -111,7 +148,7 @@ if(Python3_Interpreter_FOUND)
     target_compile_definitions(test_m10_v1_validation PRIVATE FHY_V1_MATRIX_DIR="${matrix_dir}")
 endif()
 
-foreach(target IN ITEMS fhy_cpu openexplicit fhy_gpufem_bench ${fhy_tests})
+foreach(target IN ITEMS fhy_cpu fhy_cuda_loader openexplicit fhy_gpufem_bench ${fhy_tests})
     if(MSVC)
         target_compile_options(${target} PRIVATE /W4 /EHsc /fp:precise)
     else()
@@ -121,7 +158,9 @@ endforeach()
 
 foreach(target IN ITEMS openexplicit fhy_gpufem_bench ${fhy_tests})
     target_link_libraries(${target} PRIVATE fhy_cpu)
-    if(TARGET fhy_gpu)
+    if(target STREQUAL "openexplicit" OR target STREQUAL "fhy_gpufem_bench" OR target STREQUAL "test_m16_hardware_plugin")
+        target_link_libraries(${target} PRIVATE fhy_cuda_loader)
+    elseif(TARGET fhy_gpu)
         target_link_libraries(${target} PRIVATE fhy_gpu)
     endif()
 endforeach()

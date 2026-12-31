@@ -1,0 +1,89 @@
+# OpenExplicit Desktop 2.0.0
+
+[中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
+
+## 第一次运行
+
+1. 安装对应平台的桌面包，或完整解压 Windows 便携包。界面默认中文，右上角可切换 EN 与明暗主题。设置保存在本机，队列仅保留在当前窗口。
+2. 拖入 [m9_impact.k](../examples/m9_impact.k) 或包含模型的目录。目录会递归导入每个 `.k`，包括子模型。请移除只用于 `*INCLUDE` 的片段。导入顺序按路径排列，预检一次处理一份文件。
+3. 展开支持和兼容忽略列表。红色项会阻止运行，点击可查看源文件中的原始行和上下文。修改输入后重新检查。预检不组装网格，不能保证求解收敛或所有引用有效。
+4. 选 CPU 线程数、NVIDIA GPU 或 SSH，再选精度、装配和输出。内存栏按所选精度对比**本机**最近一次探测的可用量，黄色表示估算值超出余量。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
+5. 运行单个作业或启动队列。队列按顺序等待预检、跳过阻塞和失败项。暂停派发只影响后续作业。切换到实时监测可暂停当前求解。进度按累计步数或终止时间计算，ETA 为按运行进度外推的估计。
+6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览仅提供模拟数据。
+
+## Controls, files and restart
+
+The Tauri host starts the separate `openexplicit` executable in each run directory. It searches the configured override, bundled resources, the host executable's directory and finally PATH. Stdout and stderr are drained concurrently. Complete `--ipc-jsonl -` stderr records feed synchronized uPlot charts for KE, IE, total energy, dt, eroded solids and ns per element-cycle. The console retains up to 3,000 recent lines. Each chart retains up to 4,096 samples with older history thinned. Save database outputs for quantitative work.
+
+| Control | Result at the next solver poll |
+|---|---|
+| Pause / Resume | Posts `pause` or `resume`. The pause state follows the solver acknowledgment. |
+| sw1 | Saves `openexplicit_sw1.bin`. Resume with matching input, precision and a later cumulative target. |
+| sw2 | Requests a true-scale frame on the configured streams. With VTU selected, the final state later replaces `last.vtu`. The PVD series retains its frames. |
+| sw3 | Exports the LS-DYNA continuation deck and state under `openexplicit_sw3/`. |
+| Graceful stop | Posts `stop` and lets the solver flush its final outputs. Force quit is local only and may lose unwritten data. |
+
+Each command is published by a same-directory rename. A pending token must be claimed before the next can be posted. The host reserves a single run slot for local, remote and LS-DYNA extraction jobs. A child that returns an error or dies is recorded as a failed job.
+
+Advanced settings select a cumulative step count or an end time in seconds, the implicit linear solver, post-modal mode count, checkpoint and prior `dynain`. Select any combination of d3plot volumes, binout0000, ASCII histories, binary VTU/PVD, CSV histories and dynain. Modal runs also produce eigout and d3eigv families. Keep `summary.json` for the actual backend and timing.
+
+**Chain next stage** creates a separate keyword file with the base deck followed by a `dynain` include. A new stage starts at time zero. Review inherited loads, constraints and transferred histories before running it. For an unedited Desktop wrapper, later stages reuse the original base with the newest state. Use a checkpoint to continue the same integration clock and internal solver state.
+
+### 1× mesh preview
+
+Select an OpenExplicit `.vtu` frame. Drag to orbit, scroll to zoom, click to inspect an element and reset the camera with the circular arrow. The [Rust reader](src-tauri/src/vtu_preview.rs) reads the writer's uncompressed little-endian appended arrays with UInt64 lengths. `Points` already contains `X0 + u`. The camera uses one scale for all three axes. It never reapplies or amplifies displacement.
+
+The preview removes shared solid faces and exposes live/dead interfaces when filtering eroded cells. It keeps shell edges, beams and points. Colors show cell von Mises stress, damage or equivalent plastic strain, or the mean nodal displacement magnitude on each face. Legend extrema cover the original arrays including eroded cells. The Canvas preview splits quads into triangles, hides their diagonals, sorts by depth and samples up to 18,000 faces, lines or points. Small features can be missed. Open the full PVD in ParaView for detailed inspection, other VTU encodings or individual frames over 1 GiB.
+
+### Import an LS-DYNA dump
+
+`d3dump` is a private version-locked LS-DYNA memory dump. The wizard requires the original model, an appropriate springback part-set ID and a licensed matching LS-DYNA build to run the bridge. OpenExplicit does not decode the dump.
+
+- For a small restart the script passes `r=d3dump…`. Keep the original processor count and matching memory settings. A full MPP restart passes `n=d3full…` and includes the full model and `*STRESS_INITIALIZATION`. See the [Ansys restart guide](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/lsdyna_imp_an/lsdi_restart_d3dump.html).
+- The wizard requests one restart cycle with `NCYCLE=1` on the execution line and `*INTERFACE_SPRINGBACK_LSDYNA` in `extract.k`. See the [R12 execution options](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=375) and [Ansys springback restart example](https://lsdyna.ansys.com/when-i-used-the-seamless-method-to-do-both-forming/).
+- Use **Export script** for MPI launchers or site-specific memory, rank and license settings. Review `extract.sh` or `extract.cmd`, run it on that system and import `next-stage.k` after it writes ASCII `dynain`. **Extract and queue** runs the selected executable directly, checks for a nonempty file and submits the new deck for preflight. Review `extraction.log`, material history counts, node IDs and time before relying on a transfer. A restart cycle advances state. Some models require editing the base deck or springback cards for the installed release.
+
+### Remote SSH
+
+Supply an OpenSSH alias or `user@host` with working noninteractive authentication and a known host key. The host needs a POSIX shell and `openexplicit` on its noninteractive PATH. SSH mode streams a single self-contained `.k` to a new private `~/oe-…` directory, requests the GPU backend and streams JSONL and logs back. Local checkpoints, separate dynain paths and `*INCLUDE` trees are rejected. Hardware readings remain local. Set the required output formats before launch. On completion SCP copies the results tree, including solver defaults and sense-switch files, into the local run directory. Remote files remain for recovery. Check the host after a connection loss before restarting a job.
+
+## Build from source
+
+Use Node 22.13+ in the 22.x line, npm, current stable Rust, CMake 3.24+, C++17 and the [Tauri v2 platform prerequisites](https://v2.tauri.app/start/prerequisites/). Run from the repository root on macOS or Linux.
+
+```sh
+cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+cmake --build build_portable --target test_m16_hardware_plugin --parallel 4
+ctest --test-dir build_portable -R test_m16_hardware_plugin --output-on-failure
+cp build_portable/openexplicit desktop/src-tauri/resources/
+if test -f build_portable/libopenexplicit_cuda.so; then
+  cp build_portable/libopenexplicit_cuda.so desktop/src-tauri/resources/
+fi
+cd desktop
+npm install
+npm test
+npm run build
+cd src-tauri
+cargo test
+cd ..
+npm run tauri -- build --no-bundle
+```
+
+On clean Windows hosts, install WebView2 and the x64 Visual C++ Redistributable for the portable binaries. The CLI targets the [UTF-8 process code page](https://learn.microsoft.com/en-us/windows/apps/design/globalizing/use-utf8-code-page) for international paths on Windows 10 version 1903 and newer. Use UTF-8 for deck text.
+
+Windows PowerShell uses the Release configuration. Run the same npm and cargo steps after staging.
+
+```powershell
+cmake -S . -B build_portable -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+cmake --build build_portable --config Release --target test_m16_hardware_plugin --parallel 4
+ctest --test-dir build_portable -C Release -R test_m16_hardware_plugin --output-on-failure
+Copy-Item build_portable/Release/openexplicit.exe desktop/src-tauri/resources/
+if (Test-Path build_portable/Release/openexplicit_cuda.dll) {
+    Copy-Item build_portable/Release/openexplicit_cuda.dll desktop/src-tauri/resources/
+}
+Set-Location desktop
+```
+
+Use `-DOPENEXPLICIT_ENABLE_CUDA=OFF` to skip the toolkit or specify an explicit CUDA architecture on build machines without a GPU. Stage only matching CLI and plugin builds. `npm run tauri -- dev` starts the native workbench. `npm run dev` starts the browser fixture. Replace `--no-bundle` with `--bundles app`, `--bundles dmg`, `--bundles msi` or `--bundles deb,appimage` on the corresponding OS. Regenerate icons with `python3 desktop/generate_icons.py` from the repository root.
+
+The [release workflow](../.github/workflows/release.yml) runs on a `vX.Y.Z` tag or a manually selected existing tag. It stages matching binaries, checks CLI dependencies, builds native packages and publishes SHA256SUMS.txt with the assets. On a fresh checkout without a lockfile the workflow resolves npm metadata before running `npm ci`. The desktop dependencies require registry access or a populated cache. The C++ CPU build remains independent of npm and Rust.

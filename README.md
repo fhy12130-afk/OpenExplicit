@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.9.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.0.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,23 @@ OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DY
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.9.0）
+## M16 · OpenExplicit Desktop 与便携版求解器
+
+从[发布页](https://github.com/fhy12130-afk/OpenExplicit/releases)选择 Windows x64（MSI 或便携 ZIP）、Linux x64（AppImage、DEB 或 CLI 压缩包）或 macOS arm64（DMG 或 CLI 压缩包）。用 `SHA256SUMS.txt` 核对下载文件。命令行求解器可以独立运行。
+
+[桌面工作站](desktop/README.md)支持中英文切换。拖入 `.k` 或文件夹，点击红色阻塞项定位原始卡片，确认内存和显存余量后顺序运行。可查看能量和时间步曲线、发送控制命令、旋转原尺度 VTU 网格、用 `dynain` 串联阶段或提交独立输入卡到 SSH 主机。导入专有 `d3dump` / `d3full` 需要用户提供匹配版本的 LS-DYNA 执行单循环重启。
+
+```sh
+cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+cmake --build build_portable --config Release --target openexplicit --parallel 4
+./build_portable/openexplicit --detect-hardware --json
+./build_portable/openexplicit --check-deck examples/m9_impact.k --json
+./build_portable/openexplicit --peek-lines examples/m9_impact.k:42:2
+```
+
+动态选项默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。动态版在缺少驱动、可用设备或兼容插件时将 GPU 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。macOS 使用 CPU。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
+
+## 核心架构与已落地特性（v2.0.0）
 
 ```mermaid
 flowchart TD
@@ -321,7 +337,9 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | `--d3eigv PATH` | `d3eigv` | 写出二进制振型文件族 |
 | `--post-modal N` | 关闭 | 时间积分结束后比较参考与最终状态的前 N 阶频率 |
 | `--threads auto` 或 `--threads N` | `1` | 设置 CPU 线程数，`0` 或 `auto` 使用硬件并发线程数 |
-| `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2，可加 `--json PATH` |
+| `--detect-hardware [--json]` | 空 | 查看逻辑处理器、内存、驱动、插件状态和 GPU 列表 |
+| `--peek-lines FILE:LINE[:RADIUS]` | 半径 3 | 以 JSON 输出从 1 起计的源文件行号与上下文 |
+| `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2。`--json` 输出到标准输出，`--json PATH` 写入文件 |
 | `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联或通过 `*INCLUDE` 读取 `*INITIAL_STRESS_{SOLID,BEAM,SHELL}` 初态） |
 | `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
 | `--d3plot PATH` | 空 | 原始网格与真实变形分卷，和 PVD 共用动画间隔 |
@@ -351,6 +369,7 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 
 ```text
 OpenExplicit/
+├── desktop/                         # Tauri v2 宿主、React 工作站、VTU 预览及桌面测试
 ├── CMakeLists.txt                   # 跨平台构建入口（自动探测 CUDA / Threads / Python3，支持零依赖纯 CPU）
 ├── check.cmd                        # Windows 一键编译与 CTest 验收脚本（自动适配 VS / CUDA / 纯 CPU）
 ├── check.cu                         # CUDA 设备与核函数启动冒烟自检
@@ -423,6 +442,7 @@ OpenExplicit/
 - [x] **M13 / v1.5.0** 增加 Johnson–Cook、三种独立 EOS、四种岩土材料及按需分配的扩展历史。
 - [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
 - [x] **M15 / v1.9.0** 支持实体热力双向耦合、饱和土有效应力、孔压消散与场变量续算。
+- [x] **M16 / v2.0.0** 增加可选 CUDA 插件、桌面工作站、硬件探测、内存估算和三平台发布流程。
 
 ---
 

@@ -6,6 +6,8 @@
 #include "implicit/unified_solver.hpp"
 #include "io/k_reader.hpp"
 #include "io/output_writer.hpp"
+#include "common/hardware_info.hpp"
+#include "gpu/cuda_plugin_loader.hpp"
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
 #include "gpu/structural_gpu.hpp"
@@ -23,6 +25,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -33,7 +36,9 @@ namespace {
 using namespace fhy;
 
 constexpr char usage_body[] = R"( [options]
-  --check-deck PATH.k          Check syntax and keyword support; exit 2 for blockers
+  --detect-hardware [--json]   CPU, memory and NVIDIA availability
+  --peek-lines FILE:LINE[:RADIUS]  Raw source context as JSON (1-based line, default radius 3)
+  --check-deck PATH.k [--json [PATH]]  Preflight, exit 2 for blockers; bare --json writes stdout
   --deck PATH.k                Structural run from a supported LS-DYNA keyword deck
   --rc-column PRESET           intact, pre_damaged or crater (4 mm stroke in 0.015 s)
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
@@ -90,6 +95,7 @@ struct Options {
     std::string deck, check_deck, rc_column, vtk, vtu;
     std::string implicit_solver="auto", eigout, d3eigv;
     int post_modal=0;
+    bool json_stdout=false;
     OutputOptions output;
     std::set<std::string> supplied;
     bool has(const char* flag) const { return supplied.count(flag)!=0; }
@@ -112,6 +118,10 @@ Options parse(int argc, char** argv) {
     for (int i = 1; i < argc;) {
         const std::string key = argv[i++];
         o.supplied.insert(key);
+        if (key=="--json" && (i==argc || std::string(argv[i]).find("--")==0)) {
+            o.json_stdout=true;
+            continue;
+        }
         if (key=="--no-erosion" && (i==argc || std::string(argv[i]).find("--")==0)) {
             c.enable_erosion = false;
             continue;
@@ -213,6 +223,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--save-dynain") o.save_dynain = value;
         else throw invalid();
     }
+    if (o.json_stdout && (o.check_deck.empty() || !o.json.empty()))
+        throw std::invalid_argument("Bare --json requires --check-deck or --detect-hardware");
     if (!o.check_deck.empty()) {
         for (const auto& flag : o.supplied)
             if (flag!="--check-deck" && flag!="--json")
@@ -273,7 +285,14 @@ Options parse(int argc, char** argv) {
     }
     if (!o.has("--sample-every") && !o.csv.empty()) c.sample_every = 100;
     if (!o.structural()) c.validate();
-#ifndef FHY_HAS_CUDA
+#ifdef FHY_DYNAMIC_CUDA_PLUGIN
+    if (o.backend == "gpu" && !cuda_backend(CudaProbe::FirstUsable).available()) {
+        std::cerr << "CUDA backend unavailable; falling back to CPU\n";
+        o.backend = "cpu";
+        // The structural path also needs to override the deck's thread count.
+        if (o.supplied.insert("--threads").second) c.threads = 0;
+    }
+#elif !defined(FHY_HAS_CUDA)
     if (o.backend == "gpu") throw std::invalid_argument("This build has no CUDA backend");
 #endif
     return o;
@@ -387,7 +406,9 @@ BarResult run(const Options& o) {
     if (!o.load_dynain.empty()) apply_dynain_solid_state(initial,mesh,o.config,o.load_dynain);
     BarWriter<Real> writer(bar,o.output);
     auto solve = solve_cpu_stream<Real>;
-#ifdef FHY_HAS_CUDA
+#ifdef FHY_DYNAMIC_CUDA_PLUGIN
+    if (o.backend == "gpu") solve = solve_plugin_bar<Real>;
+#elif defined(FHY_HAS_CUDA)
     if (o.backend == "gpu") solve = solve_gpu_stream<Real>;
 #endif
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
@@ -601,30 +622,103 @@ std::string json_string(const std::string& s) {
     return out+'"';
 }
 
+void report_hardware(bool json) {
+    const auto h = hardware_info();
+    const auto& cuda = cuda_backend();
+    if (!json) {
+        std::cout << h.os << ' ' << h.arch << " | " << h.cpu_cores << " logical CPUs | RAM "
+                  << h.ram_available_mb << " / " << h.ram_total_mb << " MiB available\n"
+                  << "CUDA driver: " << (cuda.driver_available ? "found" : "unavailable")
+                  << ", plugin: " << (cuda.plugin_loaded ? "loaded" : "not loaded")
+                  << ", GPU backend: " << (cuda.available() ? "ready" : "unavailable") << '\n';
+        for (const auto& gpu : cuda.devices)
+            std::cout << '[' << gpu.index << "] " << gpu.name << " | VRAM " << gpu.vram_free_mb
+                      << " / " << gpu.vram_total_mb << " MiB free | SM " << gpu.compute_major
+                      << '.' << gpu.compute_minor << '\n';
+        return;
+    }
+    std::cout << "{\"cpu_cores\":" << h.cpu_cores << ",\"ram_total_mb\":" << h.ram_total_mb
+              << ",\"ram_available_mb\":" << h.ram_available_mb << ",\"os\":" << json_string(h.os)
+              << ",\"arch\":" << json_string(h.arch) << std::boolalpha
+              << ",\"cuda_driver_available\":" << cuda.driver_available
+              << ",\"cuda_plugin_loaded\":" << cuda.plugin_loaded
+              << ",\"cuda_available\":" << cuda.available() << ",\"gpus\":[";
+    bool first = true;
+    for (const auto& gpu : cuda.devices) {
+        std::cout << (first ? "" : ",") << "{\"index\":" << gpu.index << ",\"name\":" << json_string(gpu.name)
+                  << ",\"vram_total_mb\":" << gpu.vram_total_mb << ",\"vram_free_mb\":" << gpu.vram_free_mb
+                  << ",\"compute_cap\":\"" << gpu.compute_major << '.' << gpu.compute_minor << "\"}";
+        first = false;
+    }
+    std::cout << "]}\n";
+}
+
+void peek_lines(std::string path) {
+    // Parse numeric suffixes from the right, preserving Windows drive letters.
+    const auto take_number = [&path](std::size_t& n) {
+        const auto pos = path.rfind(':');
+        if (pos == std::string::npos) return false;
+        const auto end = path.data() + path.size();
+        const auto parsed = std::from_chars(path.data() + pos + 1, end, n);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return false;
+        path.resize(pos);
+        return true;
+    };
+    std::size_t last = 0, line = 0, radius = 3;
+    if (!take_number(last)) throw std::invalid_argument("Expected FILE:LINE[:RADIUS]");
+    if (take_number(line)) radius = last;
+    else line = last;
+    if (path.empty() || !line || radius > std::numeric_limits<std::size_t>::max() - line)
+        throw std::invalid_argument("Invalid file, line or radius");
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open " + path);
+    const auto start = line > radius ? line - radius : 1;
+    std::ostringstream result;
+    result << "{\"file\":" << json_string(path) << ",\"line\":" << line
+           << ",\"start_line\":" << start << ",\"lines\":[";
+    std::string raw;
+    std::size_t n = 0;
+    while (n < line + radius && std::getline(input, raw)) {
+        if (++n < start) continue;
+        if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+        result << (n == start ? "" : ",") << "{\"num\":" << n << ",\"text\":" << json_string(raw)
+               << ",\"highlight\":" << (n == line ? "true" : "false") << '}';
+    }
+    if (n < line || input.bad()) throw std::runtime_error("Cannot read requested line in " + path);
+    std::cout << result.str() << "]}\n";
+}
+
 int report_deck(const Options& o) {
     const auto report = check_k_deck(o.check_deck);
     const auto& supported = report.supported;
     const auto& ignored = report.compat_ignored;
     const auto& blockers = report.unsupported_blockers;
-    std::cout << o.check_deck << (blockers.empty() ? "  OK\n" : "  BLOCKED\n")
-              << "| Raw nodes | Solids | Beams | Shells | Discretes | Masses | Parts | Curves | Blockers |\n"
-              << "|----------:|-------:|------:|-------:|----------:|-------:|------:|-------:|---------:|\n"
-              << "| " << report.raw_node_count << " | " << report.raw_solid_count
-              << " | " << report.raw_beam_count << " | " << report.raw_shell_count
-              << " | " << report.raw_discrete_count << " | " << report.raw_mass_count << " | " << report.part_count
-              << " | " << report.curve_count << " | " << blockers.size() << " |\n"
-              << "| Support | Keyword | Count or location |\n|:---|:---|:---|\n";
-    for (const auto& k : supported)
-        std::cout << "| Supported | " << k.first << " | " << k.second << " |\n";
-    for (const auto& k : ignored)
-        std::cout << "| CompatIgnored | " << k.first << " | " << k.second << " |\n";
-    for (const auto& k : blockers)
-        std::cout << "| UnsupportedBlocker | " << k.keyword << ' ' << k.reason
-                  << " | " << k.file << ':' << k.line << " |\n";
-    if (!o.json.empty()) {
-        for (const auto& path : report.files)
-            if (same_path(o.json,path)) throw std::invalid_argument("Cannot overwrite an input deck");
-        auto out = output_file(o.json);
+    if (!o.json_stdout) {
+        std::cout << o.check_deck << (blockers.empty() ? "  OK\n" : "  BLOCKED\n")
+                  << "| Raw nodes | Solids | Beams | Shells | Discretes | Masses | Parts | Curves | Blockers |\n"
+                  << "|----------:|-------:|------:|-------:|----------:|-------:|------:|-------:|---------:|\n"
+                  << "| " << report.raw_node_count << " | " << report.raw_solid_count
+                  << " | " << report.raw_beam_count << " | " << report.raw_shell_count
+                  << " | " << report.raw_discrete_count << " | " << report.raw_mass_count << " | " << report.part_count
+                  << " | " << report.curve_count << " | " << blockers.size() << " |\n"
+                  << "| Support | Keyword | Count or location |\n|:---|:---|:---|\n";
+        for (const auto& k : supported)
+            std::cout << "| Supported | " << k.first << " | " << k.second << " |\n";
+        for (const auto& k : ignored)
+            std::cout << "| CompatIgnored | " << k.first << " | " << k.second << " |\n";
+        for (const auto& k : blockers)
+            std::cout << "| UnsupportedBlocker | " << k.keyword << ' ' << k.reason
+                      << " | " << k.file << ':' << k.line << " |\n";
+    }
+    if (!o.json.empty() || o.json_stdout) {
+        std::ofstream file;
+        if (!o.json_stdout) {
+            for (const auto& path : report.files)
+                if (same_path(o.json,path)) throw std::invalid_argument("Cannot overwrite an input deck");
+            file = output_file(o.json);
+        }
+        std::ostream& out = o.json_stdout ? std::cout : file;
+        const auto memory = estimate_memory(report);
         out << "{\n  \"deck\": " << json_string(o.check_deck)
             << ",\n  \"raw_node_count\": " << report.raw_node_count
             << ",\n  \"raw_element_count\": " << report.raw_element_count
@@ -634,7 +728,15 @@ int report_deck(const Options& o) {
             << ",\n  \"raw_discrete_count\": " << report.raw_discrete_count
             << ",\n  \"raw_mass_count\": " << report.raw_mass_count
             << ",\n  \"part_count\": " << report.part_count
-            << ",\n  \"curve_count\": " << report.curve_count;
+            << ",\n  \"curve_count\": " << report.curve_count
+            << ",\n  \"counts\": {\"nodes\": " << report.raw_node_count
+            << ", \"elements\": " << report.raw_element_count << ", \"solids\": " << report.raw_solid_count
+            << ", \"beams\": " << report.raw_beam_count << ", \"shells\": " << report.raw_shell_count
+            << ", \"discretes\": " << report.raw_discrete_count << ", \"masses\": " << report.raw_mass_count
+            << ", \"parts\": " << report.part_count << ", \"curves\": " << report.curve_count << '}'
+            << ",\n  \"estimated_cpu_ram_mb\": " << memory.cpu_ram_mb
+            << ",\n  \"estimated_gpu_vram_fp32_mb\": " << memory.gpu_vram_fp32_mb
+            << ",\n  \"estimated_gpu_vram_fp64_mb\": " << memory.gpu_vram_fp64_mb;
         const auto counts = [&](const char* label, const auto& group) {
             out << ",\n  \"" << label << "\": {";
             bool first = true;
@@ -654,7 +756,7 @@ int report_deck(const Options& o) {
                 << ", \"reason\": " << json_string(k.reason) << '}';
         }
         out << "]\n}\n";
-        out.close();
+        if (file.is_open()) file.close();
     }
     return blockers.empty() ? 0 : 2;
 }
@@ -992,7 +1094,9 @@ void run_structural(const Options& o) {
     if (!o.load_ckpt.empty()) initial = load_structural_checkpoint(o.load_ckpt,m);
     StructuralWriter<T> writer(m,o.output);
     auto solve = solve_structural_cpu_stream<T>;
-#ifdef FHY_HAS_CUDA
+#ifdef FHY_DYNAMIC_CUDA_PLUGIN
+    if (o.backend=="gpu") solve = solve_plugin_structural<T>;
+#elif defined(FHY_HAS_CUDA)
     if (o.backend=="gpu") solve = solve_structural_gpu_stream<T>;
 #endif
     auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,(writer.schedule.enabled || writer.control) ? &writer : nullptr);
@@ -1014,6 +1118,16 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
             std::cout << "Usage: " << prog << usage_body;
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--detect-hardware") {
+            if (argc > 3 || (argc == 3 && std::string(argv[2]) != "--json"))
+                throw std::invalid_argument("Expected --detect-hardware [--json]");
+            report_hardware(argc == 3);
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--peek-lines") {
+            peek_lines(argv[2]);
             return 0;
         }
         const auto options = parse(argc, argv);

@@ -18,3 +18,13 @@ __pycache__/
 # Native LS-DYNA implementations are source files.
 !src/io/d3plot_*.hpp
 !src/io/binout_*.hpp
+
+# Desktop builds and staged solver sidecars
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+/desktop/src-tauri/resources/*
+!/desktop/src-tauri/resources/README.txt
+!/desktop/src/components/D3dumpWizardModal.tsx
+/release/

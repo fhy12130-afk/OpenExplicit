@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Only the local workbench may request file dialogs and job events.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

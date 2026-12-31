@@ -101,8 +101,9 @@
 - [x] 接入 CPU 与 CUDA、v6 检查点、VTU/PVD、d3plot 温度和两类时程。见[关键字和解析解对照](STRUCTURAL.md#m15-solid-multiphysics)。
 - [ ] 在具备 CUDA 设备的环境实测 M15 全套后端对照，补充独立求解器对照。
 
-## M16 · v2.0 Kernel-First 路线
+## M16 · 桌面工作站与动态后端（`v2.0.0`）
 
-优先在 CLI 内核逐段打通广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
-
-- [ ] **M16 · `v2.0.0`** 动态 CUDA 插件拆分（`openexplicit_cuda.{dll,so}`，无 N 卡零崩溃退回 CPU）与 **OpenExplicit Desktop**（Tauri v2 类 LS-Run 跨平台软件，三端安装包自动发布）。
+- [x] 拆分 Windows / Linux CUDA 模块，加入[驱动探测、CPU 回退、内存估算与源码定位](STRUCTURAL.md#m16-portable-backend-and-inspection)。静态测试路径继续直接链接 GPU 后端。
+- [x] [OpenExplicit Desktop](desktop/README.md) 支持串行队列、独立子进程、实时监测、控制命令、原尺度 VTU 预览、阶段串联、LS-DYNA 提取脚本和独立输入卡 SSH 计算。
+- [x] [发布工作流](.github/workflows/release.yml) 生成 Windows x64、Linux x64、macOS arm64 安装包和便携包，汇总 SHA256 校验值。
+- [x] 已完成 macOS 20/20 CTest、Ubuntu `g++ 13.3 -Werror` 动态插件零 CUDA 链接实测、前端 `npm run build` + 3/3 队列测试、Tauri v2 完整 `cargo test` 12/12 及实机打包原生 `OpenExplicit Desktop.app`（`17.50 MiB`，内置 CLI 可运行）；Windows/Linux/macOS 三端安装包由 `.github/workflows/release.yml` 自动构建并上传至 Release `v2.0.0`。

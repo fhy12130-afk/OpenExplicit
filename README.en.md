@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.9.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.0.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,23 @@ OpenExplicit is a C++17 implicit and explicit finite element solver for impact, 
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.9.0)
+## M16 · OpenExplicit Desktop and portable CLI
+
+Choose a package on the [releases page](https://github.com/fhy12130-afk/OpenExplicit/releases). Windows x64 has an MSI and a portable ZIP. Linux x64 has an AppImage, DEB and CLI tarball. macOS arm64 has a DMG and CLI tarball. Check the assets against `SHA256SUMS.txt`.
+
+[Desktop](desktop/README.md) runs the CLI as a child process. Switch from Chinese to English with **EN**. Drop a deck or folder, inspect blocking source lines, compare memory estimates with free capacity and run jobs in sequence. View live energy and timestep charts, send sense switches, inspect a true-scale VTU mesh, chain a dynain stage or run a self-contained deck over SSH. Importing private d3dump or d3full files requires a matching licensed LS-DYNA installation for a one-cycle restart.
+
+```sh
+cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+cmake --build build_portable --config Release --target openexplicit --parallel 4
+./build_portable/openexplicit --detect-hardware --json
+./build_portable/openexplicit --check-deck examples/m9_impact.k --json
+./build_portable/openexplicit --peek-lines examples/m9_impact.k:42:2
+```
+
+Dynamic loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. If the driver, device or compatible plugin is missing, the portable CLI runs GPU requests on CPU using the specified thread count or all logical CPUs by default. macOS uses CPU. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
+
+## Architecture & Features (v2.0.0)
 
 ```mermaid
 flowchart TD
@@ -249,7 +265,9 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 
 | Option | Effect |
 |---|---|
-| `--check-deck PATH.k` | Inspect the deck without solving. Optionally add `--json PATH`. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
+| `--detect-hardware [--json]` | Inspect the CPU, RAM, NVIDIA driver, plugin and device list. |
+| `--peek-lines FILE:LINE[:RADIUS]` | Read a 1-based source line with context as JSON. The default radius is 3. |
+| `--check-deck PATH.k` | Inspect the deck without solving. Use `--json` for stdout or `--json PATH` for a file. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
 | `--deck PATH.k` | Assemble and solve a structural model, including any `*INCLUDE` files. |
 | `--backend cpu\|gpu` | Select CPU (default) or a CUDA build with an NVIDIA device. |
 | `--implicit-solver auto\|ldl\|pcg` | Choose the implicit equilibrium solver. The default is `auto`. |
@@ -301,6 +319,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M13 / v1.5.0** adds Johnson–Cook, three independent equations of state, four soil models and optional history storage.
 - [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
 - [x] **M15 / v1.9.0** adds thermal and Biot coupling for solids, with scalar histories and restart.
+- [x] **M16 / v2.0.0** adds the optional CUDA plugin, desktop workbench, hardware inventory, memory estimates and three-platform release workflow.
 
 ---
 

@@ -2,8 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
-    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -32,7 +30,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M15)
+      - name: Run full CTest suite (M1–M16)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI smoke test (decks, native databases, live control and restart)
@@ -266,7 +264,49 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
+      - name: Build split CUDA plugin and check driverless startup
+        run: |
+          cmake -S . -B portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON -DCMAKE_CUDA_ARCHITECTURES=89
+          cmake --build portable --parallel 2 --target openexplicit_cuda test_m16_hardware_plugin
+          ldd portable/openexplicit > dependencies.txt
+          cat dependencies.txt
+          if grep -Ei 'libcuda|openexplicit_cuda' dependencies.txt; then exit 1; fi
+          ctest --test-dir portable -R test_m16_hardware_plugin --output-on-failure
+          python3 tests/m16_mock_loader.py portable/openexplicit
+
+  desktop-verify:
+    name: Tauri host, frontend and portable CPU sidecar
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare native libraries and driverless CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+          cmake -S . -B portable -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Werror -DOPENEXPLICIT_ENABLE_CUDA=OFF -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+          cmake --build portable --target test_m16_hardware_plugin --parallel 4
+          ctest --test-dir portable -R test_m16_hardware_plugin --output-on-failure
+          python3 tests/m16_mock_loader.py portable/openexplicit
+          cp portable/openexplicit desktop/src-tauri/resources/
+      - name: Compile TypeScript and bundle React
+        working-directory: desktop
+        run: |
+          if [ ! -f package-lock.json ]; then npm install --package-lock-only --ignore-scripts; fi
+          npm ci && npm run build
+          npm test
+      - name: Exercise Rust commands against the staged sidecar
+        working-directory: desktop/src-tauri
+        env:
+          OPENEXPLICIT_TEST_CLI: ${{ github.workspace }}/portable/openexplicit
+        run: cargo test
+      - name: Check native desktop build
+        working-directory: desktop
+        run: npm run tauri -- build --no-bundle
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})

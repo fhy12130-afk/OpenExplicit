@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.9.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.0.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -12,7 +12,7 @@ This reference covers the structural `--deck` reader. It lists the base keyword 
 ./build/openexplicit --check-deck examples/m9_impact.k --json compatibility.json
 ```
 
-Only `--json PATH` may accompany `--check-deck PATH`. The [CLI](apps/fhy_gpufem_bench.cpp) parses includes and parameters without constructing a solver. Counts cover raw records before deletion, rigid-body merging or mass-set expansion. The report groups occurrences by normalized keyword in `supported` and `compat_ignored` and lists individual `unsupported_blockers` with keyword, file, line and reason. A reason can be empty for an unknown name.
+Use `--json` for a single JSON document on stdout or `--json PATH` to save the same document and print the human-readable tables. The other solve flags are excluded. See [M16 inspection](#m16-portable-backend-and-inspection) for memory estimates and raw source lookup. The [CLI](apps/fhy_gpufem_bench.cpp) parses includes and parameters without constructing a solver. Counts cover raw records before deletion, rigid-body merging or mass-set expansion. The report groups occurrences by normalized keyword in `supported` and `compat_ignored` and lists individual `unsupported_blockers` with keyword, file, line and reason. A reason can be empty for an unknown name.
 
 | Exit | Meaning | Next step |
 |---|---|---|
@@ -1172,3 +1172,51 @@ The CPU FP64 results below use the input geometry and time curves from the R12 c
 | Maximum absolute global horizontal resultant / normal force | 0.3780 | includes tilted normal |
 
 **The full-resolution buckling maximum exceeds the requested interval.** The reference driver requests SPCFORC every 0.4 ms and prints every fifth record in a 20 ms run. Only the printed cadence misses the transient near 5.2 ms. The CTest checks the printed comparison, the post-buckling force, and convergence of the full peak when halving the time step. Reducing TSSFAC from 0.8 to 0.2 changes the maximum from 48.695 to 48.700 kN. A comparison against the full R12 SPCFORC history is still open.
+
+## M16 portable backend and inspection
+
+```sh
+cmake -S . -B portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
+cmake --build portable --config Release --target test_m16_hardware_plugin --parallel 4
+ctest --test-dir portable -C Release -R test_m16_hardware_plugin --output-on-failure
+./portable/openexplicit --detect-hardware --json
+./portable/openexplicit --check-deck examples/m9_impact.k --json
+./portable/openexplicit --peek-lines examples/m9_impact.k:42:2
+```
+
+Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. With no toolkit, the same dynamic configuration produces a CPU CLI that can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. With Python available the CTest inventory is 20 CPU tests, plus `cuda_smoke` on CUDA builds. Run the entire CUDA suite only with a usable device.
+
+### Loader and inventory
+
+The [loader](src/gpu/cuda_plugin_loader.cpp) probes the system NVIDIA driver and initializes the driver API before opening a module. Linux looks for `libcuda.so.1` and a sibling `libopenexplicit_cuda.so`. Windows uses the system `nvcuda.dll` and sibling `openexplicit_cuda.dll`. macOS reports no CUDA backend. Set `OPENEXPLICIT_CUDA_PLUGIN_PATH` to the exact trusted module or its directory to override the sibling lookup. An invalid override suppresses the sibling lookup. A CPU solve needs no driver probe.
+
+The portable executable links only the host solver and platform loader. The shared module links the CUDA runtime statically. The [C ABI table](src/gpu/cuda_plugin_api.hpp) returned by `openexplicit_cuda_api` contains a version, inventory function, FP32 and FP64 bar and structural entry points and implicit GPU operations. The loader checks the version and every function slot. Solver inputs and results are opaque C++ objects. **Distribute the CLI and plugin from the same build** with matching layouts, compiler, STL and runtime. Solver exceptions become bounded error strings at the module boundary.
+
+A missing driver, unusable device, absent module or invalid table makes a dynamic `--backend gpu` request select CPU before the solve starts. A warning goes to stderr. An explicit thread count is retained, otherwise the pool uses hardware concurrency. The run summary records the actual backend. Errors during an active GPU solve propagate to the caller. Retrying a partially written run automatically could duplicate output.
+
+| Hardware JSON field | Interpretation |
+|---|---|
+| `os`, `arch`, `cpu_cores` | Platform, executable architecture and logical CPUs reported by the standard library, minimum 1. |
+| `ram_total_mb`, `ram_available_mb` | Physical memory and estimated available memory in MiB. macOS uses free plus inactive pages. |
+| `cuda_driver_available` | Driver library opened. Driver initialization and device enumeration may still fail. |
+| `cuda_plugin_loaded` | A valid dynamic module reported a usable device. Always false with static linkage. |
+| `cuda_available` | This build has a usable GPU backend. Desktop uses this flag to enable GPU execution. |
+| `gpus` | Array of `index`, `name`, `vram_total_mb`, `vram_free_mb` and `compute_cap` (e.g. `"8.9"`). The driver can enumerate hardware even without the plugin. Free capacity may be zero when a device context cannot be queried. |
+
+The [M16 CLI test](tests/test_m16_hardware_plugin.cpp) exercises missing-plugin fallback and checks numerical agreement on a GPU-equipped dynamic build. On Linux, `python3 tests/m16_mock_loader.py portable/openexplicit` also checks discovery order, missing symbols and ABI mismatch using test libraries in a temporary directory. The fixtures exercise dispatch only.
+
+### Preflight memory estimates
+
+The `counts` object contains `nodes`, `elements`, `solids`, `beams`, `shells`, `discretes`, `masses`, `parts` and `curves`. The original flat fields remain available. The [estimator](src/common/hardware_info.hpp) multiplies each raw record count by its row weight in bytes, sums the products, rounds up to whole MiB and applies a 16 MiB floor.
+
+| JSON field | Node | Solid | Beam | Shell | Discrete | Mass |
+|---|---:|---:|---:|---:|---:|---:|
+| `estimated_cpu_ram_mb` | 352 | 1024 | 1152 | 1536 | 256 | 128 |
+| `estimated_gpu_vram_fp32_mb` | 224 | 608 | 640 | 896 | 160 | 64 |
+| `estimated_gpu_vram_fp64_mb` | 424 | 1152 | 1104 | 1664 | 288 | 96 |
+
+A MirrorFull-sized planning case with 1,200,000 nodes, 1,200,000 solids and 17,774 beams yields 1,595 MiB CPU, 963 MiB FP32 GPU and 1,823 MiB FP64 GPU. These are illustrative explicit-dynamics budgets. Actual peaks vary with topology, history slots, contacts, parser buffers, output and implicit fill-in. A job below the estimate threshold can still run out of memory.
+
+For a blocker pass its reported `file` and one-based physical `line` to `--peek-lines FILE:LINE[:RADIUS]`. It reads the original include before parameter replacement, preserving indentation and blank lines. The default radius is 3, and 0 returns just the selected line. The response contains `file`, `line`, `start_line` and `lines` with `num`, `text` and `highlight`. Missing files and invalid lines return 1.
+
+See the [desktop guide](desktop/README.md) for process isolation, live controls, the 1× preview, restart handoff and SSH output retrieval.
