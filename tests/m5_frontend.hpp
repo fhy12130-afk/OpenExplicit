@@ -79,7 +79,7 @@ inline void test() {
           report.raw_element_count==4 && report.part_count==2 && report.curve_count==1,
           "Raw deck statistics or includes");
     check(report.supported.at("*INCLUDE")==2 && report.supported.at("*PART")==2 &&
-          report.compat_ignored.at("*DATABASE_GLSTAT")==1 &&
+          report.supported.at("*DATABASE_GLSTAT")==1 &&
           report.compat_ignored.at("*CONTROL_MPP_DECOMPOSITION_METHOD")==1,
           "Compatibility keyword classification");
     const auto m = load_k_deck<double>(root);

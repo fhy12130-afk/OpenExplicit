@@ -1,9 +1,10 @@
 #include "common/rc_column.hpp"
+#include "common/dynain_io.hpp"
 #include "cpu/explicit_hex8_cpu.hpp"
 #include "cpu/structural_cpu.hpp"
 #include "cpu/thread_pool.hpp"
 #include "io/k_reader.hpp"
-#include "io/vtk_writer.hpp"
+#include "io/output_writer.hpp"
 #ifdef FHY_HAS_CUDA
 #include "gpu/explicit_hex8_gpu.hpp"
 #include "gpu/structural_gpu.hpp"
@@ -55,7 +56,12 @@ constexpr char usage_body[] = R"( [options]
   --load-ckpt PATH             Resume with matching mesh, precision and physical inputs
   --save-ckpt PATH             Save final state including the next kick's resistance
   --load-dynain PATH           Import K&C stress/history at t=0 or overlay on --load-ckpt
-  --save-dynain PATH           Export K&C *INITIAL_STRESS_SOLID with one-based element IDs
+  --save-dynain PATH           Export 1x deformed nodes and material histories for next stage
+  --vtu PATH.vtu               Final binary XML unstructured grid at true 1x deformation
+  --pvd PATH.pvd               ParaView time series, includes initial and final states
+  --plot-dt S | --plot-every N Plot interval (default D3PLOT DT, sample cadence or 100 steps)
+  --db-dir DIR                 Write eight split LS-DYNA-style CSV histories
+  --db-dt S                    Global database interval (overrides deck DT and --sample-every)
   --vtk PATH                   Final unstructured grid at true 1x deformation
   --csv PATH                   Sample history, always including the final step
   --json PATH                  Run summary or structured --check-deck report
@@ -66,7 +72,8 @@ struct Options {
     SolverConfig config;
     std::string mesh = "s", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
-    std::string deck, check_deck, rc_column, vtk;
+    std::string deck, check_deck, rc_column, vtk, vtu;
+    OutputOptions output;
     std::set<std::string> supplied;
     bool has(const char* flag) const { return supplied.count(flag)!=0; }
     bool structural() const { return !deck.empty() || !rc_column.empty(); }
@@ -122,6 +129,15 @@ Options parse(int argc, char** argv) {
         else if (key == "--rc-column" &&
                  (value == "intact" || value == "pre_damaged" || value == "crater")) o.rc_column = value;
         else if (key == "--vtk") o.vtk = value;
+        else if (key == "--vtu") o.vtu=value;
+        else if (key == "--pvd") o.output.pvd=value;
+        else if (key == "--plot-every") o.output.plot_every=integer(1);
+        else if (key == "--plot-dt" || key == "--db-dt") {
+            const double dt=real();
+            if (!(dt>0)) throw invalid();
+            (key=="--plot-dt" ? o.output.plot_dt : o.output.db_dt)=dt;
+        }
+        else if (key == "--db-dir") o.output.db_dir=value;
         else if (key == "--threads") c.threads = value=="auto" ? 0 : integer(0);
         else if (key == "--nx") g.nx = integer(1);
         else if (key == "--ny") g.ny = integer(1);
@@ -173,8 +189,7 @@ Options parse(int argc, char** argv) {
         if (!o.rc_column.empty() && !o.deck.empty())
             throw std::invalid_argument("Choose one of --deck and --rc-column");
         const char* bar_only[] = {"--mesh","--nx","--ny","--nz","--material","--sigy","--etan",
-                                  "--beta","--profile","--y-offset","--cfl-every","--load-dynain",
-                                  "--save-dynain"};
+                                  "--beta","--profile","--y-offset","--cfl-every","--load-dynain"};
         for (const auto* key : bar_only)
             if (o.has(key)) throw std::invalid_argument(std::string(key)+" requires bar mode");
         if (!o.deck.empty() && (o.has("--delta") || o.has("--ramp")))
@@ -188,6 +203,13 @@ Options parse(int argc, char** argv) {
         g.nx = g.nz = o.mesh == "s" ? 10 : 50;
         g.ny = 5 * g.nx;
     }
+    if (o.output.plot_dt && o.output.plot_every)
+        throw std::invalid_argument("Choose --plot-dt or --plot-every");
+    if ((o.output.plot_dt || o.output.plot_every) && o.output.pvd.empty())
+        throw std::invalid_argument("Plot intervals require --pvd");
+    if (o.output.db_dt && o.output.db_dir.empty())
+        throw std::invalid_argument("--db-dt requires --db-dir");
+    if (o.has("--sample-every")) o.output.sample_every=c.sample_every;
     if (same_path(o.csv, o.json))
         throw std::invalid_argument("--csv and --json require different paths");
     const std::string* paths[] = {&o.csv,&o.json,&o.load_ckpt,&o.save_ckpt,&o.load_dynain,&o.save_dynain};
@@ -200,8 +222,8 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("Checkpoint paths must differ from CSV and JSON paths");
     for (const auto& path : {o.load_dynain, o.save_dynain}) {
         if (path.empty()) continue;
-        if (c.material != MaterialModel::KCConcrete)
-            throw std::invalid_argument("dynain requires --material kc");
+        if (!o.load_dynain.empty() && c.material!=MaterialModel::KCConcrete)
+            throw std::invalid_argument("--load-dynain requires --material kc");
         if (same_path(path, o.csv) || same_path(path, o.json) ||
             same_path(path, o.load_ckpt) || same_path(path, o.save_ckpt))
             throw std::invalid_argument("dynain paths must differ from CSV, JSON and checkpoint paths");
@@ -214,9 +236,46 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
+// Check all derived outputs too. In particular a springback include must
+// never be truncated by the default "dynain" name during a subsequent run.
+void check_outputs(const Options& o,const std::string& dynain,const std::vector<std::string>& input={}) {
+    namespace fs=std::filesystem;
+    std::vector<std::string> paths{o.csv,o.json,o.vtk,o.vtu,o.output.pvd,o.save_ckpt,dynain};
+    if (!o.output.db_dir.empty()) {
+        const char* const names[]={"glstat","matsum","spcforc","rcforc","rbdout","nodout","secforc","elout"};
+        for (const auto* name : names)
+            paths.push_back((fs::path(o.output.db_dir)/(std::string(name)+".csv")).string());
+    }
+    const auto file=fs::path(o.output.pvd);
+    const auto frames=file.parent_path()/(file.stem().string()+"_frames");
+    const auto reserved=[&](const std::string& p) {
+        if (p.empty() || o.output.pvd.empty()) return false;
+        const fs::path target(p);
+        return target.filename().string().find("frame_")==0 && target.extension()==".vtu" &&
+               same_path(fs::absolute(target).parent_path().string(),frames.string());
+    };
+    for (const auto& src : input)
+        if (reserved(src)) throw std::invalid_argument("Deck overlaps PVD frames: "+src);
+    for (std::size_t i=0; i<paths.size(); ++i) {
+        const auto& p=paths[i];
+        if (p.empty()) continue;
+        if (reserved(p) || (p!=o.save_ckpt && same_path(p,o.load_ckpt)) ||
+            (p!=dynain && same_path(p,o.load_dynain)))
+            throw std::invalid_argument("Conflicting output path: "+p);
+        for (const auto& src : input) if (same_path(src,p))
+            throw std::invalid_argument("Cannot overwrite input deck or include: "+p);
+        for (std::size_t j=0; j<i; ++j) if (same_path(p,paths[j]))
+            throw std::invalid_argument("Output paths must differ: "+p);
+    }
+}
+
 template <class Real>
 Result run(const Options& o) {
-    const auto mesh = make_bar<Real>(o.grid);
+    check_outputs(o,o.save_dynain);
+    StructuralModel<Real> bar;
+    bar.cfg=o.config;
+    bar.solid=make_bar<Real>(o.grid);
+    const auto& mesh=bar.solid;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     Checkpoint<Real> initial, final;
@@ -226,15 +285,23 @@ Result run(const Options& o) {
             throw std::invalid_argument("Restart requires a later --steps or --tend target");
     }
     if (!o.load_dynain.empty()) apply_dynain_solid_state(initial,mesh,o.config,o.load_dynain);
-    auto solve = solve_cpu<Real>;
+    BarWriter<Real> writer(bar,o.output);
+    auto solve = solve_cpu_stream<Real>;
 #ifdef FHY_HAS_CUDA
-    if (o.backend == "gpu") solve = solve_gpu<Real>;
+    if (o.backend == "gpu") solve = solve_gpu_stream<Real>;
 #endif
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
-    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty();
-    auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr);
+    const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty() || !o.vtu.empty();
+    auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr,
+                        writer.schedule.enabled ? &writer : nullptr);
+    writer.close();
+    if (!o.vtu.empty()) write_vtu(o.vtu,mesh,o.config,final);
     if (!o.save_ckpt.empty()) save_checkpoint(o.save_ckpt, final);
-    if (!o.save_dynain.empty()) write_dynain_solid_state(o.save_dynain,final,mesh,o.config);
+    if (!o.save_dynain.empty()) {
+        if (o.config.material==MaterialModel::KCConcrete)
+            write_dynain_solid_state(o.save_dynain,final,mesh,o.config,true);
+        else write_structural_dynain(o.save_dynain,bar,bar_snapshot(mesh,final,0));
+    }
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,mesh,o.config,final);
     result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return result;
@@ -568,6 +635,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         emit("rigid_beam_count",info.rigid_beam_count);
         emit("imported_solid_stress_count",info.imported_solid_stress_count);
         emit("imported_beam_stress_count",info.imported_beam_stress_count);
+        emit("imported_shell_stress_count",info.imported_shell_stress_count);
     }
     emit("solid_node_count",m.solid.node_count());
     emit("beam_node_count",m.beam_x.size());
@@ -698,13 +766,19 @@ void run_structural(const Options& o) {
     if (o.has("--damping")) { m.damping_global.clear(); c.damping = a.damping; }
     c.validate();
 
+    const std::string dynain=m.springback && o.save_dynain.empty() ? "dynain" : o.save_dynain;
+    check_outputs(o,dynain,info.input_files);
     StructuralState<T> initial;
     if (!o.load_ckpt.empty()) initial = load_structural_checkpoint(o.load_ckpt,m);
-    auto solve = solve_structural_cpu<T>;
+    StructuralWriter<T> writer(m,o.output);
+    auto solve = solve_structural_cpu_stream<T>;
 #ifdef FHY_HAS_CUDA
-    if (o.backend=="gpu") solve = solve_structural_gpu<T>;
+    if (o.backend=="gpu") solve = solve_structural_gpu_stream<T>;
 #endif
-    auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial);
+    auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,writer.schedule.enabled ? &writer : nullptr);
+    writer.close();
+    if (!dynain.empty()) write_structural_dynain(dynain,m,result.state);
+    if (!o.vtu.empty()) write_vtu(o.vtu,m,result.state);
     if (!o.save_ckpt.empty()) save_structural_checkpoint(o.save_ckpt,result.state);
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,m,result.state);
     report_structural(o,m,result,info,parse_s,elapsed(),result.state.step.step-initial.step.step);

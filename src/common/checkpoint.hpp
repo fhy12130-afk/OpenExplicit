@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fields.hpp"
+#include "output_schedule.hpp"
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,65 @@
 
 namespace fhy {
 namespace checkpoint_detail {
+
+// Let Step::next apply the same clipping and half-kick rules at a physical
+// output time as at tend. A fixed number of cycles keeps the original grid.
+FHY_HD inline bool advance_bar(Step& s,const SolverInputs& cfg,const OutputSchedule& schedule) {
+    if (!schedule.enabled || cfg.steps) return s.next(cfg);
+    SolverInputs clipped=cfg;
+    double dt=0;
+    schedule.clip(s.time,clipped.tend,dt);
+    return s.next(clipped);
+}
+
+// The top actuator follows the prescribed displacement. The assembled
+// resistance is work-conjugate to u (both negative under compression).
+struct BarWork {
+    double resistance=0, displacement=0, initial_ke=0, external=0;
+    FHY_HD void record(double force, double u, double ke, bool initial) {
+        // The nodal value includes FP32 rounding. Seed the initial pair
+        // without counting the pre-existing deformation on restart.
+        if (initial) initial_ke=ke;
+        else external+=.5*(resistance+force)*(u-displacement);
+        displacement=u;
+        resistance=force;
+    }
+    // The prescribed speed also accelerates the top's lumped mass.
+    FHY_HD double total(double ke) const { return external+(ke-initial_ke); }
+};
+
+template<class T>
+std::vector<int> actuator_nodes(const Mesh<T>& m, const OutputSchedule& schedule) {
+    std::vector<int> top;
+    if (schedule.enabled & OutputSchedule::databases)
+        for (int i=0; i<m.node_count(); ++i)
+            if (m.bc[i]&Top) top.push_back(i);
+    return top;
+}
+
+template<class T>
+bool free_work_needed(const Mesh<T>& m,const SolverConfig& cfg,const OutputSchedule& schedule) {
+    return (schedule.enabled & OutputSchedule::databases) &&
+           (cfg.damping || !m.load_x.empty() || !m.load_y.empty() || !m.load_z.empty());
+}
+
+// For free DOFs, power is load minus the damping force times the mean
+// velocity during this kick. The actuator already accounts for fixed axes.
+template<class T>
+FHY_HD void bar_move(const Fields<T>& a,int n,Vec<T> resistance,const Step& s,T damping,
+                     double* free_work) {
+    const auto before=free_work ? a.v.get(n) : Vec<T>{};
+    a.move(n,resistance,s,damping);
+    if (!free_work) return;
+    const auto after=a.v.get(n);
+    const auto mask=a.bc[n];
+    const double c=double(a.mass[n])*damping;
+    double power=0;
+    if (!(mask&LockX)) power+=((a.load_x ? a.load_x[n] : 0.)-c*before.x)*(double(before.x)+after.x);
+    if (!(mask&(Top|Bottom))) power+=((a.load_y ? a.load_y[n] : 0.)-c*before.y)*(double(before.y)+after.y);
+    if (!(mask&LockZ)) power+=((a.load_z ? a.load_z[n] : 0.)-c*before.z)*(double(before.z)+after.z);
+    free_work[n]+=.5*s.kick*power;
+}
 
 // Version 1 uses little-endian IEEE fields on the supported platforms.
 struct Hash {
@@ -142,7 +202,7 @@ struct Checkpoint {
         setup_hash = checkpoint_detail::setup(m,c);
     }
 
-    void validate(std::size_t nn, std::size_t ne) const {
+    void validate(std::size_t nn, std::size_t ne, bool initial_frame=false) const {
         const bool plastic = material == MaterialModel::J2Plastic;
         const bool cap = material == MaterialModel::CSCM;
         if (!nn || !ne || u.size() != 3*nn || v.size() != 3*nn ||
@@ -177,7 +237,7 @@ struct Checkpoint {
                 !std::isfinite(kc_visc_p[i]) || !std::isfinite(kc_eta_slope[i]) ||
                 !(kc_V_prev[i] >= 0 && std::isfinite(kc_V_prev[i])))
                 throw std::runtime_error("Invalid K&C history");
-        const bool fresh = nk && step.step == 0 && step.time == 0 && step.dt == 0 &&
+        const bool fresh = (nk || initial_frame) && step.step == 0 && step.time == 0 && step.dt == 0 &&
                            step.kick == 0 && step.stable_dt > 0 && until_cfl > 0;
         if (!fresh && !(step.step > 0 && std::floor(step.step) == step.step && step.time > 0 &&
               step.dt > 0 && step.stable_dt > 0 && step.kick > 0 && until_cfl > 0))
@@ -215,6 +275,14 @@ struct Checkpoint {
         }
         return out;
     }
+};
+
+template<class T>
+struct BarOutput {
+    OutputSchedule schedule{};
+    virtual bool needs_full_state() const { return true; }
+    virtual ~BarOutput() = default;
+    virtual void append(const Checkpoint<T>& state,unsigned mask,double external_work)=0;
 };
 
 namespace checkpoint_detail {

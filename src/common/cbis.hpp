@@ -310,10 +310,10 @@ CBIS<T> make_cbis(const Mesh<T>& mesh, const std::vector<Vec<T>>& x,
                   const std::vector<BeamElement<T>>& beams,
                   const std::vector<T>& beam_phys, int ncoup = 2) {
     mesh.validate();
-    constexpr auto limit = std::numeric_limits<int>::max();
+    constexpr auto max_index = std::numeric_limits<int>::max();
     if (ncoup < 0 || x.empty() || beams.empty() || beams.size() != beam_phys.size() ||
-        x.size() >= limit || mesh.X0.size() >= limit || mesh.nodes.size() > limit ||
-        beams.size() > (limit/8)/(2ULL+ncoup))
+        x.size() >= max_index || mesh.X0.size() >= max_index || mesh.nodes.size() > max_index ||
+        beams.size() > (max_index/8)/(2ULL+ncoup))
         throw std::invalid_argument("Invalid CBIS model or 32-bit CSR capacity exceeded");
     for (auto a : x)
         if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z))

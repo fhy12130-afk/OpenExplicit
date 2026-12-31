@@ -84,7 +84,7 @@ struct Keyword {
         static constexpr Text modeled[] = {
             "*KEYWORD","*TITLE","*END","*INCLUDE","*INCLUDE_PATH","*INCLUDE_PATH_RELATIVE",
             "*PARAMETER","*PARAMETER_EXPRESSION","*DELETE_PART","*DELETE_ELEMENT_SOLID",
-            "*DELETE_ELEMENT_BEAM","*NODE","*ELEMENT_SOLID","*ELEMENT_SOLID_TET4",
+            "*DELETE_ELEMENT_BEAM","*DELETE_ELEMENT_SHELL","*NODE","*ELEMENT_SOLID","*ELEMENT_SOLID_TET4",
             "*ELEMENT_BEAM","*PART","*SECTION_SOLID","*SECTION_BEAM","*HOURGLASS",
             "*ELEMENT_SHELL","*ELEMENT_SHELL_THICKNESS","*SECTION_SHELL","*CONTROL_SHELL",
             "*INTEGRATION_BEAM","*ELEMENT_DISCRETE","*SECTION_DISCRETE",
@@ -115,18 +115,20 @@ struct Keyword {
             "*CONTACT_ERODING_SURFACE_TO_SURFACE","*CONTACT_ERODING_NODES_TO_SURFACE",
             "*CONTACT_TIED_SURFACE_TO_SURFACE","*CONTACT_TIED_NODES_TO_SURFACE",
             "*CONTACT_TIED_SHELL_EDGE_TO_SURFACE","*DATABASE_CROSS_SECTION_PLANE",
-            "*INITIAL_STRESS_SOLID","*INITIAL_STRESS_BEAM"
-        };
-        static constexpr Text ignored[] = {
+            "*INITIAL_STRESS_SOLID","*INITIAL_STRESS_BEAM","*INITIAL_STRESS_SHELL",
+            "*DATABASE_BINARY_D3PLOT","*INTERFACE_SPRINGBACK_LSDYNA","*SET_SOLID_LIST",
             "*DATABASE_GLSTAT","*DATABASE_MATSUM","*DATABASE_RCFORC","*DATABASE_SPCFORC",
             "*DATABASE_RBDOUT","*DATABASE_NODOUT","*DATABASE_SECFORC","*DATABASE_ELOUT",
+        };
+        static constexpr Text ignored[] = {
             "*DATABASE_TRHIST","*DATABASE_TRACER","*DATABASE_EXTENT_BINARY",
-            "*INTERFACE_SPRINGBACK_LSDYNA","*CONTROL_ENERGY","*CONTROL_OUTPUT",
+            "*CONTROL_ENERGY","*CONTROL_OUTPUT",
             "*CONTROL_PARALLEL","*CONTROL_ACCURACY","*CONTROL_SOLID","*CONTROL_CONTACT"
         };
         for (Text k : modeled) if (name==k) return KeywordSupport::Supported;
         for (Text k : ignored) if (name==k) return KeywordSupport::CompatIgnored;
-        if (name.find("*DATABASE_HISTORY_")==0 || name.find("*DATABASE_BINARY_")==0 ||
+        if (name.find("*DATABASE_HISTORY_")==0) return KeywordSupport::Supported;
+        if (name.find("*DATABASE_BINARY_")==0 ||
             name.find("*CONTROL_MPP_")==0)
             return KeywordSupport::CompatIgnored;
         return KeywordSupport::UnsupportedBlocker;

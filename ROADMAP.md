@@ -59,6 +59,10 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
 - [x] CPU 与 CUDA 全驻留同源三维空间哈希宽相（含超大面片溢出链表）+ 双线性 `Quad4` Newton/边界约束与 `Tri3` 重心窄相投影：统一支持 `*CONTACT_[AUTOMATIC_]SURFACE_TO_SURFACE`、`*CONTACT_[AUTOMATIC_]NODES_TO_SURFACE`、`*CONTACT_AUTOMATIC_SINGLE_SURFACE` 单面屈曲折叠自接触、`*CONTACT_ERODING_*` 侵蚀实时外表面重构及 `*CONTACT_TIED_*` 非匹配异构网格绑定（保留原有 M3c `+Y` 刚板快速路径兼容）。
 - [x] `SOFT=0/1` 接触罚刚度与异质模量折减、速度相关库仑粘滑摩擦弹簧、有限间隙力偶矩精确平衡（自由碰撞线动量与空间角动量漂移 `< 1e-10`）、6-DOF 刚体接触力螺旋耦合、按接口三向接触合力输出及向后兼容的 v5 无损断点续算（参见[斜向落锤算例](examples/m8_oblique_drop.k)与[四组 R12 对照记录](STRUCTURAL.md#m8-verification)）。
 
-## v0.9 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式子集演进计划
-- [ ] **M9 (`v0.9.0`) · 现代二进制场与双向重启动生态**：零依赖二进制 XML `.vtu` + `.pvd` 严格 `1×` 真实变形尺度时间序列动画、LS-DYNA 兼容 `glstat/matsum/spcforc/rcforc/rbdout/nodout/secforc/elout` 时程 CSV 与完整双向 `dynain` 导出接棒。
+## M9 · 现代二进制场动画、八表时程数据库与全耦合双向 `dynain` 重启动生态（已完成 · `v0.9.0`）
+- [x] 零依赖二进制 XML `.vtu` 与 `.pvd` 时间序列动画（原生支持混合三维实体、板壳、梁索、离散单元、刚体网格与侵蚀标记，GPU 按需增量回传），严格锁定 **`1×` 真实物理变形尺度（`X0 + 1.0 * u`）**。
+- [x] 按各卡独立时间间隔或统一采样频率输出 LS-DYNA 兼容 `glstat`、`matsum`、`spcforc`、`rcforc`、`rbdout`、`nodout`、`secforc`、`elout` 八张 SI 制 CSV 时程数据库（冲击全程总能量守恒偏差 `0.0022%`）。
+- [x] 实体（`1/2/8` 积分点，含 J2 / `MAT_024` / K&C / `CSCM`）、梁索与分层板壳（`*INITIAL_STRESS_SHELL`）的完整双向 `dynain` 初态导出与重导入接棒（含变形外部节点与 `*DELETE_ELEMENT_*`，跨阶段平衡内力相对跳变 `3.0e-10`；参见[混合冲击算例](examples/m9_impact.k)与[输出规范](STRUCTURAL.md#m9-output-and-springback)）。
+
+## v1.0 · 通用结构与冲击抗爆验证计划
 - [ ] **M10 (`v1.0.0`) · 12 工况跨领域工程盲测验证矩阵与 `v1.0.0` 正式版发布**。

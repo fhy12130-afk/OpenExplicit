@@ -22,6 +22,8 @@ struct Kick {
 };
 
 struct Control {
+    OutputSchedule schedule{};
+    unsigned pending=0;
     Step step{};
     Kick first{}, second{};
     double start = 0;
@@ -80,7 +82,7 @@ struct Cut {
 enum class Phase {
     Plan, LoadsFirst, LoadsSecond, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
     Drift, ClearAssembly, Solids, Beams, Assemble, RestoreMass, BinClear, BinBuild, Contact, ContactApply,
-    PartialPlate, PlateResult, Record, ClearPressure, ProjectPressure, FinishPressure,
+    PartialPlate, PlateResult, Record, Reactions, ClearPressure, ProjectPressure, FinishPressure,
     RigidFirst, RigidDrift, RigidSecond, Shells, Discrete, Join, JoinMass, Sync,
     Prepare3D, Clear3D, Build3D, Detect3D, Order3D, Apply3D, Rigid3D, Subtotal3D, Sum3D
 };
@@ -137,6 +139,7 @@ struct View {
     const int *to_solid, *to_beam;
     double discrete_dt;
     contact3d::Engine<T> interfaces;
+    DatabaseView dynamics;
 
     int wave_count() const { return es+eb+nh; }
 
@@ -173,8 +176,8 @@ struct View {
     FHY_HD void plan(bool reset) const {
         auto& c = *clock;
         auto& s = c.step;
-        if (reset) c.count = 0;
-        c.active = !c.failed && !s.finished(cfg);
+        if (reset) { c.count=0; c.pending=0; }
+        c.active = !c.failed && !c.pending && !s.finished(cfg);
         if (!c.active) return;
         c.start = s.time;
         const double prev = s.dt;
@@ -185,6 +188,7 @@ struct View {
             end = cfg.tend;
         }
         if (rigid.count) rigid.clip(s.time,end,s.dt);
+        if (!cfg.steps) c.schedule.clip(s.time,end,s.dt);
         const double mid = s.time + .5*s.dt;
         if (!(s.dt > 0 && s.time < mid && mid < end && end <= DBL_MAX)) {
             c.failed = 1; c.active = 0;
@@ -195,7 +199,9 @@ struct View {
         s.time = end;
         s.kick = .5*(prev+s.dt);
         ++s.step;
-        c.slot = ((cfg.sample_every && int(s.step)%cfg.sample_every==0) || s.finished(cfg))
+        c.pending=c.schedule.due(c.start,s,s.finished(cfg));
+        c.slot = ((cfg.sample_every && int(s.step)%cfg.sample_every==0) || s.finished(cfg) ||
+                  (c.pending & OutputSchedule::databases))
                  ? c.count++ : -1;
         if (contact.plate && !contact.body) {
             const double old = contact.plate->uy;
@@ -206,12 +212,40 @@ struct View {
             const Kick rz = half(c.start-.5*prev,mid);
             const double speed = uy.begin != uy.end
                 ? (u-uy.value(curves,c.start))/s.dt : (u-old)/s.dt;
+            if (dynamics.plate) {
+                dynamics.plate[ns+2]=u-old;
+                const double v0=contact.plate->vy, v1=vy.value(curves,end,speed);
+                dynamics.plate[ns+1]+=.5*contact.config.mass*(v1-v0)*(v1+v0);
+            }
             contact.advance(rz.impulse,s.dt,u,vy.value(curves,end,speed),rz.decay);
         }
     }
 
-    FHY_HD void kick(int i, bool is_bar, Kick k) const {
+    // The work quadrature is independent of the requested sampling rate.
+    // Integrate applied loads over the drift. Include imposed velocity
+    // jumps and damping impulses in the work supplied by the environment.
+    FHY_HD void work(DatabaseNode& db, Vec<double>& reaction, int mask, Kick k,
+                     bool first, bool initial, double mass, Vec<T> old, Vec<T> now,
+                     Vec<T> net, Vec<T> resistance) const {
+        const auto v=first ? now : old;
+        const double dt=initial ? 0 : .5*clock->step.dt;
+        reaction={mask&1 ? -double(net.x) : 0., mask&2 ? -double(net.y) : 0.,
+                  mask&4 ? -double(net.z) : 0.};
+        if (initial) return;
+        const auto constrained=[&](double a, double b, double f, int bit) {
+            if (mask&bit) return .5*mass*(b-a)*(b+a);
+            return ((k.decay-1)*mass*a+k.impulse*f)*(first ? b : a);
+        };
+        // net = load - resistance. Add back resistance for the unrestrained
+        // axes; on restrained axes the motion actuator works against it.
+        db.work+=dt*dot(rigid_detail::fp64(resistance),rigid_detail::fp64(v))+
+                 constrained(old.x,now.x,net.x,1)+constrained(old.y,now.y,net.y,2)+
+                 constrained(old.z,now.z,net.z,4);
+    }
+
+    FHY_HD void kick(int i, bool is_bar, Kick k, bool first, bool initial) const {
         const auto& n = is_bar ? beam : solid;
+        const auto old=n.v[i];
         Vec<T> f = (n.load ? n.load[i] : Vec<T>{}) - n.force[i];
         if (applied.loads) f=f+rigid_detail::cast<T>(applied.loads[is_bar ? ns+i : i].force);
         if (is_bar && to_solid) f=f+extra_load(i);
@@ -220,13 +254,33 @@ struct View {
         f.y += T(k.gravity.y)*n.physical[i];
         f.z += T(k.gravity.z)*n.physical[i];
         // A discrete anchor may have prescribed kinematics but no mass.
-        if (n.mass[i]>0) n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
-        n.constrain(i,n.v[i],0,curves,*clock);
+        if (!initial) {
+            if (n.mass[i]>0) n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
+            n.constrain(i,n.v[i],0,curves,*clock);
+        }
+        if (dynamics.nodes) {
+            auto& db=dynamics.nodes[is_bar ? ns+i : i];
+            Vec<T> resistance=n.force[i];
+            const int j=is_bar ? (to_solid ? to_solid[i] : -1) : i;
+            if (external && j>=0) {
+                resistance=resistance-external[j];
+                if (!initial) dynamics.plate[j]-=.5*clock->step.dt*
+                    dot(rigid_detail::fp64(external[j]),rigid_detail::fp64(first ? n.v[i] : old));
+            }
+            work(db,db.reaction,n.bc[i].mask,k,first,initial,n.mass[i],old,n.v[i],f,resistance);
+        }
         if (is_bar) {
+            const auto old_spin=omega[i];
             auto m = (torque ? torque[i] : Vec<T>{})-moment[i];
             if (applied.loads) m=m+rigid_detail::cast<T>(applied.loads[ns+i].torque);
-            if (inertia[i]>0) omega[i] = omega[i]*T(k.decay) + m*(T(k.impulse)/inertia[i]);
-            n.constrain(i,omega[i],3,curves,*clock);
+            if (!initial) {
+                if (inertia[i]>0) omega[i] = omega[i]*T(k.decay) + m*(T(k.impulse)/inertia[i]);
+                n.constrain(i,omega[i],3,curves,*clock);
+            }
+            if (dynamics.nodes) {
+                auto& db=dynamics.nodes[ns+i];
+                work(db,db.moment,n.bc[i].mask>>3,k,first,initial,inertia[i],old_spin,omega[i],m,moment[i]);
+            }
         }
     }
 
@@ -306,6 +360,13 @@ struct View {
         const double dt = advance_beam(b,chord,omega[b.a],omega[b.b],clock->step.dt,
                                        bar[e],bar_alive[e],f,curves,clock->step.time);
         stable[es+e] = scaled(dt,beam_scale[e]);
+        if (dynamics.lines) {
+            const auto& old=end_force[e];
+            const auto dv=beam.v[b.b]-beam.v[b.a];
+            dynamics.lines[e]+=.5*clock->step.dt*(
+                dot(f.force[1]+old.force[1],dv)+dot(f.moment[0]+old.moment[0],omega[b.a])+
+                dot(f.moment[1]+old.moment[1],omega[b.b]));
+        }
         if (end_force) end_force[e] = f;
         if (atomic) {
             for (int a=0; a<2; ++a) {
@@ -321,6 +382,8 @@ struct View {
         BeamForces<T> out{};
         advance_discrete(d,beam.x[d.b]-beam.x[d.a],beam.u[d.b]-beam.u[d.a],
                          beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves);
+        if (dynamics.lines) dynamics.lines[eb+e]+=.5*clock->step.dt*
+            dot(out.force[1]+end_force[eb+e].force[1],beam.v[d.b]-beam.v[d.a]);
         if (end_force) end_force[eb+e]=out;
         if (atomic) {
             structural_add(beam.force+d.a,out.force[0]);
@@ -339,7 +402,13 @@ struct View {
         }
         ShellForces<T> f{};
         const bool live=shell_alive[e]!=0;
-        const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves);
+        const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves,
+                                      dynamics.hg ? dynamics.hg+e : nullptr);
+        if (dynamics.shells) for (int a=0; a<h.count; ++a) {
+            const auto& old=shell_force[e];
+            dynamics.shells[e]+=.5*clock->step.dt*(dot(f.force[a]+old.force[a],v[a]-v[0])+
+                                                     dot(f.moment[a]+old.moment[a],w[a]));
+        }
         if (interfaces.nl && live && !shell_alive[e]) contact3d::exchange(interfaces.dirty,1);
         stable[es+eb+e]=scaled(dt,shell_scale[e]);
         if (shell_force) shell_force[e]=f;
@@ -429,6 +498,7 @@ struct View {
                 for (int a=0; a<solid_corners(form(cut.e)); ++a) {
                     if (!(cut.upper & (1<<a))) continue;
                     const auto f=corner_force[a*es+cut.e];
+                    sum.force=sum.force-rigid_detail::fp64(f);
                     sum.concrete_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
                 }
             } else if (cut.e>=es+eb+nd) {
@@ -436,10 +506,12 @@ struct View {
                 for (int a=0; a<shells[e].count; ++a) {
                     if (!(cut.upper & (1<<a))) continue;
                     const auto f=shell_force[e].force[a];
+                    sum.force=sum.force-rigid_detail::fp64(f);
                     sum.rebar_axial_force-=f.x*normal.x+f.y*normal.y+f.z*normal.z;
                 }
             } else {
                 const auto f=end_force[cut.e-es].force[cut.upper==2];
+                sum.force=sum.force-rigid_detail::fp64(f);
                 sum.rebar_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
             }
         }
@@ -455,11 +527,16 @@ struct View {
             if constexpr (P==Phase::LoadsFirst || P==Phase::LoadsSecond) {
                 applied.evaluate(i,solid.x,solid.u,solid.v,alive,beam.x,beam.u,shell_alive,curves,
                                  P==Phase::LoadsFirst ? clock->start : clock->step.time);
-            } else if constexpr (P==Phase::KickFirst || P==Phase::KickSecond) {
+            } else if constexpr (P==Phase::KickFirst || P==Phase::KickSecond || P==Phase::Reactions) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
                 if (!is_bar && to_beam && to_beam[n]>=0) return;
-                if (!rigid.member(i)) kick(n,is_bar,P==Phase::KickFirst ? clock->first : clock->second);
+                auto k=P==Phase::KickFirst ? clock->first : clock->second;
+                if constexpr (P==Phase::Reactions) {
+                    const double t=clock->step.time;
+                    k.gravity={gravity_x.value(curves,t),gravity_y.value(curves,t),gravity_z.value(curves,t)};
+                }
+                if (!rigid.member(i)) kick(n,is_bar,k,P==Phase::KickFirst,P==Phase::Reactions);
             } else if constexpr (P==Phase::RigidFirst || P==Phase::RigidSecond) {
                 rigid.kick(*this,i,P==Phase::RigidFirst);
             } else if constexpr (P==Phase::RigidDrift) {
@@ -530,7 +607,22 @@ struct View {
             } else if constexpr (P==Phase::PartialPlate) {
                 contact.sum_hits(i);
             } else if constexpr (P==Phase::PlateResult) {
+                const auto old=*contact.plate;
+                const auto old_moment=contact.body ? contact.body->contact_moment : Vec<double>{};
                 contact.finish_resultant();
+                if (dynamics.plate) {
+                    const auto& p=*contact.plate;
+                    if (contact.body) {
+                        dynamics.plate[ns]-=.5*clock->step.dt*(
+                            dot(rigid_detail::fp64(old.force+p.force),contact.body->v_cm)+
+                            dot(old_moment+contact.body->contact_moment,contact.body->omega));
+                    } else {
+                        const double dy=dynamics.plate[ns+2];
+                        const double actuation=-.5*dy*(old.force.y+p.force.y);
+                        dynamics.plate[ns]+=actuation-.5*clock->step.dt*p.omega_z*(old.moment_z+p.moment_z);
+                        dynamics.plate[ns+1]+=actuation;
+                    }
+                }
                 const double fn = contact.plate->normal_force;
                 if (clock->step.step>0 && fn>clock->peak_normal_force) clock->peak_normal_force = fn;
             } else if constexpr (P==Phase::Prepare3D) {
@@ -554,13 +646,20 @@ struct View {
             } else if constexpr (P==Phase::Subtotal3D) {
                 interfaces.subtotal(i);
             } else if constexpr (P==Phase::Sum3D) {
-                interfaces.reduce(i,clock->slot);
+                interfaces.reduce(i,clock->slot,dynamics.normal);
             } else if constexpr (P==Phase::Record) {
                 record(i);
             }
         }
     }
 };
+
+template<class Backend, class T>
+void initial_diagnostics(Backend& b, const View<T>& v) {
+    if (v.applied.count) b.template launch<Phase::LoadsSecond>(v.applied.count);
+    b.template launch<Phase::Reactions>(v.ns+v.nb);
+    b.template launch<Phase::Record>(std::max(1,std::max(v.rigid.count,v.nplanes)));
+}
 
 // Every phase boundary is a synchronization point, a loop boundary on CPU
 // and a same-stream kernel dependency on CUDA. The initial zero-duration

@@ -2,9 +2,102 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
+## M9 output and springback
+
+Run the [mixed impact example](examples/m9_impact.k) from the repository root. A rigid hammer strikes a structure containing Hex8, Tet4, a quadrilateral shell, a beam, a cable and a spring.
+
+```sh
+./build/openexplicit --deck examples/m9_impact.k --threads 4 \
+  --pvd impact.pvd --vtu final.vtu --db-dir history --save-dynain stage1.dynain
+ctest --test-dir build -R test_m9_vtu_databases_dynain -V
+```
+
+Open `impact.pvd` in ParaView and press Play. Keep the sibling `impact_frames/` directory with the index. The deck requests a frame every 2.5 µs and a sample every 2 µs through 20 µs. Expect nine frames starting at `frame_00000.vtu`, eleven sample times and a `final.vtu` identical to the last frame.
+
+### Coordinates and fields
+
+The [writer](src/io/vtu_writer.hpp) uses VTK XML UnstructuredGrid 1.0 with raw appended data, little-endian UInt64 byte counts and offsets measured from the first byte after the underscore. `FieldData/deformation_scale` is always 1.0. Points use Float64 world coordinates **X0 + u** even for a Float32 solve. Applying Warp By Vector with the displacement field again would double the deformation. Use a VTK reader for the binary grid and a regular XML reader for the collection.
+
+* Point arrays are `displacement` in m and `velocity` in m/s. These vectors and the floating-point cell fields use the solver precision.
+* Cell arrays include external `part_id`, `element_id`, `element_kind`, `alive`, `pressure_pa`, `von_mises_pa`, `damage_or_epsp` and `axial_force_n`. Filter on `alive = 1` to hide deleted cells. Connectivity is retained across erosion.
+* Kind 1 covers solids (VTK 12, 13, 10), 2 shells (9, 5), 3 beams and trusses (3), 4 cables (3), 5 discrete lines and point masses (3, 1), and 6 rigid meshes and standalone rigid points. Shared physical nodes appear once. A rigid vertex without an element uses its node ID.
+
+### Sampling
+
+| Requested output | Interval selection, highest priority first |
+|---|---|
+| `--vtu FILE` | Final state only |
+| `--pvd FILE` | `--plot-dt S` or `--plot-every N`, then `*DATABASE_BINARY_D3PLOT` DT, then the solver sample cadence or 100 cycles |
+| `--db-dir DIR` | `--db-dt S`, explicit `--sample-every N`, each table's `*DATABASE_...` DT, then the solver sample cadence or 100 cycles |
+
+Intervals use seconds. A cold run includes step zero and always writes the final state once. An explicit `--sample-every 0` disables intermediate database samples unless `--db-dt` is set. Each PVD entry records the actual solver time. Runs controlled by end time can shorten a step at an output boundary, which may change the integration grid. Runs with `--steps` preserve their cycle grid and sample the first step crossing a requested time. Several crossings in one step yield one state. Use a cycle interval if the solver grid must remain unchanged.
+
+On checkpoint resume the new series starts at the saved time. The new CSV files start at the next due sample. Time intervals stay aligned to multiples of DT from zero. Output-only work integrals for beams, shells, discrete elements, contacts and external loads restart with each run. Compare energy changes within one run. Choose distinct destinations for the next stage.
+
+For library use, construct `fhy::StructuralWriter<T>` with the model and `fhy::OutputOptions`, then pass it to `solve_structural_cpu_stream<T>` or `solve_structural_gpu_stream<T>`. Call `close()` to check for late write errors. The [bar adapter](src/io/output_writer.hpp) uses `BarWriter<T>`. CUDA steps between output events keep the model on device. The host receives the batch clock and any compact legacy samples. An independent CSV event can transfer the arrays needed for those tables between plot frames. The final result includes the complete state.
+
+### Split history databases
+
+`--db-dir` creates all eight CSV files with headers, SI units, `step` and `time_s`. A table without matching objects has only its header. The names and selections follow the LS-DYNA databases. The [CSV schemas](src/io/database_writer.hpp) use one row per object and sample.
+
+| File | Contents and conventions |
+|---|---|
+| `glstat.csv` | Step duration, energies, external work, total energy, ratio and added mass. Total = kinetic + internal + hourglass + spring/damper + contact sliding. The ratio divides total by initial energy plus external work. Signed contact work includes normal penalty storage, damping and friction and can decrease during separation. |
+| `matsum.csv` | Part energy, momentum and eroded count. Shared-node inertia is apportioned by element mass. Compare part sums at matching times. |
+| `spcforc.csv` | Support force and moment about the world origin. Set 0 counts each constrained degree of freedom once, including overlapping sets. |
+| `rcforc.csv` | Equal and opposite slave and master force vectors per interface, with normal and tangential magnitudes. |
+| `rbdout.csv` | Rigid center displacement and velocity, integrated rotation, spin, force and moment. |
+| `nodout.csv` | Displacement and velocity for the union of `*DATABASE_HISTORY_NODE` and `*DATABASE_HISTORY_NODE_SET`, falling back to probes. |
+| `secforc.csv` | Section force and compression-positive normal, concrete and rebar contributions. Coincident legacy Y cuts share the first section ID. |
+| `elout.csv` | External EID, domain, stress components, plastic strain or damage and axial force for `*DATABASE_HISTORY_SOLID`, `_BEAM` and `_SHELL` selections. Beam stresses are area averages and shell stresses are thickness averages in local axes. |
+
+### Starting a new loading stage
+
+`--save-dynain PATH` writes an ASCII keyword file from the final state. A structural deck with `*INTERFACE_SPRINGBACK_LSDYNA` defaults to `dynain` in the working directory. An explicit destination takes precedence. The card triggers whole-model export. Part-set filtering is unavailable.
+
+The receiving deck supplies the topology, parts, sections, materials, constraints and next load history. Keep the same external NIDs and EIDs. For example, a second stage with the original definitions separated into `model.k` and the new loading in `reload.k` can use
+
+```text
+*KEYWORD
+*INCLUDE
+model.k
+*INCLUDE
+stage1.dynain
+*INCLUDE
+reload.k
+*END
+```
+
+The file supplies `*NODE` coordinates in I8 + 3E16.8 format. In OpenExplicit, a generated dynain can override the original coordinates by ID. For exchange with another reader, supply topology without duplicate node definitions. Deleted elements appear under `*DELETE_ELEMENT_SOLID`, `_BEAM` or `_SHELL` and have no initial stress record.
+
+* `*INITIAL_STRESS_SOLID` stores one point for reduced Hex8 and Tet4, two for Wedge6 and eight for fully integrated Hex8. The material history counts are 0 for elastic, 5 for J2 and MAT_024 backstress, 8 for K&C and 28 for CSCM.
+* `*INITIAL_STRESS_BEAM` stores fiber stresses, plastic strain, backstress and end axes (60 values for four Hughes–Liu fibers), axial stress for trusses or axial force for cables.
+* `*INITIAL_STRESS_SHELL` uses one plane, the layer count, history count, NTENSR and LARGE. Each layer carries its natural thickness coordinate, global stress, plastic strain and optional backstress. The reader rotates to the receiving frame and interpolates between supplied layers when needed.
+
+OpenExplicit comments preserve coordinate rounding residuals, stabilization state and discrete history. Other readers can ignore comments. Material history layouts, especially CSCM, need verification against the receiving solver. The M9 tests exercise OpenExplicit-to-OpenExplicit transfer. External LS-DYNA R12 loading has not been verified. The stage starts at time zero. Use `--save-ckpt` and `--load-ckpt` to resume the clock, velocities and contact history. `--load-dynain` is the separate K&C bar history overlay.
+
+### M9 verification
+
+The [M9 test](tests/test_m9_vtu_databases_dynain.cpp) checks all binary offsets and byte counts, topology and per-point coordinates at each frame (absolute tolerances of 1e−12 m for FP64 and 1e−6 m for FP32). The [history checks](tests/m9_database.hpp) reconcile global and part energies, reactions, contact forces and selected object histories with solver state. In the AppleClang CPU FP64 impact run the maximum sampled energy imbalance was about 0.0022%.
+
+The [staged test](tests/m9_dynain.hpp) preloads constrained specimens, unloads partially and holds them at rest before writing the include. It compares each specimen's assembled forces and moments at the first evaluation of stage two and checks the retained yield threshold and concrete damage during reloading. The maximum relative jump in the CPU FP64 run was 3.0e−10 against a 0.002 threshold. CUDA builds also run the mixed case and compare stage histories and forces with CPU at 1e−5 tolerance.
+
+The [CI workflow](.github/workflows/ci.yml) builds the CPU tests on Linux, macOS and Windows. A separate NVCC compile job links the GPU test branch without running it. Use a CUDA-enabled machine for the device checks. To reproduce the sanitizer runs with AppleClang, use separate build directories and allow extra time for the larger restart tests.
+
+```sh
+for san in address,undefined thread
+do
+  cmake -S . -B "build/$san" -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF \
+    -DOPENEXPLICIT_TEST_TIMEOUT=1500 \
+    -DCMAKE_CXX_FLAGS_RELEASE="-O2 -gline-tables-only -DNDEBUG -fno-omit-frame-pointer -fsanitize=$san -fno-sanitize-recover=all"
+  cmake --build "build/$san" --parallel 4
+  TSAN_OPTIONS=halt_on_error=1 ctest --test-dir "build/$san" --parallel 4 --output-on-failure
+done
+```
+
 ## M8 general 3D contact
 
-Run the [oblique hammer](examples/m8_oblique_drop.k) to exercise an off-center rigid impact. The hammer starts 40 µm above the block and moves at (1, 0, −10) m/s. The contact force produces both translation and rotation. The deck also exercises the compatibility reader for `*INTERFACE_SPRINGBACK_LSDYNA`. That card produces no springback file in M8.
+Run the [oblique hammer](examples/m8_oblique_drop.k) to exercise an off-center rigid impact. The hammer starts 40 µm above the block and moves at (1, 0, −10) m/s. The contact force produces both translation and rotation. The deck requests `*INTERFACE_SPRINGBACK_LSDYNA`. Since M9 it writes a [springback file](#starting-a-new-loading-stage) at the end of the run.
 
 ```sh
 ./build/openexplicit --check-deck examples/m8_oblique_drop.k
@@ -240,7 +333,7 @@ Two details matter when importing other decks.
 
 The reader uses SI units. A third beam node supplies a director. Contact and beam-in-solid coupling operate on the corresponding domain. The legacy top plate uses a dedicated interface. General contact cards use the [M8 interface list](#m8-general-3d-contact).
 
-The reader accepts comma-separated and fixed-width cards, delayed references and noncontiguous external IDs. Supply topology and materials alongside any `*INITIAL_STRESS_SOLID` or `*INITIAL_STRESS_BEAM` records. Omitted records start unstressed. In-memory histories are indexed in deformable element order and participate in the checkpoint fingerprint. The separate file-based history API below still expects complete records.
+The reader accepts comma-separated and fixed-width cards, delayed references and noncontiguous external IDs. Supply topology and materials alongside any `*INITIAL_STRESS_SOLID`, `*INITIAL_STRESS_BEAM` or `*INITIAL_STRESS_SHELL` records. Omitted records start unstressed. In-memory histories are indexed in deformable element order and participate in the checkpoint fingerprint. The separate file-based history API below still expects complete records.
 
 ```cpp
 #include "io/k_reader.hpp"

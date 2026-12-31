@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M8)
+      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M9)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
@@ -47,9 +47,30 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          "$BIN" --check-deck examples/m9_impact.k --json ci_m9_check.json
+          "$BIN" --deck examples/m9_impact.k --threads 4 --pvd ci_m9.pvd --vtu ci_m9.vtu --db-dir ci_m9_db --save-dynain ci_m9.dynain
+          printf '*KEYWORD\n*INCLUDE\nexamples/m9_impact.k\n*INCLUDE\nci_m9.dynain\n*END\n' > ci_m9_stage2.k
+          "$BIN" --deck ci_m9_stage2.k --steps 1 --json ci_m9_stage2.json
+          "$PY" - <<'PYTHON'
+          import csv, json, xml.etree.ElementTree as ET
+          from pathlib import Path
+          frames = ET.parse("ci_m9.pvd").findall("Collection/DataSet")
+          assert len(frames) == 9
+          for i, frame in enumerate(frames):
+              assert abs(float(frame.get("timestep")) - i * 2.5e-6) < 1e-18
+              assert Path(frame.get("file")).is_file()
+          assert Path(frames[-1].get("file")).read_bytes() == Path("ci_m9.vtu").read_bytes()
+          for table in "glstat matsum spcforc rcforc rbdout nodout secforc elout".split():
+              with (Path("ci_m9_db") / (table + ".csv")).open(newline="") as stream:
+                  assert {int(row["step"]) for row in csv.DictReader(stream)} == set(range(0, 201, 20))
+          data = json.loads(Path("ci_m9_stage2.json").read_text())
+          assert [data[f"imported_{d}_stress_count"] for d in ("solid", "beam", "shell")] == [2, 2, 1]
+          PYTHON
           "$BIN" --check-deck examples/m8_oblique_drop.k --json ci_m8_check.json
           "$BIN" --deck examples/m8_oblique_drop.k --steps 72 --save-ckpt ci_m8.bin
-          "$BIN" --deck examples/m8_oblique_drop.k --threads 4 --load-ckpt ci_m8.bin --sample-every 1 --csv ci_m8.csv --json ci_m8.json
+          test -s dynain
+          "$BIN" --deck examples/m8_oblique_drop.k --threads 4 --load-ckpt ci_m8.bin --sample-every 1 --csv ci_m8.csv --json ci_m8.json --save-dynain ci_m8.dynain
+          test -s ci_m8.dynain
           "$PY" -c 'import json; c=json.load(open("ci_m8.json"))["contact_interfaces"][0]; assert c["id"] == 19 and c["peak_abs_n"][2] > 0'
           "$BIN" --check-deck examples/m7_mixed.k --json ci_m7_check.json
           "$BIN" --deck examples/m7_mixed.k --steps 47 --save-ckpt ci_m7.bin
@@ -68,3 +89,45 @@ jobs:
           "$PY" -c 'import json; assert not json.load(open("ci_check.json"))["unsupported_blockers"]; assert json.load(open("ci_blocked.json"))["unsupported_blockers"][0]["line"] == 2'
           "$BIN" --deck ci_crater.k --threads 2 --steps 400 --save-ckpt ci_rc.bin
           "$BIN" --deck ci_crater.k --threads 4 --steps 800 --load-ckpt ci_rc.bin --vtk ci_crater.vtk --json ci_crater.json
+
+  cuda-compile:
+    name: CUDA 12.1 (compile and link)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.1.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia*.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ make python3-pip
+          python3 -m pip install --no-cache-dir cmake==3.31.6
+      # Hosted CPU runners cannot execute GPU tests. Requiring fhy_gpu
+      # explicitly also catches an unintended CPU-only CMake fallback.
+      - name: Compile device code and link CUDA test branches
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain
+
+  sanitizers:
+    name: AppleClang (${{ matrix.sanitizer }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", "thread"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure instrumented CPU build
+        run: |
+          cmake -S . -B build -DOPENEXPLICIT_ENABLE_CUDA=OFF -DOPENEXPLICIT_TEST_TIMEOUT=1500 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -gline-tables-only -DNDEBUG -fno-omit-frame-pointer -fsanitize=${{ matrix.sanitizer }} -fno-sanitize-recover=all"
+      - name: Build
+        run: cmake --build build --parallel 4
+      - name: Run multithreaded and structural sanitizer tests
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build -E "test_m1_bar_5k|test_m2_j2_restart|test_m3d_rc_column" --parallel 2 --output-on-failure

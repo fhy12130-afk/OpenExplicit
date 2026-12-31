@@ -580,10 +580,10 @@ bool read_axes(BeamState<T>& s, const double* ax) {
 // Shared by the standalone dynain overlay and the streaming keyword reader.
 // The caller supplies the reference frame reconstructed from the element chord.
 template<class T>
-const char* import_state(BeamState<T>& s, const double* data) {
-    if (!beam_detail::read_axes(s,data+48)) return "Invalid beam end directors";
+const char* import_state(BeamState<T>& s, const double* data,int count=4) {
+    if (count<1 || count>32 || !beam_detail::read_axes(s,data+12*count)) return "Invalid beam end directors";
     const auto& q = s.frame;
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < count; ++k) {
         const auto v = data+12*k;
         if (v[6] < 0) return "Negative effective plastic strain";
         T sigma[] = {T(v[0]),T(v[1]),T(v[2]),T(v[3]),T(v[4]),T(v[5])};
@@ -593,7 +593,7 @@ const char* import_state(BeamState<T>& s, const double* data) {
         for (int j = 0; j < 6; ++j)
             if (!std::isfinite(sigma[j]) || !std::isfinite(alpha[j]) || !std::isfinite(T(v[6])))
                 return "Beam state exceeds selected precision";
-        s.fiber[k] = {{sigma[0],sigma[3],sigma[5]},{alpha[0],alpha[3],alpha[5]},T(v[6])};
+        s.point(k) = {{sigma[0],sigma[3],sigma[5]},{alpha[0],alpha[3],alpha[5]},T(v[6])};
     }
     return nullptr;
 }

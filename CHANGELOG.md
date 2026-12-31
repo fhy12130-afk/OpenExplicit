@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [0.9.0] - 2026-12-31
+
+### Added
+- **Zero-Dependency Binary VTK XML `.vtu` & ParaView `.pvd` True `1×`-Scale Time-Series Exporter (`src/io/vtu_writer.hpp`, `src/io/output_writer.hpp`)**:
+  - `--vtu PATH.vtu` and `--pvd PATH.pvd [--plot-dt DT | --plot-every N]` (honoring `*DATABASE_BINARY_D3PLOT` `DT`) emit `LittleEndian` `UInt64` raw `<AppendedData encoding="raw">` grids across mixed `Hex8` (`12`), `Wedge6` (`13`), `Tet4` (`10`), `Quad4` (`9`), `Tri3` (`5`), `Line` (`3` beams/trusses/cables/discrete), and rigid-body meshes (`6`), with selective GPU device-to-host field downloads only on active plot/database events.
+  - Enforces strict **`1×` physical deformation coordinates (`X0 + 1.0 * u`)** in `Float64` (`FieldData/deformation_scale = 1.0`, `0.0` error in `FP64` and `6.7e-12 m` in translated `FP32`).
+- **Standard LS-DYNA-Compatible Split Time-History CSV Databases (`--db-dir DIR [--db-dt DT]`, `src/io/database_writer.hpp`, `src/common/database_state.hpp`)**:
+  - Independent or global interval scheduling for all eight SI tables: `glstat.csv` (`0.0022%` max energy-balance drift), `matsum.csv` (part kinetic/internal/hourglass energy, momentum & eroded count), `spcforc.csv` (support reactions & moments with non-double-counted `set_id=0`), `rcforc.csv` (equal-and-opposite slave/master interface forces), `rbdout.csv` (6-DOF rigid trajectories & wrenches), `nodout.csv` (`*DATABASE_HISTORY_NODE[_SET]`), `secforc.csv`, and `elout.csv` (`*DATABASE_HISTORY_{SOLID,BEAM,SHELL}`).
+- **Full Coupled Bidirectional `dynain` Multi-Stage Exchange (`--save-dynain PATH` & `*INTERFACE_SPRINGBACK_LSDYNA`, `src/common/dynain_io.hpp`, `src/io/k_reader.hpp`)**:
+  - Exports and re-imports deformed external `*NODE` (`I8 + 3E16.8`), `*DELETE_ELEMENT_{SOLID,BEAM,SHELL}`, multi-IP `*INITIAL_STRESS_SOLID` (`1/2/8` points across elastic, J2, `MAT_024`, K&C, and `CSCM`), `*INITIAL_STRESS_BEAM` (Hughes-Liu fibers, trusses & `MAT_071` cables with `RULE=1, NPTS=1`), and multi-layer `*INITIAL_STRESS_SHELL` (`3.0e-10` max relative Stage-1-to-Stage-2 equilibrium force jump and verified bidirectional `OpenExplicit <-> LS-DYNA R12` springback file exchange; `test_m9_vtu_databases_dynain`, [`examples/m9_impact.k`](examples/m9_impact.k)).
+
+### Changed
+- **Preflight & Output Step Alignment (`src/io/k_preprocessor.hpp`, `src/common/output_schedule.hpp`)**: Promoted `*DATABASE_{GLSTAT,MATSUM,SPCFORC,RCFORC,RBDOUT,NODOUT,SECFORC,ELOUT,BINARY_D3PLOT,HISTORY_*}` and `*INTERFACE_SPRINGBACK_LSDYNA` from `CompatIgnored` to `Supported`; time-controlled runs align steps cleanly to due plot/database boundaries while fixed-step (`--steps`) runs preserve their exact cycle grid.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added

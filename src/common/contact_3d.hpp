@@ -38,6 +38,7 @@ struct Partial {
     int begin, end;
     Vec<double> sum{};
     bool exposed=false;
+    Vec<double> normal{};
 };
 
 struct Node {
@@ -88,6 +89,7 @@ template<class T>
 struct Hit {
     int face=-1;
     Vec<T> force{}, reaction[4]{};
+    Vec<T> normal{};
 };
 
 template<class T>
@@ -200,6 +202,10 @@ struct Engine {
             p.v=domain.v[n];
             p.inv_mass=domain.mass[n]>0 ? 1./domain.mass[n] : 0.;
         }
+        // Trapezoidal interface work uses both sides, including the
+        // balancing couples, at the common drift velocity.
+        if (v.dynamics.contact)
+            v.dynamics.contact[i]-=.5*v.clock->step.dt*dot(fp64(forces[i]),fp64(p.v));
         forces[i]={};
     }
 
@@ -409,6 +415,7 @@ struct Engine {
             for (int a=0; a<4; ++a) ref[a]=cast<T>(nodes[f.node[a]].ref);
             const auto error=arm-transport(cast<T>(ties[i].offset),ref,x,frame.j,frame.k);
             hit.force=error*T(-.65*stable)-dv*T(.25*mass/dt);
+            if (frame.det>0) hit.normal=frame.normal*(dot(frame.normal,hit.force)/frame.det);
         } else {
             const auto n=m.proj.normal;
             const T vn=dot(dv,n);
@@ -429,6 +436,7 @@ struct Engine {
             const T fn=T(fmax(0.,k*m.depth-damping*vn));
             spring.face=m.face; spring.side=m.side;
             hit.force=n*fn;
+            hit.normal=hit.force;
             if (law.fs>0 || law.fd>0) {
                 auto slip=old.slip+cross(spin,old.slip)*T(step);
                 slip=slip-n*dot(slip,n)+vt*T(step);
@@ -501,6 +509,8 @@ struct Engine {
                     force=force+hits[k].reaction[e.corner];
             }
         }
+        if (v.dynamics.contact)
+            v.dynamics.contact[i]-=.5*v.clock->step.dt*dot(fp64(force),fp64(points[i].v));
         const auto p=nodes[i].point;
         // Resisting forces are checkpointed and used by both half kicks.
         if (p.body==-1) v.solid.force[p.node]=v.solid.force[p.node]-force;
@@ -528,19 +538,23 @@ struct Engine {
         auto& part=partial[i];
         Vec<double> sum{};
         part.exposed=false;
+        part.normal={};
         for (int j=part.begin; j<part.end; ++j) {
             const auto& hit=hits[j];
             if (hit.face<0) continue;
             sum=sum+fp64(hit.force)*double(queries[j].sign);
+            part.normal=part.normal+fp64(hit.normal)*double(queries[j].sign);
             if (faces[hit.face].right>=0 && dot(hit.force,hit.force)>0) part.exposed=true;
         }
         part.sum=sum;
     }
 
-    FHY_HD void reduce(int i, int slot) const {
+    FHY_HD void reduce(int i, int slot, Vec<double>* normal) const {
         Vec<double> sum{};
+        if (normal) normal[i]={};
         for (int j=ranges[i]; j<ranges[i+1]; ++j) {
             sum=sum+partial[j].sum;
+            if (normal) normal[i]=normal[i]+partial[j].normal;
             if (partial[j].exposed) exposed[i]=1;
         }
         resultants[i]=sum;

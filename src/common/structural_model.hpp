@@ -6,10 +6,13 @@
 #include "cbis.hpp"
 #include "rigid_contact.hpp"
 #include "contact_types.hpp"
-#include "dynain_io.hpp"
+#include "database_state.hpp"
+#include "checkpoint.hpp"
+#include "output_schedule.hpp"
 #include "rigid_body.hpp"
 #include "surface_load.hpp"
 #include <cstdint>
+#include <map>
 #include <unordered_map>
 
 namespace fhy {
@@ -22,6 +25,28 @@ struct PointMass { int node; T mass; int pid=0; };
 struct SectionPlane {
     Vec<double> point, normal;
     int psid = 0;
+    int secid = 0;
+};
+
+// Output-only metadata. IDs are those of the original deck, even after
+// partitioning, rigid body merging and shared-node compaction.
+struct RigidCell {
+    int eid, pid, vtk_type;
+    std::vector<int> nodes;
+};
+struct RigidMesh {
+    int pid = 0;
+    std::vector<int> node_ids;
+    std::vector<Vec<double>> points; // legacy plate only
+    std::vector<RigidCell> cells;
+};
+
+struct DatabaseConfig {
+    bool enabled = false;
+    double dt[8]{}; // GLSTAT, MATSUM, SPCFORC, RCFORC, RBDOUT, NODOUT, SECFORC, ELOUT
+    std::vector<int> nodes, solids, beams, shells, section_ids;
+    std::map<int,std::vector<int>> spc_sets;
+    std::map<int,std::vector<unsigned char>> spc_masks;
 };
 
 enum StructuralBC : unsigned char {
@@ -70,8 +95,12 @@ struct StructuralModel {
     // Optional export metadata and cold-start histories in local element order.
     std::vector<int> solid_part_id, beam_part_id;
     std::vector<State<T>> initial_solid_data;
+    std::vector<State<T>> initial_solid_ip_data; // same compact order as solid_ip_state
     std::vector<unsigned char> initial_solid_alive;
     std::vector<BeamState<T>> initial_beam_data;
+    std::vector<ShellState<T>> initial_shell_data;
+    std::vector<unsigned char> initial_beam_alive, initial_shell_alive;
+    std::vector<T> initial_discrete_plastic;
     // Empty tables use cfg for all elements. Otherwise IDs index the table.
     std::vector<SolverConfig> solid_materials;
     std::vector<int> solid_material_id, solid_ids;
@@ -85,6 +114,16 @@ struct StructuralModel {
     std::vector<ContactSpec> contacts;
     std::vector<std::pair<int,ContactFace>> rigid_contact_faces;
     std::vector<std::pair<int,ContactPoint>> rigid_contact_nodes;
+
+    std::vector<int> solid_node_ids, beam_node_ids, point_mass_ids;
+    std::vector<std::pair<int,Vec<double>>> extra_nodes;
+    std::vector<RigidMesh> rigid_meshes;
+    RigidMesh plate_mesh;
+    int plate_contact_id=0;
+    bool plate_is_slave=false;
+    DatabaseConfig database;
+    double plot_dt = 0;
+    bool springback = false;
 
     const SolverConfig& material(int e) const {
         if (solid_materials.empty()) return cfg;
@@ -117,11 +156,57 @@ struct StructuralState {
     std::vector<ContactWrench> rigid_contact;
     std::vector<Vec<double>> contact_resultants;
     std::vector<State<T>> solid_ip_state; // compact, only multi-point elements
+    DatabaseState dynamics;
     std::vector<RigidBodyState> rigid_bodies;
+    std::vector<Vec<double>> rigid_centers; // rebuilt on restart, includes attached nodal masses
 };
+
+struct PointMotion { Vec<double> u, v; };
+
+template<class T>
+PointMotion rigid_point_motion(const StructuralModel<T>& m, const StructuralState<T>& s,
+                               std::size_t i, Vec<double> reference) {
+    const auto& b=s.rigid_bodies.at(i);
+    Vec<double> center{};
+    if (i<s.rigid_centers.size()) center=s.rigid_centers[i];
+    else {
+        double mass=0;
+        for (const auto& p : m.rigid_bodies.at(i).points) {
+            center=center+p.x*p.mass;
+            mass+=p.mass;
+        }
+        if (mass>0) center=center*(1/mass);
+    }
+    const auto arm=reference-center;
+    const auto rotated=structural_detail::rigid_detail::rotate(b.q,arm);
+    return {b.u_cm+(rotated-arm),b.v_cm+cross(b.omega,rotated)};
+}
+
+template<class T>
+PointMotion plate_point_motion(const StructuralModel<T>& m, const StructuralState<T>& s,
+                               Vec<double> reference) {
+    const auto& p=s.contact.plate;
+    const double c=std::cos(double(p.theta_z)), d=std::sin(double(p.theta_z));
+    const double x=reference.x-m.plate.center.x, y=reference.y-m.plate.center.y;
+    const double rx=c*x-d*y, ry=d*x+c*y;
+    return {{rx-x,p.uy+(ry-y),0},{-p.omega_z*ry,p.vy+p.omega_z*rx,0}};
+}
 
 struct SectionForce {
     double concrete_axial_force, rebar_axial_force; // positive in compression
+    Vec<double> force{};
+};
+
+// Synchronous host observer. References expire on return from append.
+template<class T>
+struct StructuralOutput {
+    OutputSchedule schedule{};
+    // General observers may inspect any field. The standard file writers
+    // opt in to transferring only the arrays used by the selected tables.
+    virtual bool needs_full_state() const { return true; }
+    virtual void append(const StructuralState<T>& state, const std::vector<SectionForce>& sections,
+                        unsigned mask)=0;
+    virtual ~StructuralOutput()=default;
 };
 
 template<class T>

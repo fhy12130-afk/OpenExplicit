@@ -1,7 +1,12 @@
 #pragma once
 
-#include "checkpoint.hpp"
+#include "structural_model.hpp"
+#include "mixed_solid.hpp"
+#include <cstdint>
 #include <cmath>
+#include <initializer_list>
+#include <locale>
+#include <unordered_set>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -198,9 +203,13 @@ void apply_dynain_solid_state(Checkpoint<T>& state, const Mesh<T>& mesh,
     state=std::move(next);
 }
 
+namespace dynain_detail {
+inline void write_position(std::ostream& out,int id,Vec<double> x);
+}
+
 template<class T>
 void write_dynain_solid_state(const std::string& path, const Checkpoint<T>& state,
-                              const Mesh<T>& mesh, const SolverConfig& cfg) {
+                              const Mesh<T>& mesh, const SolverConfig& cfg, bool nodes=false) {
     mesh.validate();
     cfg.validate();
     if (cfg.material != MaterialModel::KCConcrete)
@@ -208,7 +217,17 @@ void write_dynain_solid_state(const std::string& path, const Checkpoint<T>& stat
     state.check_inputs(mesh,cfg);
     std::ofstream out(path);
     if (!out) throw std::runtime_error("Cannot create dynain: " + path);
-    out << "*KEYWORD\n*INITIAL_STRESS_SOLID\n";
+    out.imbue(std::locale::classic());
+    out << "*KEYWORD\n";
+    if (nodes) {
+        out << std::setprecision(std::numeric_limits<double>::max_digits10)
+            << "$ OpenExplicit dynain v1\n*NODE\n";
+        const auto nn=mesh.X0.size();
+        for (std::size_t i=0; i<nn; ++i)
+            dynain_detail::write_position(out,int(i)+1,{double(mesh.X0[i])+state.u[i],
+                mesh.origin_y+mesh.Y0[i]+state.u[nn+i],double(mesh.Z0[i])+state.u[2*nn+i]});
+    }
+    out << "*INITIAL_STRESS_SOLID\n";
     const int ne = mesh.element_count();
     for (int e = 0; e < ne; ++e) {
         // LS-DYNA ignores this comment. It preserves the deletion flag for
@@ -231,6 +250,256 @@ void write_dynain_solid_state(const std::string& path, const Checkpoint<T>& stat
     out << "*END\n";
     out.close();
     if (!out) throw std::runtime_error("dynain write failed: " + path);
+}
+
+namespace dynain_detail {
+
+// Each integration point starts a fresh 5E16 card, including after a
+// partial final row. The order of components is xx, yy, zz, xy, yz, zx.
+inline void history_values(std::ostream& out,const double* v,int count) {
+    for (int i=0; i<count; ++i) {
+        write_value(out,v[i]);
+        if (i%5==4 || i+1==count) out << '\n';
+    }
+}
+
+inline void history_header(std::ostream& out,std::initializer_list<int> fields) {
+    for (int v : fields) out << std::setw(10) << v;
+    out << '\n';
+}
+
+// R12 orders Gauss points around each face. The kernel uses binary r/s/t.
+inline int ip_index(int p,int count) { return count==8 && (p&2) ? p^1 : p; }
+
+template<class T>
+void write_solid_ip(std::ostream& out,const SolverConfig& cfg,const State<T>& h) {
+    const bool kc=cfg.material==MaterialModel::KCConcrete;
+    bool modes=false;
+    for (const auto& q : h.Q) modes=modes || q.x!=0 || q.y!=0 || q.z!=0;
+    // Solver bookkeeping is separate from material history. LS-DYNA
+    // ignores these comments and consumes only the ordinary LARGE cards.
+    if (h.failed || h.hg || modes || (!kc && (h.ie || h.kc.visc_p))) {
+        out << "$ OpenExplicit solid " << h.ie << ' ' << h.hg << ' ' << h.failed << ' ' << h.kc.visc_p;
+        if (modes) for (const auto& q : h.Q) out << ' ' << q.x << ' ' << q.y << ' ' << q.z;
+        out << '\n';
+    }
+    double v[35]{};
+    std::copy_n(h.stress,6,v);
+    v[6]=h.epsp;
+    int n=7;
+    if (kc) {
+        const auto& k=h.kc;
+        v[6]=kc_delta(cfg.kc,k.lam);
+        const double a[]={h.ie,k.visc_p,k.V_prev,k.ev_p,k.eta_slope,k.lam,k.ev_min,k.V0};
+        std::copy_n(a,8,v+n);
+        n+=8;
+    } else if (cfg.material==MaterialModel::CSCM) {
+        const auto& c=h.cscm;
+        const double a[]={c.V0,c.kappa,c.evp,c.dt,c.dc,c.damage,c.rt,c.rc,c.at,c.ac};
+        std::copy_n(a,10,v+n);
+        std::copy_n(c.vp,6,v+n+10);
+        std::copy_n(c.strain,6,v+n+16);
+        std::copy_n(c.back,6,v+n+22);
+        n+=28;
+    } else if (cfg.material==MaterialModel::J2Plastic) {
+        // Five independent components of trace-free kinematic backstress.
+        for (int j=0; j<6; ++j) if (j!=2) v[n++]=h.back[j];
+    }
+    history_values(out,v,n);
+}
+
+template<class T>
+void global_tensor(T* s,const BeamFrame<T>& r) {
+    rotate_tensor(s,{r.x.x,r.y.x,r.z.x},{r.x.y,r.y.y,r.z.y},{r.x.z,r.y.z,r.z.z});
+}
+
+template<class T>
+void write_beam(std::ostream& out,int eid,const BeamMaterial<T>& mat,const BeamState<T>& h) {
+    if (mat.axial()) {
+        const auto& f=h.fiber[0];
+        const bool cable=mat.elform==6;
+        // RULE=1, NPTS=1, LOCAL=1 (matches LS-DYNA R12 springback layout).
+        // A truss carries axial stress; a cable/discrete beam carries F11.
+        history_header(out,{eid,1,1,1,1,2,0});
+        const double v[]={cable ? f.stress.x*mat.A : f.stress.x,0,0,0,0,0,f.epsp,f.back.x,h.reference};
+        history_values(out,v,9);
+        return;
+    }
+    const int count=mat.fiber_count();
+    history_header(out,{eid,2,count,0,1,5,12});
+    for (int k=0; k<count; ++k) {
+        const auto& f=h.point(k);
+        T sig[]={f.stress.x,0,0,f.stress.y,0,f.stress.z};
+        const T transverse=-f.back.x/T(2);
+        T alpha[]={f.back.x,transverse,transverse,f.back.y,0,f.back.z};
+        global_tensor(sig,h.frame);
+        global_tensor(alpha,h.frame);
+        const double v[]={sig[0],sig[1],sig[2],sig[3],sig[4],sig[5],f.epsp,
+                          alpha[0],alpha[1],alpha[3],alpha[4],alpha[5]};
+        history_values(out,v,12);
+    }
+    double axes[12];
+    for (int a=0; a<2; ++a) {
+        const auto& r=h.end[a];
+        const double v[]={r.y.x,r.y.y,r.y.z,r.z.x,r.z.y,r.z.z};
+        std::copy_n(v,6,axes+6*a);
+    }
+    history_values(out,axes,12);
+}
+
+template<class T>
+void write_shell(std::ostream& out,int eid,const ShellElement<T>& e,const ShellState<T>& h,
+                 const Vec<T>* pos) {
+    const shell_detail::Geometry<T> g(pos,e.count);
+    if (!(g.area>0)) throw std::invalid_argument("Degenerate dynain shell");
+    out << "$ OpenExplicit shell " << h.hg.x << ' ' << h.hg.y << ' ' << h.hg.z << ' '
+        << h.bend.x << ' ' << h.bend.y << ' ' << h.bend.z;
+    for (T v : h.drill) out << ' ' << v;
+    out << '\n';
+    // EID, NPLANE, NTHICK, NHISV, NTENSR, LARGE.
+    history_header(out,{eid,1,e.nip,5,0,1});
+    for (int j=0; j<e.nip; ++j) {
+        auto ip=h.ip[j];
+        global_tensor(ip.stress,g.frame);
+        global_tensor(ip.back,g.frame);
+        const auto* p=ip.stress;
+        const auto* b=ip.back;
+        const double v[]={shell_detail::layer(e.nip,j,e.lobatto).z,p[0],p[1],p[2],p[3],p[4],p[5],
+                          ip.epsp,b[0],b[1],b[3],b[4],b[5]};
+        history_values(out,v,13);
+    }
+}
+
+inline void write_position(std::ostream& out,int id,Vec<double> x) {
+    if (id<=0 || id>99999999) throw std::invalid_argument("NID outside dynain I8 range");
+    char buf[64];
+    if (!std::isfinite(x.x) || !std::isfinite(x.y) || !std::isfinite(x.z) ||
+        std::snprintf(buf,sizeof buf,"%8d%16.8E%16.8E%16.8E",id,x.x,x.y,x.z)!=56)
+        throw std::invalid_argument("Invalid dynain coordinates");
+    // Keep the R12 card exactly I8+3E16.8. A comment preserves sub-field
+    // precision for small strokes superposed on large world coordinates.
+    const auto residual=[&](int j,double value) {
+        char field[17]{};
+        std::memcpy(field,buf+8+16*j,16);
+        return value-std::strtod(field,nullptr);
+    };
+    const auto dx=residual(0,x.x),dy=residual(1,x.y),dz=residual(2,x.z);
+    if (dx || dy || dz) out << "$ OpenExplicit offset " << dx << ' ' << dy << ' ' << dz << '\n';
+    out << buf << '\n';
+}
+
+} // namespace dynain_detail
+
+// A springback include. Retain the topology, parts, sections and materials
+// in the receiving deck. Its new displacement and time origins are zero.
+template<class T>
+void write_structural_dynain(const std::string& path,const StructuralModel<T>& m,
+                             const StructuralState<T>& s) {
+    const auto& x=m.solid;
+    const auto ns=x.X0.size(), nb=m.beam_x.size(), es=x.nodes.size()/8;
+    if (ns!=s.solid_u.size() || nb!=s.beam_u.size() || es!=s.solid_state.size() ||
+        m.beams.size()!=s.beam_state.size() || m.shells.size()!=s.shell_state.size() ||
+        m.discrete.size()!=s.discrete_state.size() || m.rigid_bodies.size()!=s.rigid_bodies.size())
+        throw std::invalid_argument("Inconsistent structural dynain fields");
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("Cannot create dynain: "+path);
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "*KEYWORD\n$ OpenExplicit dynain v1\n*NODE\n";
+    const auto external=[](const std::vector<int>& ids,std::size_t i,std::size_t base=0) {
+        if (!ids.empty()) return ids.at(i);
+        if (base+i>=std::size_t(INT_MAX)) throw std::length_error("dynain ID overflow");
+        return int(base+i+1);
+    };
+    const auto emit=[&](int id,auto ref,auto u) {
+        dynain_detail::write_position(out,id,{double(ref.x)+u.x,x.origin_y+ref.y+u.y,double(ref.z)+u.z});
+    };
+    for (std::size_t i=0; i<ns; ++i)
+        emit(external(m.solid_node_ids,i),Vec<T>{x.X0[i],x.Y0.at(i),x.Z0.at(i)},s.solid_u[i]);
+    std::vector<unsigned char> shared(nb);
+    for (const auto pair : m.shared_nodes) shared.at(pair.beam)=1;
+    for (std::size_t i=0; i<nb; ++i)
+        if (!shared[i]) emit(external(m.beam_node_ids,i,ns),m.beam_x[i],s.beam_u[i]);
+    std::size_t base=ns+nb;
+    for (std::size_t i=0; i<m.rigid_bodies.size(); ++i) {
+        const auto& b=m.rigid_bodies[i];
+        const RigidMesh empty;
+        const auto& ids=m.rigid_meshes.empty() ? empty.node_ids : m.rigid_meshes.at(i).node_ids;
+        std::unordered_set<int> attached;
+        if (!ids.empty()) {
+            for (int a : b.solid_nodes) attached.insert(m.solid_node_ids.at(a));
+            for (int a : b.beam_nodes) attached.insert(m.beam_node_ids.at(a));
+        }
+        for (std::size_t j=0; j<b.points.size(); ++j) {
+            const auto pos=b.points[j].x;
+            const int id=external(ids,j,base);
+            if (attached.count(id)) continue;
+            emit(id,pos,rigid_point_motion(m,s,i,pos).u);
+        }
+        base+=b.points.size();
+    }
+    for (std::size_t j=0; j<m.plate_mesh.points.size(); ++j) {
+        const auto pos=m.plate_mesh.points[j];
+        emit(external(m.plate_mesh.node_ids,j,base),pos,plate_point_motion(m,s,pos).u);
+    }
+    for (const auto& p : m.extra_nodes) emit(p.first,p.second,Vec<double>{});
+    for (std::size_t e=0; e<m.discrete.size(); ++e) {
+        const auto& h=s.discrete_state[e];
+        out << "$ OpenExplicit discrete " << external(m.discrete_ids,e) << ' '
+            << h.extension << ' ' << h.plastic << '\n';
+    }
+    auto deletion=[&](const char* kind,const auto& alive,const auto& ids,std::size_t count) {
+        if (count!=alive.size()) throw std::invalid_argument("Missing dynain deletion flags");
+        bool started=false;
+        for (std::size_t e=0; e<count; ++e) if (!alive[e]) {
+            if (!started) out << "*DELETE_ELEMENT_" << kind << '\n';
+            started=true;
+            out << std::setw(10) << external(ids,e) << '\n';
+        }
+    };
+    deletion("SOLID",s.solid_alive,m.solid_ids,es);
+    deletion("BEAM",s.beam_alive,m.beam_ids,m.beams.size());
+    deletion("SHELL",s.shell_alive,m.shell_ids,m.shells.size());
+    std::size_t offset=0;
+    bool started=false;
+    for (std::size_t e=0; e<es; ++e) {
+        const int n=solid_extra_ips(x.form(int(e)));
+        if (s.solid_alive[e]) {
+            if (!started) out << "*INITIAL_STRESS_SOLID\n";
+            started=true;
+            const auto& cfg=m.material(int(e));
+            const bool kc=cfg.material==MaterialModel::KCConcrete;
+            const int nh=kc ? 8 : cfg.material==MaterialModel::J2Plastic ? 5 :
+                         cfg.material==MaterialModel::CSCM ? 28 : 0;
+            dynain_detail::history_header(out,{external(m.solid_ids,e),n ? n : 1,nh,1,int(kc)});
+            if (!n) dynain_detail::write_solid_ip(out,cfg,s.solid_state[e]);
+            for (int p=0; p<n; ++p)
+                dynain_detail::write_solid_ip(out,cfg,s.solid_ip_state.at(offset+dynain_detail::ip_index(p,n)));
+        }
+        offset+=n;
+    }
+    started=false;
+    for (std::size_t e=0; e<m.beams.size(); ++e) if (s.beam_alive[e]) {
+        if (!started) out << "*INITIAL_STRESS_BEAM\n";
+        started=true;
+        dynain_detail::write_beam(out,external(m.beam_ids,e),m.beams[e].mat,s.beam_state[e]);
+    }
+    started=false;
+    for (std::size_t e=0; e<m.shells.size(); ++e) if (s.shell_alive[e]) {
+        if (!started) out << "*INITIAL_STRESS_SHELL\n";
+        started=true;
+        const auto& h=m.shells[e];
+        Vec<T> pos[4]{};
+        const int a=h.node[0];
+        for (int j=1; j<h.count; ++j) {
+            const int b=h.node[j];
+            pos[j]=(m.beam_x.at(b)-m.beam_x.at(a))+(s.beam_u[b]-s.beam_u[a]);
+        }
+        dynain_detail::write_shell(out,external(m.shell_ids,e),h,s.shell_state[e],pos);
+    }
+    out << "*END\n";
+    out.close();
+    if (!out) throw std::runtime_error("dynain write failed: "+path);
 }
 
 } // namespace fhy

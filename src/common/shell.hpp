@@ -299,7 +299,7 @@ template<int N, class T>
 FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
                                      const Vec<T>* v, const Vec<T>* omega, double dt,
                                      ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                     const TimePoint* points) {
+                                     const TimePoint* points, double* hg_work) {
     Geometry<T> g(x,N);
     if (!(g.length>0)) return 0;
     const T d=T(dt), area=g.area;
@@ -369,6 +369,7 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
         // In the viscous form Q = c*qdot. Keep the physical edge shear
         // histories in z, which are elastic for either control.
         const T step=viscous ? T(.5*cfl) : d;
+        const auto old_hg=s.hg, old_bend=s.bend;
         if (viscous) s.hg.x=s.hg.y=s.bend.x=s.bend.y=0;
         for (int i=0; i<4; ++i) {
             const T a=gamma[i]*step;
@@ -376,6 +377,11 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
             s.hg.y+=km*a*u[i].y;
             s.bend.x+=kb*a*w[i].x;
             s.bend.y+=kb*a*w[i].y;
+        }
+        if (hg_work) for (int i=0; i<4; ++i) {
+            const auto f=old_hg+s.hg, moment=old_bend+s.bend;
+            *hg_work+=.5*dt*gamma[i]*(f.x*u[i].x+f.y*u[i].y+
+                                           moment.x*w[i].x+moment.y*w[i].y);
         }
     }
     // The edge space has n-2 additional modes. Integrate the linear
@@ -432,12 +438,12 @@ template<class T>
 FHY_HD inline double advance_shell(const ShellElement<T>& e, const Vec<T>* x,
                                    const Vec<T>* v, const Vec<T>* omega, double dt,
                                    ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                   const TimePoint* points=nullptr) {
+                                   const TimePoint* points=nullptr, double* hg_work=nullptr) {
     out={};
     if (!alive) return DBL_MAX;
     return e.count==4
-        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points)
-        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points);
+        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work)
+        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work);
 }
 
 } // namespace fhy

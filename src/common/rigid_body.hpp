@@ -304,6 +304,11 @@ struct RigidView {
             f=f+fp64(v.contact.plate->force);
             torque=torque+s.contact_moment;
         }
+        V resistance{}, couple{};
+        if (v.dynamics.rigid) {
+            resistance=k.gravity*b.grav_mass+applied.force-f;
+            couple=applied.torque-torque;
+        }
         for (int j=b.begin; j<b.end; ++j) {
             const auto& a = members[j];
             const bool bar = a.index>=v.ns;
@@ -319,6 +324,14 @@ struct RigidView {
                 torque = torque + (v.torque ? fp64(v.torque[n]) : V{}) - fp64(v.moment[n]);
                 if (v.to_solid) df=df+fp64(v.extra_load(n));
             } else if (v.external) df = df+fp64(v.external[n]);
+            if (v.dynamics.rigid) {
+                auto r=fp64(nodes.force[n]);
+                const int jsolid=bar ? (v.to_solid ? v.to_solid[n] : -1) : n;
+                if (v.external && jsolid>=0) r=r-fp64(v.external[jsolid]);
+                resistance=resistance+r;
+                couple=couple+cross(rotate(s.q,a.r),r);
+                if (bar) couple=couple+fp64(v.moment[n]);
+            }
             f = f + df;
             torque = torque + cross(rotate(s.q,a.r),df);
         }
@@ -353,6 +366,7 @@ struct RigidView {
         }
         s.force = f;
         s.moment = torque;
+        const V v0=s.v_cm, w0=s.omega;
         s.v_cm = s.v_cm*k.decay + f*(k.impulse/b.mass);
         V base = s.omega*k.decay, fixed{};
         for (int j=0; j<3; ++j) {
@@ -362,6 +376,24 @@ struct RigidView {
         s.omega = base + increment(b,s.q,torque*k.impulse,mask>>3,fixed);
         for (int j=0; j<3; ++j)
             if (mask&(8<<j)) component(s.omega,j) = component(spin_rate,j);
+        if (v.dynamics.rigid) {
+            // Sum external load, drag and actuator impulses. Contact and
+            // attached-element resistance are internal to the whole model.
+            const double half=.5*c.step.dt;
+            const V rate=first ? s.v_cm : v0, angular=first ? s.omega : w0;
+            const V dp=(s.v_cm-v0)*b.mass;
+            const V dh=rotate(s.q,b.J.apply(rotate(s.q,s.omega-w0,true)));
+            // Use the same drift rates for both sides of each internal
+            // impulse. Only a prescribed velocity jump needs its kick mean.
+            V linear=rate, spin_rate_work=angular;
+            V mean_v=(s.v_cm+v0)*.5, mean_w=(s.omega+w0)*.5;
+            for (int j=0; j<3; ++j) {
+                if (mask&(1<<j)) component(linear,j)=component(mean_v,j);
+                if (mask&(8<<j)) component(spin_rate_work,j)=component(mean_w,j);
+            }
+            v.dynamics.rigid[i]+=dot(dp,linear)+dot(dh,spin_rate_work)
+                                 +half*(dot(resistance,rate)+dot(couple,angular));
+        }
         sync(v,i,false);
         if (v.contact.body_index==i) v.contact.sync_plate();
     }

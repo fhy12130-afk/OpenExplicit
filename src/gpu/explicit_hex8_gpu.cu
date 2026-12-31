@@ -5,6 +5,7 @@
 #include <cmath>
 #include <chrono>
 #include <cfloat>
+#include <cstdint>
 #include <string>
 
 namespace fhy {
@@ -68,6 +69,10 @@ struct Event {
 struct Control {
     Step step;
     int active, failed;
+    OutputSchedule schedule;
+    unsigned pending;
+    checkpoint_detail::BarWork work;
+    double external;
 };
 
 __device__ double block_min(double x) {
@@ -123,7 +128,7 @@ __global__ void assemble_mass(Fields<T> a, const T* parts, T* mass) {
 // All later launches in the same stream see this decision, including the
 // shortened last step. Extra launches after tend leave the final state intact.
 __global__ void plan(Control* control, SolverInputs cfg, const double* minima,
-                     int count, double cp) {
+                     int count, double cp, bool resume) {
     double low = DBL_MAX;
     if (count) {
         for (int i = threadIdx.x; i < count; i += blockDim.x)
@@ -132,23 +137,62 @@ __global__ void plan(Control* control, SolverInputs cfg, const double* minima,
     }
     if (!threadIdx.x) {
         Step& step = control->step;
-        control->active = !control->failed && !step.finished(cfg);
+        if (resume) control->pending=0;
+        control->active = !control->failed && !step.finished(cfg) && !control->pending;
         if (!control->active) return;
         // When all elements have eroded, keep marching on the last finite grid.
         if (low < DBL_MAX) step.stable_dt = low/cp;
-        if (!step.next(cfg)) {
+        const double previous=step.time;
+        if (!checkpoint_detail::advance_bar(step,cfg,control->schedule)) {
             control->failed = 1;
             control->active = 0;
+        } else {
+            control->pending=control->schedule.due(previous,step,step.finished(cfg));
         }
     }
 }
 
+// Only the prescribed top nodes are traversed each step. Optional free
+// DOF work accumulates in the nodal kernel and is summed on output frames.
+template<class T,bool Gather>
+__global__ void actuator_work(Fields<T> a,const int* top,int count,Control* control,bool initial,
+                              const double* free_work) {
+    if (!initial && !control->active) return;
+    __shared__ double sum[threads], kinetic[threads], other[threads];
+    const int t=threadIdx.x;
+    double force=0,ke=0,extra=0;
+    for (int j=t; j<count; j+=threads) {
+        const int n=top[j];
+        force+=Gather ? a.gather(n).y : a.f.y[n];
+        const double vy=a.v.y[n];
+        ke+=.5*a.mass[n]*vy*vy;
+    }
+    if (free_work && control->pending)
+        for (int i=t; i<a.nn; i+=threads) extra+=free_work[i];
+    sum[t]=force;
+    kinetic[t]=ke;
+    other[t]=extra;
+    __syncthreads();
+    for (int d=threads/2; d; d/=2) {
+        if (t<d) {
+            sum[t]+=sum[t+d];
+            kinetic[t]+=kinetic[t+d];
+            other[t]+=other[t+d];
+        }
+        __syncthreads();
+    }
+    if (!t) {
+        if (count) control->work.record(sum[0],a.u.y[top[0]],kinetic[0],initial);
+        control->external=control->work.total(kinetic[0])+other[0];
+    }
+}
+
 template<class T, bool Gather>
-__global__ void move_nodes(Fields<T> a, const Control* control, T damping) {
+__global__ void move_nodes(Fields<T> a, const Control* control, T damping,double* free_work) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= a.nn || !control->active) return;
     const Vec<T> force = Gather ? a.gather(n) : a.f.get(n);
-    a.move(n, force, control->step, damping);
+    checkpoint_detail::bar_move(a,n,force,control->step,damping,free_work);
     if (!Gather) a.f.set(n, {});
 }
 
@@ -232,7 +276,7 @@ void download(std::vector<T>& dst, const T* src) {
 
 template<class T, bool Gather, bool Plastic, bool Concrete = false>
 Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>* initial,
-                 Checkpoint<T>* final_state) {
+                 Checkpoint<T>* final_state, BarOutput<T>* stream) {
     Result result;
     Allocations mem;
     const int nn = m.node_count(), ne = m.element_count();
@@ -286,7 +330,11 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     auto* partial = mem.allocate<double>((Plastic ? 7ULL : 5ULL)*sb);
     Control host{};
     if (initial) host.step = initial->step;
-    auto* control = mem.allocate<Control>(1,initial ? &host : nullptr);
+    if (stream) host.schedule=stream->schedule;
+    const auto top=checkpoint_detail::actuator_nodes(m,host.schedule);
+    const auto* prescribed=mem.upload(top);
+    auto* free_work=mem.allocate<double>(checkpoint_detail::free_work_needed(m,cfg,host.schedule) ? nn : 0);
+    auto* control = mem.allocate<Control>(1,&host);
     const int capacity = cfg.sample_every ? max_samples : 1;
     auto* output = mem.allocate<Sample>(capacity);
     result.device_bytes = mem.bytes;
@@ -295,9 +343,11 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     if (!(mat.cp > 0) || !std::isfinite(mat.cp)) throw std::invalid_argument("Invalid wave speed");
     reference<<<eb,threads>>>(a,mat,parts,minima,control,!initial);
     assemble_mass<<<nb,threads>>>(a,parts,mass);
+    if (prescribed)
+        actuator_work<T,Gather><<<1,threads>>>(a,prescribed,int(top.size()),control,true,free_work);
     // Reference always reconstructs mass. Only a cold start needs its CFL.
     begin[0].mark();
-    plan<<<1,threads>>>(control,cfg,minima,initial ? 0 : eb,double(mat.cp));
+    plan<<<1,threads>>>(control,cfg,minima,initial ? 0 : eb,double(mat.cp),true);
     end[0].mark();
     FHY_CUDA(cudaGetLastError());
 
@@ -311,6 +361,62 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         sample_partials<T,Gather,Plastic><<<sb,threads>>>(a,partial);
         finish_sample<T,Plastic><<<1,threads>>>(a,m.probes,control,partial,sb,output+i);
     };
+    // A single reusable host buffer serves all plot/database events as well
+    // as checkpoint export. Normal diagnostic samples still reduce on GPU.
+    Checkpoint<T> saved;
+    const auto capture=[&](const Step& clock,unsigned selected) {
+        const bool full=!selected || stream->needs_full_state() || (final_state && clock.finished(cfg));
+        if (saved.u.empty()) {
+            saved.material = cfg.material;
+            saved.assembly = cfg.assembly;
+            saved.stamp(m,cfg);
+            saved.resize(nn,ne,cfg.deletable());
+        }
+        saved.step = clock;
+        saved.until_cfl = first_cfl;
+        if (cfg.dt == 0 && clock.step>start_step) {
+            // Inactive launches past tend must not shift the refresh phase.
+            saved.until_cfl -= int(std::fmod(clock.step-start_step,double(cfg.cfl_every)));
+            if (saved.until_cfl <= 0) saved.until_cfl += cfg.cfl_every;
+            if (full && saved.until_cfl == cfg.cfl_every) {
+                // The last evaluate produced minima that the next plan would
+                // consume. Complete that pending reduction before serializing.
+                std::vector<double> lengths(eb);
+                download(lengths,minima);
+                const double low = *std::min_element(lengths.begin(),lengths.end());
+                if (low < DBL_MAX) saved.step.stable_dt = low/double(mat.cp);
+            }
+        }
+        download(saved.u,a.u.x); download(saved.v,a.v.x);
+        if (full || (selected & OutputSchedule::spcforc))
+            download(Gather ? saved.corner : saved.f,resistance);
+        if (full || (selected & (OutputSchedule::glstat|OutputSchedule::matsum))) {
+            download(saved.ie,a.ie); download(saved.hg,a.hg);
+        }
+        if (full) { download(saved.Q,a.Q); download(saved.back,a.back); }
+        download(saved.alive,a.alive);
+        if (!full && !(selected & (OutputSchedule::plot|OutputSchedule::elout))) return;
+        download(saved.stress,a.stress); download(saved.epsp,a.epsp);
+        if constexpr (Concrete) {
+            download(saved.cscm,a.cscm);
+            download(saved.kc_lam,a.kc_lam);
+            download(saved.kc_ev_min,a.kc_ev_min);
+            download(saved.kc_ev_p,a.kc_ev_p);
+            download(saved.kc_V0,a.kc_V0);
+            download(saved.kc_visc_p,a.kc_visc_p);
+            download(saved.kc_V_prev,a.kc_V_prev);
+            download(saved.kc_eta_slope,a.kc_eta_slope);
+        }
+    };
+    // plan updated only the clock. The fields still describe the initial
+    // geometry, including the reference volumes computed on the device.
+    Step first=initial ? initial->step : Step{};
+    first.stable_dt=host.step.stable_dt;
+    const unsigned initial_mask=host.schedule.enabled & (start_step ? OutputSchedule::plot : ~0u);
+    if (initial_mask) {
+        capture(first,initial_mask);
+        stream->append(saved,initial_mask,host.external);
+    }
     double queued = 0, next_output = cfg.sample_every;
     int until_cfl = first_cfl;
     bool reduce = false;
@@ -320,19 +426,25 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         const double time = queued ? host.step.time : (initial ? initial->step.time : 0.0);
         const double estimate = cfg.dt > 0 ? cfg.dt : cfg.tssfac*host.step.stable_dt;
         const double remaining = (cfg.tend - time) / estimate;
-        const double target = cfg.steps > 0 ? cfg.steps - start_step :
+        double target = cfg.steps > 0 ? cfg.steps - start_step :
             queued + std::min(8192.0, std::max(1.0, std::ceil(remaining)));
+        const double batch_start=queued;
+        if (host.schedule.enabled)
+            target=queued+host.schedule.batch(queued ? host.step : first,estimate,int(target-queued));
         int count = 0, outputs = 0;
         while (queued < target && count < capacity) {
             const double stop = cfg.sample_every ? std::min(target, next_output) : target;
             begin[count].mark();
             for (; queued < stop; queued += 1) {
                 if (queued > 0)
-                    plan<<<1,reduce ? threads : 1>>>(control,cfg,minima,reduce ? eb : 0,double(mat.cp));
-                move_nodes<T,Gather><<<nb,threads>>>(a,control,T(cfg.damping));
+                    plan<<<1,reduce ? threads : 1>>>(control,cfg,minima,reduce ? eb : 0,
+                                                   double(mat.cp),queued==batch_start);
+                move_nodes<T,Gather><<<nb,threads>>>(a,control,T(cfg.damping),free_work);
                 reduce = cfg.dt == 0 && --until_cfl == 0;
                 if (reduce) until_cfl = cfg.cfl_every;
                 evaluate_elements<T,Gather,Plastic,Concrete><<<eb,threads>>>(a,mat,control,minima,reduce);
+                if (prescribed || free_work)
+                    actuator_work<T,Gather><<<1,threads>>>(a,prescribed,int(top.size()),control,false,free_work);
             }
             end[count].mark();
             if (stop == next_output) {
@@ -344,6 +456,23 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         FHY_CUDA(cudaGetLastError());
         FHY_CUDA(cudaMemcpy(&host,control,sizeof(host),cudaMemcpyDeviceToHost));
         if (host.failed) throw std::runtime_error("Invalid CUDA element geometry or time step");
+        if (host.pending) {
+            capture(host.step,host.pending);
+            stream->append(saved,host.pending,host.external);
+            // CFL growth may reach a frame before the estimated launch
+            // boundary. Discard inactive slots and resume the exact phases.
+            const double done=host.step.step-start_step;
+            if (done<queued) {
+                queued=done;
+                until_cfl=saved.until_cfl;
+                reduce=cfg.dt==0 && until_cfl==cfg.cfl_every;
+                if (cfg.sample_every) {
+                    const double complete=std::floor(done/cfg.sample_every);
+                    outputs=int(complete-double(result.samples.size()));
+                    next_output=(complete+1)*cfg.sample_every;
+                }
+            }
+        }
         // At unscheduled group boundaries only the small clock is checked.
         if (host.step.finished(cfg) && outputs < count) sample(outputs++);
         if (outputs) {
@@ -361,43 +490,8 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     } while (!host.step.finished(cfg));
     result.executed_steps = host.step.step - start_step;
     if (final_state) {
-        Checkpoint<T> saved;
-        saved.material = cfg.material;
-        saved.assembly = cfg.assembly;
-        saved.stamp(m,cfg);
-        saved.resize(nn,ne,cfg.deletable());
-        saved.step = host.step;
-        saved.until_cfl = first_cfl;
-        if (cfg.dt == 0) {
-            // Inactive launches past tend must not shift the refresh phase.
-            saved.until_cfl -= int(std::fmod(result.executed_steps,double(cfg.cfl_every)));
-            if (saved.until_cfl <= 0) saved.until_cfl += cfg.cfl_every;
-            if (saved.until_cfl == cfg.cfl_every) {
-                // The last evaluate produced minima that the next plan would
-                // consume. Complete that pending reduction before serializing.
-                std::vector<double> lengths(eb);
-                download(lengths,minima);
-                const double low = *std::min_element(lengths.begin(),lengths.end());
-                if (low < DBL_MAX) saved.step.stable_dt = low/double(mat.cp);
-            }
-        }
-        download(saved.u,a.u.x); download(saved.v,a.v.x);
-        download(Gather ? saved.corner : saved.f,resistance);
-        download(saved.stress,a.stress); download(saved.Q,a.Q);
-        download(saved.ie,a.ie); download(saved.hg,a.hg);
-        download(saved.epsp,a.epsp); download(saved.back,a.back);
-        download(saved.alive,a.alive);
-        if constexpr (Concrete) {
-            download(saved.cscm,a.cscm);
-            download(saved.kc_lam,a.kc_lam);
-            download(saved.kc_ev_min,a.kc_ev_min);
-            download(saved.kc_ev_p,a.kc_ev_p);
-            download(saved.kc_V0,a.kc_V0);
-            download(saved.kc_visc_p,a.kc_visc_p);
-            download(saved.kc_V_prev,a.kc_V_prev);
-            download(saved.kc_eta_slope,a.kc_eta_slope);
-        }
-        *final_state = std::move(saved);
+        if (!host.pending) capture(host.step,0);
+        *final_state=std::move(saved);
     }
     return result;
 }
@@ -405,9 +499,9 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
 } // namespace
 
 template<class T>
-Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
-                 typename Checkpoint<T>::Input initial_state,
-                 typename Checkpoint<T>::Output final_state) {
+Result solve_gpu_stream(const Mesh<T>& mesh, const SolverConfig& cfg,
+                        typename Checkpoint<T>::Input initial_state,
+                        typename Checkpoint<T>::Output final_state, BarOutput<T>* output) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
@@ -420,17 +514,29 @@ Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
     const bool gather = cfg.assembly == AssemblyMode::Gather;
     Result result;
     if (cfg.material == MaterialModel::J2Plastic)
-        result = gather ? integrate<T,true,true>(mesh,cfg,initial_state,final_state)
-                        : integrate<T,false,true>(mesh,cfg,initial_state,final_state);
+        result = gather ? integrate<T,true,true>(mesh,cfg,initial_state,final_state,output)
+                        : integrate<T,false,true>(mesh,cfg,initial_state,final_state,output);
     else if (cfg.material == MaterialModel::KCConcrete || cfg.material == MaterialModel::CSCM)
-        result = gather ? integrate<T,true,false,true>(mesh,cfg,initial_state,final_state)
-                        : integrate<T,false,false,true>(mesh,cfg,initial_state,final_state);
+        result = gather ? integrate<T,true,false,true>(mesh,cfg,initial_state,final_state,output)
+                        : integrate<T,false,false,true>(mesh,cfg,initial_state,final_state,output);
     else
-        result = gather ? integrate<T,true,false>(mesh,cfg,initial_state,final_state)
-                        : integrate<T,false,false>(mesh,cfg,initial_state,final_state);
+        result = gather ? integrate<T,true,false>(mesh,cfg,initial_state,final_state,output)
+                        : integrate<T,false,false>(mesh,cfg,initial_state,final_state,output);
     result.wall_seconds = std::chrono::duration<double>(Clock::now()-start).count();
     return result;
 }
+
+template<class T>
+Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
+                 typename Checkpoint<T>::Input initial_state,
+                 typename Checkpoint<T>::Output final_state) {
+    return solve_gpu_stream<T>(mesh,cfg,initial_state,final_state,nullptr);
+}
+
+template Result solve_gpu_stream<float>(const Mesh<float>&, const SolverConfig&,
+                                        const Checkpoint<float>*, Checkpoint<float>*, BarOutput<float>*);
+template Result solve_gpu_stream<double>(const Mesh<double>&, const SolverConfig&,
+                                         const Checkpoint<double>*, Checkpoint<double>*, BarOutput<double>*);
 
 template Result solve_gpu<float>(const Mesh<float>&, const SolverConfig&,
                                  const Checkpoint<float>*, Checkpoint<float>*);

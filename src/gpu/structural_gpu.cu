@@ -99,28 +99,47 @@ struct Gpu {
 };
 
 template<class T>
-void download_state(StructuralResult<T>& r, const View<T>& v) {
+void download_state(StructuralResult<T>& r, const View<T>& v, unsigned selected=0) {
+    using S=OutputSchedule;
     auto& s = r.state;
-    read(s.solid_u,v.solid.u); read(s.solid_v,v.solid.v); read(s.solid_force,v.solid.force);
-    read(s.beam_u,v.beam.u); read(s.beam_v,v.beam.v); read(s.beam_force,v.beam.force);
-    read(s.beam_omega,v.omega); read(s.beam_moment,v.moment);
-    read(s.solid_ip_state,v.ip); read(s.rigid_bodies,v.rigid.state);
-    read(s.solid_state,v.hex); read(s.beam_state,v.bar);
-    read(s.shell_state,v.shell_state); read(s.discrete_state,v.discrete_state);
-    read(s.shell_alive,v.shell_alive); read(s.shell_scale,v.shell_scale);
-    read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive);
-    read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
+    // A zero mask requests a complete snapshot for the caller. File output
+    // never needs restart-only IP histories, contact springs or mass arrays.
+    const unsigned fields=selected ? selected : S::databases|S::plot;
+    const unsigned energy=S::glstat|S::matsum;
+    if (fields&(S::plot|S::nodout|S::spcforc)) {
+        read(s.solid_u,v.solid.u); read(s.beam_u,v.beam.u);
+    }
+    if (fields&(S::plot|S::nodout|energy)) {
+        read(s.solid_v,v.solid.v); read(s.beam_v,v.beam.v);
+    }
+    if (fields&(S::plot|S::nodout|S::rbdout|energy)) read(s.rigid_bodies,v.rigid.state);
+    if (fields&(S::plot|S::elout|energy)) {
+        read(s.solid_state,v.hex); read(s.shell_state,v.shell_state);
+        read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive); read(s.shell_alive,v.shell_alive);
+    }
+    if (fields&(S::plot|S::elout)) read(s.beam_state,v.bar);
+    if (fields&S::plot) read(s.discrete_state,v.discrete_state);
+    if (fields&energy) {
+        read(s.beam_omega,v.omega); read(s.shell_scale,v.shell_scale);
+        read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
+    }
+    if (fields&(energy|S::spcforc|S::rcforc))
+        s.dynamics.download(v.dynamics,[](auto& a,auto ptr){ read(a,ptr); });
+    if (v.interfaces.nl && (fields&S::rcforc)) read(s.contact_resultants,v.interfaces.resultants);
+    if (v.contact.plate && (fields&(S::plot|S::nodout|S::rbdout|S::rcforc|energy)))
+        read(&s.contact.plate,v.contact.plate);
+    if (selected) return;
+    read(s.solid_force,v.solid.force); read(s.beam_force,v.beam.force);
+    read(s.beam_moment,v.moment); read(s.solid_ip_state,v.ip);
     read(r.solid_mass,v.solid.mass); read(r.beam_mass,v.beam.mass);
     if (v.interfaces.nl) {
         read(s.contact_springs,v.interfaces.history);
         read(s.rigid_contact,v.interfaces.rigid);
-        read(s.contact_resultants,v.interfaces.resultants);
         read(r.peak_contact_force,v.interfaces.peak);
         read(r.exposed_contacts,v.interfaces.exposed);
     }
     if (v.contact.plate) {
         read(s.contact_force,v.external);
-        read(&s.contact.plate,v.contact.plate);
         read(s.contact.friction,v.contact.friction);
         read(s.contact.reverse_host,v.contact.reverse_host);
     }
@@ -130,10 +149,15 @@ void download_state(StructuralResult<T>& r, const View<T>& v) {
 } // namespace structural_detail
 
 template<class T>
-StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
-                                        const StructuralState<T>* initial) {
+StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
+                                               const StructuralState<T>* initial,
+                                               StructuralOutput<T>* output) {
     using namespace structural_detail;
     Workspace<T> w(m,initial,batch_size);
+    const unsigned first=output ? output->schedule.enabled & (initial ? OutputSchedule::plot : ~0u) : 0;
+    if (output) w.clock.schedule=output->schedule;
+    if (first&OutputSchedule::databases) w.clock.slot=0;
+    const bool complete=!output || output->needs_full_state();
     Device mem;
     const auto v = w.view(mem);
     Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.wave_count()))};
@@ -142,13 +166,22 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
         gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) gpu.template launch<Phase::JoinMass>(v.shared_count);
     } else cycle(gpu,v,true,false);
+    if (first&OutputSchedule::databases) initial_diagnostics(gpu,v);
+    if (first) {
+        read(&w.clock,v.clock);
+        if (w.clock.failed) throw std::runtime_error("Invalid initial CUDA structural geometry");
+        download_state(w.result,v,complete ? 0u : first);
+        if (first&OutputSchedule::databases) read(w.sections.data(),v.sections,v.nplanes);
+        w.output(*output,first);
+    }
     checked(cudaStreamSynchronize(0));
     const auto start = std::chrono::steady_clock::now();
     // Do not transfer mesh fields, histories, forces or per-element minima
     // during integration. Only the clock and requested output leave a batch.
     while (!w.clock.step.finished(m.cfg)) {
-        const int count = m.cfg.steps ? std::min(batch_size,int(m.cfg.steps-w.clock.step.step))
-                                      : batch_size;
+        const auto& s=w.clock.step;
+        const int available=m.cfg.steps ? std::min(batch_size,int(m.cfg.steps-s.step)) : batch_size;
+        const int count=w.clock.schedule.batch(s,m.cfg.dt>0 ? m.cfg.dt : m.cfg.tssfac*s.stable_dt,available);
         for (int i=0; i<count; ++i) cycle(gpu,v,false,i==0);
         checked(cudaGetLastError());
         read(&w.clock,v.clock);
@@ -160,14 +193,19 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
             read(w.interfaces.samples.data(),v.interfaces.samples,std::size_t(w.clock.count)*v.interfaces.nl);
             w.collect();
         }
+        if (w.clock.pending) {
+            const bool full=complete || w.clock.step.finished(m.cfg);
+            download_state(w.result,v,full ? 0u : w.clock.pending);
+            w.output(*output,w.clock.pending);
+        }
     }
     w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-    download_state(w.result,v);
+    if (!w.clock.pending) download_state(w.result,v);
     return w.finish();
 }
 
-template StructuralResult<float> solve_structural_gpu(const StructuralModel<float>&,
-                                                      const StructuralState<float>*);
-template StructuralResult<double> solve_structural_gpu(const StructuralModel<double>&,
-                                                       const StructuralState<double>*);
+template StructuralResult<float> solve_structural_gpu_stream(const StructuralModel<float>&,
+                                                      const StructuralState<float>*, StructuralOutput<float>*);
+template StructuralResult<double> solve_structural_gpu_stream(const StructuralModel<double>&,
+                                                       const StructuralState<double>*, StructuralOutput<double>*);
 } // namespace fhy

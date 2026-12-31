@@ -159,6 +159,11 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
             h.add(&s,legacy ? offsetof(State<T>,cscm) : sizeof(s));
     }
     if (!m.initial_solid_alive.empty()) { add('A'); field(m.initial_solid_alive); }
+    if (!m.initial_solid_ip_data.empty()) { add('I'); field(m.initial_solid_ip_data); }
+    if (!m.initial_shell_data.empty()) { add('s'); field(m.initial_shell_data); }
+    if (!m.initial_beam_alive.empty()) { add('b'); field(m.initial_beam_alive); }
+    if (!m.initial_shell_alive.empty()) { add('h'); field(m.initial_shell_alive); }
+    if (!m.initial_discrete_plastic.empty()) { add('d'); field(m.initial_discrete_plastic); }
     if (!m.initial_beam_data.empty()) {
         add('B'); add(std::uint64_t(m.initial_beam_data.size()));
         for (const auto& b : m.initial_beam_data)

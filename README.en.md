@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.8.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.9.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -29,11 +29,19 @@ High-fidelity explicit structural simulations — impact, post-blast residual ca
 
 - **Compute Anywhere**: Zero mandatory external dependencies (pure `C++17`, with optional `CUDA 17` — no MPI, Boost, Eigen, or proprietary runtime required). Laptop and desktop CPUs (`x86_64` or Apple Silicon `ARM64`) saturate all cores via a built-in `C++17` thread pool; machines with an NVIDIA GPU switch seamlessly to a full device-resident CUDA backend.
 - **Single Mathematical Source of Truth**: Multi-threaded CPU and CUDA backends share the exact same element kinematics, objective stress rates, constitutive laws, contact/coupling kernels, and `FP64` step clock ([`src/common/`](src/common/)). In deterministic `Gather` mode, `1..N` CPU threads and CUDA match to machine precision with **`0.0` bit-exact** cross-thread checkpoint/restart.
-- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` exporter. See [M5 regression cases](STRUCTURAL.md#m5-regression-cases) for the assumptions and limits of the numerical comparisons.
+- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` and `.vtu` exporter with `.pvd` time series. See [M5 regression cases](STRUCTURAL.md#m5-regression-cases) for the assumptions and limits of the numerical comparisons.
 
 ---
 
-## Architecture & Features (v0.8.0)
+## Architecture & Features (v0.9.0)
+
+M9 exports the [mixed impact example](examples/m9_impact.k) as nine frames, eight history tables, a final grid and a `dynain` file for the next loading stage.
+
+```sh
+./build/openexplicit --deck examples/m9_impact.k --pvd impact.pvd --vtu final.vtu --db-dir history --save-dynain stage1.dynain
+```
+
+Open `impact.pvd` in ParaView and press Play. Points already contain **1×** physical coordinates `X0 + u`. Applying Warp By Vector again doubles the displacement. Deck intervals apply by default. Override them with `--plot-dt` or `--plot-every` and `--db-dt`. Include `stage1.dynain` alongside the topology, materials, sections and new loading conditions for the next stage. See [sampling, table fields and springback](STRUCTURAL.md#m9-output-and-springback).
 
 M8 adds 3D spatial hashing for multiple contact interfaces, rigid impacts, self-contact, eroding surfaces and tied meshes. Try the [oblique hammer](examples/m8_oblique_drop.k) and see [contact output, limitations and R12 comparisons](STRUCTURAL.md#m8-general-3d-contact).
 
@@ -51,7 +59,7 @@ flowchart LR
 - **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, every integration phase stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
-- **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
+- **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import and export), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
 - **Streaming `.k` / `dynain` Reader & True `1×`-Scale VTK Writer**: Parses free comma format and touching fixed-width columns (`10I8`, `I8+3F16`, `8F10`, `5F16`) in a single pass, and writes deformed `VTK_HEXAHEDRON` + `VTK_LINE` meshes at exact physical coordinates `X0 + 1.0 * u` (never magnifying displacements).
 
 ---
@@ -145,6 +153,8 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M3**: K&C three-surface concrete damage + tabulated compaction EOS + erosion + 15-slot `dynain`, 6-DOF 4-IP Hughes-Liu rebar beams + `CBIS` coupling, `RZ` rigid-plate frictional contact, R12-verified RC column presets, and `1.20M`-element production bridge-pier GPU validation.
 - [x] **M4**: Zero-dependency `C++17` multi-threaded CPU pool (`0.0` bit-exact `Gather` across thread counts), single-pass streaming `.k` / `dynain` unstructured reader, and strict `1×` true-deformation-scale `.vtk` exporter.
 - [x] **M5** adds [deck checks](STRUCTURAL.md#m5-input-and-compatibility), per-part materials, mixed Hex8 / Wedge6 / Tet4, selective loads, section planes and six-DOF rigid bodies.
+- [x] **M6–M8** add rate-dependent materials, blast loads, shells, beam and cable sections, discrete elements and 3D contact.
+- [x] **M9** adds binary VTU/PVD output, eight CSV databases and two-way `dynain` transfer for solids, beams and shells.
 
 ---
 

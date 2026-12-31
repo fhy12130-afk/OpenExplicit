@@ -75,7 +75,7 @@ inline void test_m8_frontend() {
     const auto report=check_k_deck(path);
     require(report.unsupported_blockers.empty() && report.supported.at(
             "*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE")==1 &&
-            report.compat_ignored.at("*INTERFACE_SPRINGBACK_LSDYNA")==1,"M8 keyword compatibility");
+            report.supported.at("*INTERFACE_SPRINGBACK_LSDYNA")==1,"M8 keyword compatibility");
     const auto drop=load_k_deck<double>(path);
     require(!drop.contact && drop.contact_body<0 && drop.contacts.size()==1 &&
             drop.contacts[0].id==19 && drop.contacts[0].automatic && drop.rigid_bodies.size()==1 &&

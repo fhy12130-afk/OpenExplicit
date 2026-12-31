@@ -55,6 +55,7 @@ struct RigidWorkspace {
             return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);
         };
         properties.resize(m.rigid_bodies.size());
+        s.rigid_centers.resize(properties.size());
         if (!restart) s.rigid_bodies.resize(properties.size());
         samples.resize(capacity*properties.size());
         for (std::size_t i=0; i<properties.size(); ++i) {
@@ -95,6 +96,7 @@ struct RigidWorkspace {
             if (!(b.mass>0 && std::isfinite(b.mass) && std::isfinite(b.grav_mass)))
                 throw std::invalid_argument("Invalid rigid body mass");
             b.center = b.center*(1./b.mass);
+            s.rigid_centers[i]=b.center;
             auto& J = b.J;
             J.xx = J.yy = J.zz = body.rotary_inertia;
             auto inertia = [&](V r, double mass, double spin) {

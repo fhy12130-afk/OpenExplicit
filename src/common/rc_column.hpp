@@ -128,6 +128,18 @@ StructuralModel<T> make_rc_column(RCDamagePreset preset, const RCColumnSpec& spe
     m.plate.mass = T(mass);
     m.plate.Izz = T(mass*(w*w+h*h)/12.);
     m.plate.nx = m.plate.nz = 8;
+    // The analytical platen has a rectangular 8 x 8 contact grid. Expose
+    // its two skins in the same order as gen_m3d_rc_column_deck.py.
+    auto& mesh=m.plate_mesh;
+    mesh.pid=10;
+    const int first=int(m.solid.X0.size()+m.beam_x.size())+1;
+    for (int j=0; j<2; ++j) for (int k=0; k<=8; ++k) for (int i=0; i<=8; ++i) {
+        const int n=i+9*k+81*j;
+        mesh.node_ids.push_back(first+n);
+        mesh.points.push_back({w*(i-4)/8,g.height+spec.clearance+h*j,d*(k-4)/8});
+        if (j==0 && k<8 && i<8)
+            mesh.cells.push_back({es+1+i+8*k,10,12,{n,n+1,n+82,n+81,n+9,n+10,n+91,n+90}});
+    }
     for (int i=0; i<=100; ++i) {
         const double r = double(i)/100;
         m.plate_uy.push_back({spec.ramp*r,-spec.delta*smooth_step(r)});

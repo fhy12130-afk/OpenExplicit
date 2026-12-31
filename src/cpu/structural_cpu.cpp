@@ -51,10 +51,14 @@ struct Cpu {
 } // namespace structural_detail
 
 template<class T>
-StructuralResult<T> solve_structural_cpu(const StructuralModel<T>& m,
-                                        const StructuralState<T>* initial) {
+StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
+                                               const StructuralState<T>* initial,
+                                               StructuralOutput<T>* output) {
     using namespace structural_detail;
     Workspace<T> w(m,initial,1);
+    const unsigned first=output ? output->schedule.enabled & (initial ? OutputSchedule::plot : ~0u) : 0;
+    if (output) w.clock.schedule=output->schedule;
+    if (first&OutputSchedule::databases) w.clock.slot=0;
     Host host;
     const auto v = w.view(host);
     Cpu<T> cpu{v,m.cfg.threads};
@@ -62,18 +66,21 @@ StructuralResult<T> solve_structural_cpu(const StructuralModel<T>& m,
         cpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
         if (v.shared_count) cpu.template launch<Phase::JoinMass>(v.shared_count);
     } else cycle(cpu,v,true,false);
+    if (first&OutputSchedule::databases) initial_diagnostics(cpu,v);
+    if (first) w.output(*output,first);
     const auto start = std::chrono::steady_clock::now();
     while (!w.clock.step.finished(m.cfg)) {
         cycle(cpu,v,false,true);
         if (w.clock.failed) throw std::runtime_error("Structural time step cannot advance");
         if (w.clock.count) w.collect();
+        if (w.clock.pending) w.output(*output,w.clock.pending);
     }
     w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     return w.finish();
 }
 
-template StructuralResult<float> solve_structural_cpu(const StructuralModel<float>&,
-                                                      const StructuralState<float>*);
-template StructuralResult<double> solve_structural_cpu(const StructuralModel<double>&,
-                                                       const StructuralState<double>*);
+template StructuralResult<float> solve_structural_cpu_stream(const StructuralModel<float>&,
+                                                      const StructuralState<float>*, StructuralOutput<float>*);
+template StructuralResult<double> solve_structural_cpu_stream(const StructuralModel<double>&,
+                                                       const StructuralState<double>*, StructuralOutput<double>*);
 } // namespace fhy

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structural_checkpoint.hpp"
+#include "dynain_io.hpp"
 #include "structural_steps.hpp"
 #include "rigid_setup.hpp"
 #include <algorithm>
@@ -110,6 +111,9 @@ struct Workspace {
             return v.empty() || v.size()==std::size_t(count);
         };
         if (!optional_size(m.initial_solid_data,es) || !optional_size(m.initial_solid_alive,es) ||
+            !optional_size(m.initial_beam_alive,eb) || !optional_size(m.initial_shell_alive,nh) ||
+            !optional_size(m.initial_shell_data,nh) || !optional_size(m.initial_discrete_plastic,nd) ||
+            (!m.initial_solid_ip_data.empty() && m.initial_solid_ip_data.size()!=ip_count(mesh)) ||
             !optional_size(m.initial_beam_data,eb) || !optional_size(m.solid_part_id,es) ||
             !optional_size(m.solid_material_id,es) || !optional_size(m.solid_ids,es) ||
             !optional_size(m.beam_part_id,eb) || !optional_size(m.shell_part_id,nh) ||
@@ -121,8 +125,8 @@ struct Workspace {
             if (id<0 || std::size_t(id)>=materials.size())
                 throw std::invalid_argument("Invalid solid material ID");
         if ((!m.initial_stress_solid.empty() &&
-             (!m.initial_solid_data.empty() || !m.initial_solid_alive.empty())) ||
-            (!m.initial_stress_beam.empty() && !m.initial_beam_data.empty()))
+             (!m.initial_solid_data.empty() || !m.initial_solid_alive.empty() || !m.initial_solid_ip_data.empty())) ||
+            (!m.initial_stress_beam.empty() && (!m.initial_beam_data.empty() || !m.initial_beam_alive.empty())))
             throw std::invalid_argument("Conflicting file and in-memory initial histories");
         if (!(es || eb || nh || nd || !m.point_masses.empty() || !m.rigid_bodies.empty()) ||
             !(m.dt2ms<=0 && std::isfinite(m.dt2ms)) ||
@@ -165,11 +169,15 @@ struct Workspace {
             s.step.stable_dt = es || eb || nh ? DBL_MAX :
                 (m.cfg.tend>0 ? m.cfg.tend : 1.)/(1000*m.cfg.tssfac);
             if (!m.initial_solid_data.empty()) s.solid_state = m.initial_solid_data;
-            if (!m.initial_solid_alive.empty()) {
-                for (auto flag : m.initial_solid_alive)
+            auto restore_flags=[](auto& target,const auto& flags) {
+                if (flags.empty()) return;
+                for (auto flag : flags)
                     if (flag>1) throw std::invalid_argument("Invalid initial deletion flag");
-                s.solid_alive = m.initial_solid_alive;
-            }
+                target=flags;
+            };
+            restore_flags(s.solid_alive,m.initial_solid_alive);
+            restore_flags(s.beam_alive,m.initial_beam_alive);
+            restore_flags(s.shell_alive,m.initial_shell_alive);
             if (!m.initial_beam_data.empty()) s.beam_state = m.initial_beam_data;
         }
         auto check = [](const std::vector<Vec<T>>& v, int size) {
@@ -259,7 +267,8 @@ struct Workspace {
         solid_phys.resize(ns); beam_phys.resize(nb); inertia.resize(nb);
         result.solid_mass.resize(ns); result.beam_mass.resize(nb);
         stable.resize(es+eb+nh);
-        if (m.cfg.assembly==AssemblyMode::Gather || !m.section_y.empty() || !m.section_planes.empty()) {
+        if (m.cfg.assembly==AssemblyMode::Gather || !m.section_y.empty() || !m.section_planes.empty() ||
+            m.database.enabled) {
             corner_force.resize(8*es); end_force.resize(eb+nd); shell_force.resize(nh);
         }
         int next_ip=0;
@@ -307,7 +316,10 @@ struct Workspace {
             if (d.a<0 || d.a>=nb || d.b<0 || d.b>=nb || d.a==d.b)
                 throw std::invalid_argument("Invalid discrete end");
             const auto ref=make_discrete_state(d,m.beam_x[d.b]-m.beam_x[d.a]);
-            if (!initial) s.discrete_state[e]=ref;
+            if (!initial) {
+                s.discrete_state[e]=ref;
+                if (!m.initial_discrete_plastic.empty()) s.discrete_state[e].plastic=m.initial_discrete_plastic[e];
+            }
             const auto stiffness=discrete_bounds(d,m.beam_tables);
             bounds[d.a]=bounds[d.a]+stiffness;
             bounds[d.b]=bounds[d.b]+stiffness;
@@ -340,7 +352,10 @@ struct Workspace {
                 }
                 h.mat.dynamic.validate(m.beam_tables.size());
                 const auto ref=make_shell_state(h,pos);
-                if (!initial) s.shell_state[e]=ref;
+                if (!initial) {
+                    if (!m.initial_shell_data.empty()) s.shell_state[e]=m.initial_shell_data[e];
+                    s.shell_state[e].area=ref.area;
+                }
                 shell_part[e]=h.mat.rho*h.h*ref.area;
                 if (!(shell_part[e]>0 && std::isfinite(shell_part[e])))
                     throw std::invalid_argument("Invalid shell mass");
@@ -417,7 +432,9 @@ struct Workspace {
             if (!m.initial_stress_beam.empty())
                 apply_dynain_beam_state(s.beam_state,m.beams,m.beam_x,m.initial_stress_beam,m.beam_ids);
         }
-        if (!initial && !ip_offset.empty()) {
+        if (!initial && !m.initial_solid_ip_data.empty()) {
+            s.solid_ip_state=m.initial_solid_ip_data;
+        } else if (!initial && !ip_offset.empty()) {
             for (int e=0; e<es; ++e) {
                 const int count=solid_extra_ips(mesh.form(e));
                 for (int p=0; p<count; ++p) {
@@ -441,6 +458,18 @@ struct Workspace {
         for (const auto& body : m.rigid_bodies)
             for (const auto& point : body.points) result.physical_mass+=point.mass;
         interfaces.setup(m,result,capacity,initial!=nullptr);
+        auto& db=s.dynamics;
+        db={};
+        if (m.database.enabled) {
+            db.nodes.resize(ns+nb);
+            db.rigid.resize(m.rigid_bodies.size());
+            db.lines.resize(eb+nd);
+            db.shells.resize(nh);
+            db.hg.resize(nh);
+            db.contact.resize(interfaces.nodes.size());
+            db.normal.resize(m.contacts.size());
+            if (m.contact) db.plate.resize(std::size_t(ns)+3);
+        }
         clock.step = s.step;
         if (m.cbis) cbis = make_cbis(mesh,m.beam_x,m.beams,beam_part,m.ncoup);
         // Partition by reference position. A cut through a layer of nodes
@@ -537,7 +566,17 @@ struct Workspace {
                 map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),
                 map(s.shell_alive),map(s.shell_scale),map(shell_part),map(point_mass),
                 map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt,
-                interfaces.view(map,result)};
+                interfaces.view(map,result),s.dynamics.view(map)};
+    }
+
+    void output(StructuralOutput<T>& sink, unsigned mask) {
+        result.state.step=clock.step;
+        std::vector<SectionForce> cut_forces;
+        if ((mask&OutputSchedule::databases) && clock.slot>=0) {
+            const auto begin=sections.begin()+clock.slot*normals.size();
+            cut_forces.assign(begin,begin+normals.size());
+        }
+        sink.append(result.state,cut_forces,mask);
     }
 
     void collect() {
@@ -545,6 +584,9 @@ struct Workspace {
         const auto n = normals.size(), nr=model.rigid_bodies.size();
         for (int i=0; i<clock.count; ++i) {
             const auto& f = frames[i];
+            // A database-only record must not change the legacy CSV cadence.
+            if (!f.step.finished(model.cfg) &&
+                (!model.cfg.sample_every || int(f.step.step)%model.cfg.sample_every)) continue;
             const auto begin = sections.begin()+i*n;
             const auto rb=rigid.samples.begin()+i*nr;
             const auto nc=model.contacts.size();

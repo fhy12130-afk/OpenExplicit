@@ -305,8 +305,8 @@ FHY_HD inline double fluidity(const CSCMParams& p, Point s, double rate) {
     const double t=transition(p,s);
     const double et=p.eta0t/pow(rate,p.nt), es=p.sratio*et;
     const double eta=es+t*((s.I<0 ? et : p.eta0c/pow(rate,p.nc))-es);
-    const double limit=s.I<0 ? p.overt : p.overc;
-    return limit>0 ? fmin(eta,limit/(p.young()*rate)) : eta;
+    const double overstress=s.I<0 ? p.overt : p.overc;
+    return overstress>0 ? fmin(eta,overstress/(p.young()*rate)) : eta;
 }
 
 template<class T>

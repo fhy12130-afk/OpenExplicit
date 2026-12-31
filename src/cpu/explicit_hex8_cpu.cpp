@@ -4,6 +4,7 @@
 #include "thread_pool.hpp"
 #include "common/fields.hpp"
 #include <chrono>
+#include <numeric>
 
 namespace fhy {
 
@@ -11,7 +12,7 @@ namespace {
 
 template<class T, bool Plastic, bool Concrete = false>
 Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>* initial,
-                 Checkpoint<T>* final_state) {
+                 Checkpoint<T>* final_state, BarOutput<T>* output) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
@@ -51,16 +52,37 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     std::vector<double> lengths(std::min(pool.num_threads(),ne));
 
     Result result;
+    const auto schedule=output ? output->schedule : OutputSchedule{};
+    const unsigned first=schedule.enabled & (start_step ? OutputSchedule::plot : ~0u);
+    const auto top=checkpoint_detail::actuator_nodes(m,schedule);
+    std::vector<double> free_work(checkpoint_detail::free_work_needed(m,cfg,schedule) ? nn : 0);
+    auto* const work_data=free_work.empty() ? nullptr : free_work.data();
+    checkpoint_detail::BarWork work;
+    auto record_work=[&](bool first_state) {
+        double force=0, kinetic=0;
+        for (int n : top) {
+            force+=gather ? a.gather(n).y : a.f.y[n];
+            const double vy=a.v.y[n];
+            kinetic+=.5*a.mass[n]*vy*vy;
+        }
+        work.record(force,a.u.y[top.front()],kinetic,first_state);
+        return work.total(kinetic);
+    };
+    if (!top.empty()) record_work(true);
+    if (schedule.enabled) state.stamp(m,cfg);
+    if (first) output->append(state,first,work.external);
     auto interval = Clock::now();
     int& until_cfl = state.until_cfl;
     int until_sample = cfg.sample_every;
     while (!step.finished(cfg)) {
-        if (!step.next(cfg)) throw std::runtime_error("Time step cannot advance");
+        const double previous=step.time;
+        if (!checkpoint_detail::advance_bar(step,cfg,schedule))
+            throw std::runtime_error("Time step cannot advance");
         // The first kick uses zero initial internal force. Subsequent
         // kicks consume the forces from the preceding stress update.
         pool.parallel_for(nn,[&](int n, int) {
             const auto resistance = gather ? a.gather(n) : a.f.get(n);
-            a.move(n, resistance, step, T(cfg.damping));
+            checkpoint_detail::bar_move(a,n,resistance,step,T(cfg.damping),work_data);
             if (!gather) a.f.set(n, {});
         });
         const bool refresh = cfg.dt == 0 && --until_cfl == 0;
@@ -82,6 +104,13 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
             until_cfl = cfg.cfl_every;
         }
+        const double actuator=top.empty() ? 0. : record_work(false);
+        const auto mask=schedule.due(previous,step,step.finished(cfg));
+        if (mask) {
+            result.loop_seconds += std::chrono::duration<double>(Clock::now()-interval).count();
+            output->append(state,mask,std::accumulate(free_work.begin(),free_work.end(),actuator));
+            interval=Clock::now();
+        }
         if ((cfg.sample_every && --until_sample == 0) || step.finished(cfg)) {
             result.loop_seconds += std::chrono::duration<double>(Clock::now()-interval).count();
             // Preserve summation order independently of the CPU thread count.
@@ -95,7 +124,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     }
     result.executed_steps = step.step - start_step;
     if (final_state) {
-        state.stamp(m,cfg);
+        if (!schedule.enabled) state.stamp(m,cfg);
         *final_state = std::move(state);
     }
     result.wall_seconds = std::chrono::duration<double>(Clock::now()-start).count();
@@ -105,15 +134,27 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
 } // namespace
 
 template<class T>
+Result solve_cpu_stream(const Mesh<T>& mesh, const SolverConfig& cfg,
+                        typename Checkpoint<T>::Input initial_state,
+                        typename Checkpoint<T>::Output final_state, BarOutput<T>* output) {
+    if (cfg.material == MaterialModel::KCConcrete || cfg.material == MaterialModel::CSCM)
+        return integrate<T,false,true>(mesh,cfg,initial_state,final_state,output);
+    if (cfg.material == MaterialModel::J2Plastic)
+        return integrate<T,true>(mesh,cfg,initial_state,final_state,output);
+    return integrate<T,false>(mesh,cfg,initial_state,final_state,output);
+}
+
+template<class T>
 Result solve_cpu(const Mesh<T>& mesh, const SolverConfig& cfg,
                  typename Checkpoint<T>::Input initial_state,
                  typename Checkpoint<T>::Output final_state) {
-    if (cfg.material == MaterialModel::KCConcrete || cfg.material == MaterialModel::CSCM)
-        return integrate<T,false,true>(mesh,cfg,initial_state,final_state);
-    if (cfg.material == MaterialModel::J2Plastic)
-        return integrate<T,true>(mesh,cfg,initial_state,final_state);
-    return integrate<T,false>(mesh,cfg,initial_state,final_state);
+    return solve_cpu_stream<T>(mesh,cfg,initial_state,final_state,nullptr);
 }
+
+template Result solve_cpu_stream<float>(const Mesh<float>&, const SolverConfig&,
+                                        const Checkpoint<float>*, Checkpoint<float>*, BarOutput<float>*);
+template Result solve_cpu_stream<double>(const Mesh<double>&, const SolverConfig&,
+                                         const Checkpoint<double>*, Checkpoint<double>*, BarOutput<double>*);
 
 template Result solve_cpu<float>(const Mesh<float>&, const SolverConfig&,
                                  const Checkpoint<float>*, Checkpoint<float>*);
