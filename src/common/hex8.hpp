@@ -190,6 +190,13 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
         grad2 += dot(b, b);
     }
 
+    // Keep the irreversible damage envelope for the numerical modes.
+    // Closing a crack may recover physical compressive strength, but must
+    // not reload a previously released hourglass spring.
+    T previous=T(1);
+    if constexpr (Concrete) {
+        if (m.cscm) previous-=T(fmax(s.cscm.dt,s.cscm.dc));
+    }
     T q;
     const double speed = advance_point<Plastic,Concrete,false>(
         lx,ly,lz,g.volume,g.length,g.volume,m,dt,s,q);
@@ -204,7 +211,19 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
     // Gamma/8 is dual to the unscaled velocity mode. A cube of edge h
     // has modal stiffness 6*QM*(lambda+2G)*h, nodal stiffness k/8.
     const T G = m.shear, h = T(dt);
-    const T k = T(4) * m.qm * (m.lambda + T(2)*G) * g.volume * grad2;
+    T k = T(4) * m.qm * (m.lambda + T(2)*G) * g.volume * grad2;
+    T retained=T(1);
+    if constexpr (Concrete) {
+        if (m.cscm && dt>0) {
+            const T remaining=T(1)-T(fmax(s.cscm.dt,s.cscm.dc));
+            // Q stores the actual modal force, also in dynain/restarts.
+            // Degrade both stored force and tangent, exactly once.
+            if (remaining<previous) retained=remaining/previous;
+            k*=remaining;
+        }
+    } else {
+        retained=previous;
+    }
     for (int mode = 0; mode < 4; ++mode) {
         Vec<T> projection{};
         for (int i = 0; i < 8; ++i)
@@ -216,7 +235,7 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
             rate = rate + (v[i] - v[0]) * gamma[i];
         }
         const Vec<T> old = s.Q[mode];
-        const Vec<T> updated = old + rate * (k*h);
+        const Vec<T> updated = old * retained + rate * (k*h);
         s.Q[mode] = updated;
         s.hg += 0.5 * double(dot(old + updated, rate)) * dt;
         for (int i = 0; i < 8; ++i) force[i] = force[i] + updated * gamma[i];

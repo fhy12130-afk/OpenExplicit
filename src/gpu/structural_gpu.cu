@@ -148,6 +148,14 @@ void download_state(StructuralResult<T>& r, const View<T>& v, unsigned selected=
 } // namespace
 } // namespace structural_detail
 
+bool structural_gpu_available() {
+    int count=0;
+    const auto status=cudaGetDeviceCount(&count);
+    if (status==cudaErrorNoDevice || status==cudaErrorInsufficientDriver) return false;
+    structural_detail::checked(status);
+    return count>0;
+}
+
 template<class T>
 StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,

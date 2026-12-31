@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 0.9.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,7 +51,7 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m3b_beam_cbis test_m3c_contact_controls test_m3d_rc_column test_m4_io_threads
               test_m5_frontend_multimat_rigid_tet test_m6_dynamic_blast
               test_m7_shells_cables_discrete test_m8_contact_3d
-              test_m9_vtu_databases_dynain)
+              test_m9_vtu_databases_dynain test_m10_v1_validation)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})
@@ -79,6 +79,21 @@ if(Python3_Interpreter_FOUND)
         target_sources(test_m4_io_threads PRIVATE "${deck}")
     endforeach()
     target_compile_definitions(test_m4_io_threads PRIVATE FHY_TEST_DECK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+
+    set(matrix_dir "${CMAKE_CURRENT_BINARY_DIR}/v1_matrix")
+    set(matrix_generator "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_v1_validation_matrix.py")
+    set(matrix_decks
+        case01_elastic_wave_nrb.k case02_j2_cyclic_bar.k case03_tet13_cantilever.k
+        case04_rigid_3d_gyro.k case05_conwep_hemispherical_slab.k case06_cscm_rc_blast_column.k
+        case07_rc_column_crater_pushdown.k case08_prestressed_box_girder.k case09_rc_beam_drop_hammer.k
+        case10_steel_tube_crush_dynain.k case11_isolated_portal_frame.k case12_eroding_projectile_slab.k)
+    list(TRANSFORM matrix_decks PREPEND "${matrix_dir}/")
+    add_custom_command(OUTPUT ${matrix_decks}
+        COMMAND Python3::Interpreter "${matrix_generator}" --out-dir "${matrix_dir}"
+        DEPENDS "${matrix_generator}" "${generator}"
+        COMMENT "Generating 12 OpenExplicit v1.0 R12 validation decks" VERBATIM)
+    target_sources(test_m10_v1_validation PRIVATE ${matrix_decks})
+    target_compile_definitions(test_m10_v1_validation PRIVATE FHY_V1_MATRIX_DIR="${matrix_dir}")
 endif()
 
 foreach(target IN ITEMS fhy_cpu openexplicit fhy_gpufem_bench ${fhy_tests})

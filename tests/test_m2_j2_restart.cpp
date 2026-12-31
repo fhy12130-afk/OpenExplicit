@@ -272,7 +272,8 @@ void cadence(Solver<T> solve) {
     c.steps = 80;
     Checkpoint<T> ref, mid, end;
     solve(mesh,c,nullptr,&ref);
-    for (int stop : {32,35}) {
+    constexpr int stops[] = {32,35};
+    for (int stop : stops) {
         auto first = c;
         first.steps = stop;
         solve(mesh,first,nullptr,&mid);
@@ -285,7 +286,8 @@ void cadence(Solver<T> solve) {
     // The half-ramp can lie exactly on a fixed step or between steps.
     c.steps = 0;
     c.ramp = c.tend = 0.020;
-    for (double dt : {1e-5,1.1e-5}) {
+    constexpr double steps[] = {1e-5,1.1e-5};
+    for (double dt : steps) {
         c.dt = dt;
         solve(mesh,c,nullptr,&ref);
         auto first = c;

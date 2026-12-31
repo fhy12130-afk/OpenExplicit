@@ -32,10 +32,10 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M9)
+      - name: Run full CTest suite (M1–M10)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
-      - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
+      - name: CLI smoke test (12 decks, VTU/PVD, databases, dynain & checkpoint restart)
         shell: bash
         run: |
           BIN="./build/openexplicit"
@@ -47,13 +47,21 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          # Hosted runners must exercise the generated decks, not the no-Python fallback.
+          decks=(build/v1_matrix/case*.k)
+          test "${#decks[@]}" -eq 12
+          for deck in "${decks[@]}"; do
+            "$BIN" --check-deck "$deck"
+          done
           "$BIN" --check-deck examples/m9_impact.k --json ci_m9_check.json
-          "$BIN" --deck examples/m9_impact.k --threads 4 --pvd ci_m9.pvd --vtu ci_m9.vtu --db-dir ci_m9_db --save-dynain ci_m9.dynain
+          "$BIN" --deck examples/m9_impact.k --backend cpu --threads 4 --pvd ci_m9.pvd --vtu ci_m9.vtu --db-dir ci_m9_db --save-dynain ci_m9.dynain
+          test -s ci_m9.dynain
           printf '*KEYWORD\n*INCLUDE\nexamples/m9_impact.k\n*INCLUDE\nci_m9.dynain\n*END\n' > ci_m9_stage2.k
           "$BIN" --deck ci_m9_stage2.k --steps 1 --json ci_m9_stage2.json
           "$PY" - <<'PYTHON'
           import csv, json, xml.etree.ElementTree as ET
           from pathlib import Path
+          assert not json.loads(Path("ci_m9_check.json").read_text())["unsupported_blockers"]
           frames = ET.parse("ci_m9.pvd").findall("Collection/DataSet")
           assert len(frames) == 9
           for i, frame in enumerate(frames):
@@ -107,7 +115,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})
@@ -130,4 +138,11 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1
           ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1
-        run: ctest --test-dir build -E "test_m1_bar_5k|test_m2_j2_restart|test_m3d_rc_column" --parallel 2 --output-on-failure
+        run: |
+          exclude="test_m1_bar_5k|test_m2_j2_restart|test_m3d_rc_column"
+          # The 24 full trajectories exceed 120 s under AppleClang TSan.
+          # Keep the matrix in ASan+UBSan and every Release job.
+          if [ "${{ matrix.sanitizer }}" = thread ]; then
+            exclude="$exclude|test_m10_v1_validation"
+          fi
+          ctest --test-dir build -E "$exclude" --parallel 2 --output-on-failure

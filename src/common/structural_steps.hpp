@@ -553,13 +553,13 @@ struct View {
                 if (is_bar) coupling.begin_beam(n);
                 else coupling.begin_solid(n);
             } else if constexpr (P==Phase::Predict) {
-                coupling.predict(i,alive,bar_alive,beam.v,atomic);
+                coupling.predict(i,alive,bar_alive,beam.v,solid.v,atomic);
             } else if constexpr (P==Phase::ProjectSolid) {
                 if (rigid.member(to_beam && to_beam[i]>=0 ? ns+to_beam[i] : i)) return;
                 coupling.project_solid(i,solid.mass,solid.v,atomic);
                 solid.constrain(i,solid.v[i],0,curves,*clock);
             } else if constexpr (P==Phase::Impulse) {
-                coupling.impulse(i,solid.v,atomic);
+                coupling.impulse(i,solid.v,beam.v,atomic);
             } else if constexpr (P==Phase::ProjectBeam) {
                 if (rigid.member(ns+i)) return;
                 if (to_solid && to_solid[i]>=0) beam.v[i]=solid.v[to_solid[i]];

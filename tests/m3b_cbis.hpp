@@ -74,11 +74,27 @@ void projection(bool atomic) {
             for (int i = 0; i < mesh.node_count(); ++i) c.begin_solid(i);
             for (int n = 0; n < 5; ++n) c.begin_beam(n);
         }
-        for (int q = 0; q < c.nq; ++q) c.predict(q,solid_alive,beam_alive,vb.data(),atomic);
+        for (int q = 0; q < c.nq; ++q) c.predict(q,solid_alive,beam_alive,vb.data(),vs.data(),atomic);
         for (int i = 0; i < mesh.node_count(); ++i) c.project_solid(i,ms.data(),vs.data(),atomic);
-        for (int q = 0; q < c.nq; ++q) c.impulse(q,vs.data(),atomic);
+        for (int q = 0; q < c.nq; ++q) c.impulse(q,vs.data(),vb.data(),atomic);
         for (int n = 0; n < 5; ++n) c.project_beam(n,mb.data(),vb.data(),atomic);
     };
+    // On a warped host, shape interpolation still reproduces an affine
+    // velocity exactly. A compatible beam must not dissipate that motion.
+    const auto original_solid = vs, original_beam = vb;
+    const auto affine = [](Vec<T> a) {
+        return Vec<T>{T(.2)-3*a.y,3*a.x+2*a.z,T(-.3)+a.z};
+    };
+    for (int i = 0; i < mesh.node_count(); ++i)
+        vs[i] = affine({mesh.X0[i],mesh.Y0[i],mesh.Z0[i]});
+    for (int i = 0; i < 5; ++i) vb[i] = affine(x[i]);
+    step();
+    for (int i = 0; i < mesh.node_count(); ++i)
+        check(norm(vs[i]-affine({mesh.X0[i],mesh.Y0[i],mesh.Z0[i]}))<tol,"CBIS damped affine host");
+    for (int i = 0; i < 5; ++i)
+        check(norm(vb[i]-affine(x[i]))<tol,"CBIS damped compatible beam");
+    vs = original_solid;
+    vb = original_beam;
     const auto P = momentum();
     const auto original = vb;
     step();

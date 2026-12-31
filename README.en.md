@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.9.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -18,22 +18,26 @@
 
 ---
 
-## Why OpenExplicit?
+## From deck to results
 
-High-fidelity explicit structural simulations — impact, post-blast residual capacity, and large-deformation reinforced-concrete pushdown — have long been gated behind two barriers:
+OpenExplicit is a C++17 explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
-1. **Software & License Lock-in**: Workflows are tightly bound to proprietary commercial solvers and expensive per-core licenses. Without a specific OS setup, license server, or HPC queue allocation, existing hardware — gaming GPUs, desktops, and laptops — sits idle.
-2. **Hardware Under-utilization**: Legacy CPU-centric MPI loops often take `5–9 hours` on million-element, 100k-step explicit pushdown analyses, while partial user-material subroutines remain bottlenecked by beam-in-solid coupling (`~35%`) and host-loop communication (capped near `~1.5×` by Amdahl's law).
+Version 1.0.0 includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-**OpenExplicit** is built around a simple principle: **decouple explicit finite element computation from proprietary software and specific hardware.**
+## Architecture & Features (v1.0.0)
 
-- **Compute Anywhere**: Zero mandatory external dependencies (pure `C++17`, with optional `CUDA 17` — no MPI, Boost, Eigen, or proprietary runtime required). Laptop and desktop CPUs (`x86_64` or Apple Silicon `ARM64`) saturate all cores via a built-in `C++17` thread pool; machines with an NVIDIA GPU switch seamlessly to a full device-resident CUDA backend.
-- **Single Mathematical Source of Truth**: Multi-threaded CPU and CUDA backends share the exact same element kinematics, objective stress rates, constitutive laws, contact/coupling kernels, and `FP64` step clock ([`src/common/`](src/common/)). In deterministic `Gather` mode, `1..N` CPU threads and CUDA match to machine precision with **`0.0` bit-exact** cross-thread checkpoint/restart.
-- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` and `.vtu` exporter with `.pvd` time series. See [M5 regression cases](STRUCTURAL.md#m5-regression-cases) for the assumptions and limits of the numerical comparisons.
-
----
-
-## Architecture & Features (v0.9.0)
+```mermaid
+flowchart TD
+    Gen["12 validation decks<br/>tools/gen_v1_validation_matrix.py"] --> IO
+    Deck[".k + dynain"] --> IO["Preflight and parsing<br/>src/io"]
+    IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
+    Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
+    Core --> GPU["CUDA 17<br/>FP64 / FP32"]
+    CPU --> Output["VTU + PVD · 8 CSV histories<br/>dynain · Full-state restart"]
+    GPU --> Output
+    Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
+    Ref["SCNet R12.1-190"] --> Check
+```
 
 M9 exports the [mixed impact example](examples/m9_impact.k) as nine frames, eight history tables, a final grid and a `dynain` file for the next loading stage.
 
@@ -49,13 +53,6 @@ M7 adds quadrilateral and triangular shells, general beam sections, trusses, pre
 
 M6 adds rate-sensitive steel and concrete, MAT_159 CSCM, ConWep pulses, pressure loads, initial velocities, multi-criterion erosion and absorbing boundaries. Start with the [reinforced concrete panel](examples/m6_rc_panel.k) and review the [unit conventions and R12 comparisons](STRUCTURAL.md#m6-dynamic-materials-and-loads).
 
-```mermaid
-flowchart LR
-    IO["Open I/O & Generators (src/io/)<br/>• Single-pass .k + dynain reader<br/>• Parametric RC columns & bars<br/>• True 1x-scale VTK Grid exporter"] --> Core["Shared Physics & Coupled Core (src/common/)<br/>• Exact-volume Hex8 + FB hourglass + X0+u split<br/>• Elastic / Mixed J2 / K&C 3-surface concrete + EOS<br/>• 6-DOF 4-IP Hughes-Liu rebar + CBIS coupling<br/>• RZ rigid-plate frictional contact + binary restart"]
-    Core --> CPU["Multi-Threaded C++17 CPU (src/cpu/)<br/>Persistent ThreadPool (--threads auto)<br/>0.0 bit-exact Gather across 1..N threads"]
-    Core --> GPU["Resident CUDA Backend (src/gpu/)<br/>Zero per-step host copy · 1.2M elems in 836 MB VRAM<br/>Gather (deterministic) / Atomic (peak throughput)"]
-```
-
 - **Multi-Threaded C++17 CPU & Resident CUDA GPU (`--backend cpu|gpu`, `--threads N|auto`)**: Persistent `C++17` worker pool with zero overhead at `threads=1`, `0.0` bit-exact `Gather` across `1..N` threads, and lock-free atomic CAS for `Atomic` mode (verified clean under ASan/UBSan/TSan). On CUDA, every integration phase stays 100% resident in VRAM with embedded PTX for forward GPU architecture compatibility.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
@@ -63,6 +60,42 @@ flowchart LR
 - **Streaming `.k` / `dynain` Reader & True `1×`-Scale VTK Writer**: Parses free comma format and touching fixed-width columns (`10I8`, `I8+3F16`, `8F10`, `5F16`) in a single pass, and writes deformed `VTK_HEXAHEDRON` + `VTK_LINE` meshes at exact physical coordinates `X0 + 1.0 * u` (never magnifying displacements).
 
 ---
+
+## M10 cross-domain blind validation of 12 cases
+
+The [SCNet Kunshan reference](tests/data/scnet_r12_12cases.json) comes from 16-core SMP LS-DYNA R12.1-190. OpenExplicit v1.0.0 measurements cover four-thread CPU (AppleClang Release) and NVIDIA RTX 4080 CUDA (NVCC 12.1 `sm_89` / MSVC 14.38 Release) with Gather assembly, unchanged decks and deck-defined database intervals. ME sums simultaneous kinetic and internal energies. KE denotes kinetic energy and IE denotes final internal energy.
+
+| ID | Case | Observable | SCNet R12 | CPU FP64 | CUDA FP64 | CUDA FP32 |
+|---|---|---|---:|---:|---:|---:|
+| 01 | Elastic wave, NRB | ME peak → end (J) | 0.252784 → 0.009884 | 0.253360 → 0.019358 | 0.253360 → 0.019358 | 0.253360 → 0.019358 |
+| 02 | Cyclic J2, 8-point Hex8 | Fy min / max (kN), IE (J) | −518.35 / +530.89, 4288.66 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 |
+| 03 | Tet4 cantilever, ELFORM 13 | Fx end (kN), IE (J) | −48.057, 454.59 | −48.176, 454.58 | −48.176, 454.58 | −48.176, 454.58 |
+| 04 | Merged L-shaped gyro | KE end (J) | 18.6361 | 18.3167 | 18.3167 | 18.3167 |
+| 05 | Steel slab, BLAST 1 | uz min (mm), Fz peak (kN), IE (kJ) | −66.37, 4055.0, 64.34 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 |
+| 06 | RC column, BLAST 2 | uz min (mm), Fz peak (kN), IE (J) | −5.316, 952.47, 1401.2 | −4.612, 1036.05, 1354.4 | −4.664, 1036.05, 1352.5 | −4.530, 1036.05, 1358.0 |
+| 07 | Crater pushdown | P peak (kN), θz (rad), rebar (kN) | 771.52, −0.01354, 337.5 | 830.80, −0.01108, 329.44 | 830.80, −0.01108, 329.44 | 830.84, −0.01110, 329.63 |
+| 08 | Prestressed box girder | Fz end (kN), IE (J), T₅₀₀₁ / T₅₀₀₂ (kN) | 317.23, 2355.0, 74.65 / 71.80 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 |
+| 09 | RC beam drop hammer | uz min (mm), vz end (m/s), Fz peak (kN) | −9.029, +1.189, 653.96 | −6.615, +1.048, 526.28 | −6.639, +0.987, 526.28 | −6.634, +1.149, 526.28 |
+| 10 | Tube crush and `dynain` | Fz peak (kN), IE (J), IE / 24 mm (kN) | 389.22, 5049.9, 210.41 | 362.21, 5267.0, 219.46 | 361.02, 4726.5, 196.94 | 362.08, 4581.4, 190.89 |
+| 11 | Isolated portal frame | KE initial (J), ux₁ max (mm), Fx peak (kN) | 3783.66, 45.248, 136.71 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 |
+| 12 | Projectile and eroding slab | KE peak → end (J) | 2219.8 → 819.96 | 2119.5 → 143.89 | 2119.5 → 143.89 | 2119.5 → 143.79 |
+
+The supplied validation notes give the case 07 rebar reference and approximate 11 translations at 40 ms. Both CPU and CUDA in both precisions give 41.25 and 43.02 mm for nodes 1 and 17 (reference ≈41 and ≈43 mm). The JSON field `ux_end_mm=0` for 11 comes from the rotation table and is excluded. For 12 the R12 starting entry is a peak. OpenExplicit's initial and peak energies both equal 2119.5 J. All 15/15 CTest targets (including all 48 CPU/CUDA `FP64+FP32` trajectories in `test_m10_v1_validation`, `118.88 s`) pass on the RTX 4080.
+
+**Limits of the comparison.** In 09 the hammer rebounds on both CPU and CUDA with 10-digit identical primary impact force (`526.277 kN`), while midspan deflection magnitude is about 27% below R12 and late-time CSCM fracture chatter spreads the small residual rebound velocity across math libraries (`+0.99`–`+1.50 m/s`, total velocity reversal `Δv = 6.99–7.50 m/s`). In 10 thin-walled buckling bifurcation separates final internal energy across host/device and precision (`5267.0 J` macOS FP64, `4703.7 J` Windows FP64, `4726.5 J` CUDA FP64, `4581.4 J` FP32). In 12 all backends delete eight cells and expose 20 interior faces; no force on a newly exposed face was recorded, so the energy drop cannot be attributed to renewed contact with the inner layer.
+
+Case 01 removes 92.36% of mechanical energy vs 96.09% in R12. The relative free-spin KE range in 04 is 5.43 × 10⁻¹⁵. All four tendons in 08 gain over 15 kN from 50 kN. Case 10 reimports the deformed nodes and 768 shell stress records.
+
+### Reproduce the measurements
+
+With Python 3, CMake generates `build/v1_matrix` during the build. The generator also runs separately. Without Python the M10 test runs only the C++ case 04 rigid-body subset. With CUDA and an available device the test also checks both precisions against R12 and the matching CPU run. See [measurement definitions, tolerances and validation limits](STRUCTURAL.md#m10-validation-matrix).
+
+```sh
+python3 tools/gen_v1_validation_matrix.py --out-dir decks
+./build/openexplicit --check-deck decks/case10_steel_tube_crush_dynain.k
+./build/openexplicit --deck decks/case10_steel_tube_crush_dynain.k --threads 4 --backend cpu --prec fp64 --db-dir tube_db --save-dynain tube.dynain
+ctest --test-dir build -C Release -R test_m10_v1_validation -V
+```
 
 ## Verification & Benchmarks
 
@@ -77,9 +110,11 @@ flowchart LR
 | **M3a K&C Hydrostatic Compaction EOS** ($e_v = -0.09494$) | `567.282 MPa` | **`567.248 MPa`** ($K_u = 30.83\text{ GPa}$) | **`0.006%`** |
 | **M3a K&C 10 MPa Triaxial Compression** ($-1.0\%$) | `-94.627 MPa` | **`-94.715 MPa`** | **`0.093%`** |
 | **M3b $\phi 16$ Cantilever Large Plastic Bending** ($+15\text{ mm}$) | `354.90 N·m` · `1807.1 N` | **`355.11 N·m`** · **`1839.5 N`** | **`0.06%` / `1.79%`** |
-| **M3b CBIS Composite Axial Stiffness** (target `400.85 MN/m`) | — | **`400.16 – 402.02 MN/m`** | **`≤ 0.29%`** |
+| **M3b CBIS Composite Axial Stiffness** (target `400.85 MN/m`) | — | **`399.86 – 402.66 MN/m`** | **`≤ 0.46%`** |
 
-### 2. M3d Damaged RC Column Residual-Capacity Pushdown (Identical `.k` Deck: LS-DYNA R12 vs OpenExplicit CPU & CUDA)
+### 2. M3d residual capacity of damaged RC columns
+
+The following table preserves the original M3d CPU, GPU and R12 measurements. Version 1.0.0 corrects CBIS damping of compatible motion. The [updated CPU runs](STRUCTURAL.md#m3d-residual-capacity) give 830.68 kN for the crater without database step alignment, compared with 830.80 kN in 07 with alignment. The R12 reference for 07 comes from the separate SCNet series.
 
 Specimen: `0.16 × 0.48 × 0.16 m` K&C `40.43 MPa` concrete column + 4 $\phi 16$ longitudinal bars + 5 $\phi 8$ stirrup hoops (`CBIS`) + `RZ`-free rigid top plate (`SOFT=1, μ=0.3`), pushed down `4.0 mm` over `15 ms` (`tools/gen_m3d_rc_column_deck.py`).
 
@@ -97,12 +132,20 @@ Specimen: `0.16 × 0.48 × 0.16 m` K&C `40.43 MPa` concrete column + 4 $\phi 16$
 
 ### 3. Hardware Throughput: Million-Element Bridge Pier on 180 W RTX 4080 & Multi-Core Laptop CPU
 
+Local v1.0.0 measurements used AppleClang 21 on macOS arm64, Release and four CPU threads. The final CTest run took **19.11 s** for all 24 trajectories across both precisions. A separate 40,000-element K&C Hex8 bar ran 500 FP64 Gather steps three times. The median loop time was **2.145 s** or **107.26 ns/element-step**, with a range of 2.088–2.624 s.
+
+```sh
+./build/openexplicit --mesh custom --nx 20 --ny 100 --nz 20 --material kc --steps 500 --prec fp64 --assembly gather --backend cpu --threads 4
+```
+
+The RTX 4080 and Apple M5 measurements below come from earlier releases. The pier entry covers the 2,000 steps actually run.
+
 | Model & Physics | Elements | Backend & Mode | Steps | Loop Time | `ns / elem-cycle` | **Solver VRAM** | Notes |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`Mesh-L` Linear Elastic** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,305` | `7.73 s` (`8.10 s` wall) | **`0.530`** (`1.89 Gz/s`) | **`135.0 MB`** | **`252×`** faster step rate vs 6-core R12 |
 | **`Mesh-L` Mixed J2 Plastic** | `625,000` Hex8 | CUDA `FP32 Atomic` | `23,317` | `9.30 s` (`9.59 s` wall) | **`0.638`** (`1.57 Gz/s`) | **`152.5 MB`** | Full 20 ms trajectory `< 10 s` |
 | **`Mesh-L` K&C Concrete** | `625,000` Hex8 | CUDA `FP32 Atomic` | `2k` / `12k` | `3.78 s` / `54.34 s` | **`3.03`** / **`7.25`** | **`153.1 MB`** | Exact `FP64` 3-surface + EOS return |
-| **Production Blast-Damaged Pier (`MirrorFull`, `589 MB` `.k`+`dynain`)** | **`1,195,448`**<br/>(`1.178M` K&C + `17.8k` beams) | **CUDA `FP32 Atomic`** | `2,000`<br/>*(137,220 full)* | `20.16 s`<br/>*(parse `13.05 s`)* | **`8.431`** | **`835.8 MB`**<br/>*(< 11% of 8 GB GPU)* | **`~23.1 min`** projected full pushdown vs **`6.17 h`** on 6-core R12 (**`~16×`**) |
+| **Production Blast-Damaged Pier (`MirrorFull`, `589 MB` `.k`+`dynain`)** | **`1,195,448`**<br/>(`1.178M` K&C + `17.8k` beams) | **CUDA `FP32 Atomic`** | `2,000` | `20.16 s` | `8.431` | `835.8 MB` | Additional parse time 13.05 s |
 | **40k K&C Concrete on Laptop CPU** | `40,000` Hex8 | Apple M5 CPU `FP64 Gather` (`1→8` threads) | `500` | `4.65 s → 1.05 s` | `232.6 →` **`52.65`** | `0` (Host RAM) | **`4.42×`** CPU scaling, **`0.0` bit-exact** |
 
 ---
@@ -113,19 +156,33 @@ Specimen: `0.16 × 0.48 × 0.16 m` K&C `40.43 MPa` concrete column + 4 $\phi 16$
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
-cmake --build build -j4
-ctest --test-dir build --output-on-failure -V
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure -V
 ```
 
 ### Build & Run with CUDA GPU Acceleration
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j4
-ctest --test-dir build --output-on-failure -V
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure -V
 ```
 
 On Windows, simply run `check.cmd` from the repository root (auto-detects Visual Studio Build Tools and CUDA, or falls back to CPU-only when CUDA is absent).
+
+### Command-line reference
+
+| Option | Effect |
+|---|---|
+| `--check-deck PATH.k` | Inspect the deck without solving. Optionally add `--json PATH`. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
+| `--deck PATH.k` | Assemble and solve a structural model, including any `*INCLUDE` files. |
+| `--backend cpu\|gpu` | Select CPU (default) or a CUDA build with an NVIDIA device. |
+| `--threads auto` or `--threads N` | Use hardware concurrency or set the CPU worker count. The default is one. |
+| `--prec fp64\|fp32`, `--assembly gather\|atomic` | Choose field precision and assembly. Defaults are FP64 and deterministic Gather. |
+| `--vtu FILE.vtu`, `--pvd FILE.pvd` | Write the final grid and/or a time series. Use `--plot-dt S` or `--plot-every N` to override the deck interval. |
+| `--db-dir DIR` | Write eight SI history tables. `--db-dt S` sets a common sampling interval. |
+| `--save-dynain FILE` | Export deformed coordinates and material state for a new stage. Include the file with topology and new loads at time zero. |
+| `--save-ckpt FILE`, `--load-ckpt FILE` | Save or resume a binary state with the same model and precision, including the step clock and contact history. |
 
 ### Example CLI Workflows
 
@@ -155,6 +212,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M5** adds [deck checks](STRUCTURAL.md#m5-input-and-compatibility), per-part materials, mixed Hex8 / Wedge6 / Tet4, selective loads, section planes and six-DOF rigid bodies.
 - [x] **M6–M8** add rate-dependent materials, blast loads, shells, beam and cable sections, discrete elements and 3D contact.
 - [x] **M9** adds binary VTU/PVD output, eight CSV databases and two-way `dynain` transfer for solids, beams and shells.
+- [x] **M10 / v1.0.0** adds 12 cross-domain R12 cases, a keyword reference and CPU / CUDA regression checks.
 
 ---
 

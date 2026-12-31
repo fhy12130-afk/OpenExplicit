@@ -163,6 +163,29 @@ inline void fracture() {
 }
 
 template<class T>
+void shear_damage() {
+    CSCMParams p;
+    p.generate(4.043e7,0,4);
+    CSCMState<T> h{};
+    h.V0=T(1.e-6);
+    const auto c=cscm_detail::cap(p,0.);
+    const double q=cscm_detail::radius(p,c,{0,1},0.);
+    const double shear=q/cscm_detail::sqrt3;
+    const double stress[]={0.,0.,0.,shear,0.,0.};
+    double strain[]={0.,0.,0.,shear/(2*p.G),0.,0.};
+    cscm_detail::soften(p,h,strain,stress,{0.,q},0.);
+    const double fc=h.rc*std::sqrt(p.young());
+    require(fc>38.5e6 && fc<42.e6 && std::abs(cscm_detail::meridian(p,c,fc)/fc-1.)<1.e-6,
+            "CSCM shear yield incorrectly set the ductile threshold");
+    strain[3]=.25*h.rc*h.rc/shear;
+    cscm_detail::soften(p,h,strain,stress,{0.,q},0.);
+    require(h.dc==0,"CSCM ductile damage below unconfined peak energy");
+    strain[3]=h.rc*h.rc/shear;
+    cscm_detail::soften(p,h,strain,stress,{0.,q},0.);
+    require(h.dc>0,"CSCM shear failed to activate ductile damage");
+}
+
+template<class T>
 void erosion(const Cube& cube) {
     // Two active failure paths on one card. At 0.6 ms MXEPS is satisfied
     // but FAILTM is not, so only a heavily damaged specimen can erode.
@@ -237,6 +260,7 @@ double uniaxial(const Cube& cube, double dy, bool dynamic) {
 
 template<class T>
 void check_precision(const Cube& cube) {
+    shear_damage<T>();
     erosion<T>(cube);
     const double stat=uniaxial<T>(cube,-6.e-5,false);
     uniaxial<T>(cube,2.5e-5,false);

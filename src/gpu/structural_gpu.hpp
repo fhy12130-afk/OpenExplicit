@@ -2,6 +2,8 @@
 #include "common/structural_checkpoint.hpp"
 
 namespace fhy {
+bool structural_gpu_available();
+
 template<class T>
 StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& model,
                                                const StructuralState<T>* initial,

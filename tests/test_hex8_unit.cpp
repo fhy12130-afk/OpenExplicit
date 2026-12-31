@@ -211,6 +211,29 @@ void hourglass() {
 }
 
 template<class T>
+void damaged_hourglass() {
+    SolverConfig cfg;
+    cfg.material=MaterialModel::CSCM;
+    cfg.cscm.generate(35.e6,.019,4);
+    Vec<T> x[8], v[8], f[8];
+    cube(x,.5);
+    const auto g=geometry(x);
+    for (int i=0; i<8; ++i) v[i]={mode_sign<T>(0,i),0,0};
+    State<T> intact{}, cracked{};
+    advance_element(x,v,g,Material<T>(cfg),1.e-6,intact,f);
+    cfg.cscm.pred=.75;
+    const Material<T> mat(cfg);
+    advance_element(x,v,g,mat,0,cracked,f);
+    advance_element(x,v,g,mat,1.e-6,cracked,f);
+    const double q=.25*intact.Q[0].x;
+    check(cracked.Q[0].x,q,limit<T>*q,"degraded HG tangent");
+    advance_element(x,v,g,mat,0,cracked,f);
+    check(cracked.Q[0].x,q,limit<T>*q,"HG zero-step reload");
+    advance_element(x,v,g,mat,1.e-6,cracked,f);
+    check(cracked.Q[0].x,2*q,limit<T>*q,"HG force degraded twice");
+}
+
+template<class T>
 void viscosity() {
     const SolverConfig cfg;
     const Material<T> mat(cfg);
@@ -221,7 +244,8 @@ void viscosity() {
     Vec<T> x[8], v[8], f[8];
     cube(x, h);
     const auto g = geometry(x);
-    for (double rate : {-40., 40.}) {
+    constexpr double rates[] = {-40., 40.};
+    for (double rate : rates) {
         State<T> state{};
         for (int a = 0; a < 8; ++a) v[a] = x[a] * T(rate);
         advance_element(x, v, g, mat, dt, state, f);
@@ -405,6 +429,7 @@ void run_tests() {
     patch<T>();
     rotation<T>();
     hourglass<T>();
+    damaged_hourglass<T>();
     viscosity<T>();
     startup_load<T>();
     tiny_steps<T>(true);

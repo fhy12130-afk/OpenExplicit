@@ -2,6 +2,46 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.0.0] - 2026-12-31
+
+### Added
+
+- M10 ships a [Python 3 deck generator](tools/gen_v1_validation_matrix.py), the SCNet reference data and [CTest coverage](tests/test_m10_v1_validation.cpp) for 12 cross-domain engineering cases. A build without Python runs the inline gyroscope subset.
+- The [keyword manual](STRUCTURAL.md) lists accepted spellings, card fields, element formulations, compatibility exclusions and `--check-deck` exit codes.
+- CPU CI preflights all 12 decks, checks VTU/PVD frames and eight CSV histories, and reimports `dynain`. CUDA CI links M9 and M10. CUDA numerical comparisons run when a device is present.
+
+### Fixed
+
+- CBIS now projects relative slip at the embedded point to preserve compatible motion. CSCM uses a peak compression energy floor for ductile damage initiation. Reduced CSCM bricks release stored hourglass forces as damage increases.
+- Preflight now rejects unknown `*DATABASE_HISTORY_` suffixes. M9 beam integration rules, shell layer ordering and solid NHISV 0/1 input remain supported.
+
+### M10 measurements
+
+The [SCNet Kunshan reference](tests/data/scnet_r12_12cases.json) comes from 16-core SMP LS-DYNA R12.1-190. OpenExplicit v1.0.0 measurements cover four-thread CPU (AppleClang Release) and NVIDIA RTX 4080 CUDA (NVCC 12.1 `sm_89` / MSVC 14.38 Release) with Gather assembly, unchanged decks and deck-defined database intervals. ME sums simultaneous kinetic and internal energies. KE denotes kinetic energy and IE denotes final internal energy.
+
+| ID | Case | Observable | SCNet R12 | CPU FP64 | CUDA FP64 | CUDA FP32 |
+|---|---|---|---:|---:|---:|---:|
+| 01 | Elastic wave, NRB | ME peak → end (J) | 0.252784 → 0.009884 | 0.253360 → 0.019358 | 0.253360 → 0.019358 | 0.253360 → 0.019358 |
+| 02 | Cyclic J2, 8-point Hex8 | Fy min / max (kN), IE (J) | −518.35 / +530.89, 4288.66 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 |
+| 03 | Tet4 cantilever, ELFORM 13 | Fx end (kN), IE (J) | −48.057, 454.59 | −48.176, 454.58 | −48.176, 454.58 | −48.176, 454.58 |
+| 04 | Merged L-shaped gyro | KE end (J) | 18.6361 | 18.3167 | 18.3167 | 18.3167 |
+| 05 | Steel slab, BLAST 1 | uz min (mm), Fz peak (kN), IE (kJ) | −66.37, 4055.0, 64.34 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 |
+| 06 | RC column, BLAST 2 | uz min (mm), Fz peak (kN), IE (J) | −5.316, 952.47, 1401.2 | −4.612, 1036.05, 1354.4 | −4.664, 1036.05, 1352.5 | −4.530, 1036.05, 1358.0 |
+| 07 | Crater pushdown | P peak (kN), θz (rad), rebar (kN) | 771.52, −0.01354, 337.5 | 830.80, −0.01108, 329.44 | 830.80, −0.01108, 329.44 | 830.84, −0.01110, 329.63 |
+| 08 | Prestressed box girder | Fz end (kN), IE (J), T₅₀₀₁ / T₅₀₀₂ (kN) | 317.23, 2355.0, 74.65 / 71.80 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 |
+| 09 | RC beam drop hammer | uz min (mm), vz end (m/s), Fz peak (kN) | −9.029, +1.189, 653.96 | −6.615, +1.048, 526.28 | −6.639, +0.987, 526.28 | −6.634, +1.149, 526.28 |
+| 10 | Tube crush and `dynain` | Fz peak (kN), IE (J), IE / 24 mm (kN) | 389.22, 5049.9, 210.41 | 362.21, 5267.0, 219.46 | 361.02, 4726.5, 196.94 | 362.08, 4581.4, 190.89 |
+| 11 | Isolated portal frame | KE initial (J), ux₁ max (mm), Fx peak (kN) | 3783.66, 45.248, 136.71 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 |
+| 12 | Projectile and eroding slab | KE peak → end (J) | 2219.8 → 819.96 | 2119.5 → 143.89 | 2119.5 → 143.89 | 2119.5 → 143.79 |
+
+The supplied validation notes give the case 07 rebar reference and approximate 11 translations at 40 ms. Both CPU and CUDA in both precisions give 41.25 and 43.02 mm for nodes 1 and 17 (reference ≈41 and ≈43 mm). The JSON field `ux_end_mm=0` for 11 comes from the rotation table and is excluded. For 12 the R12 starting entry is a peak. OpenExplicit's initial and peak energies both equal 2119.5 J.
+
+**Limits of the comparison.** In 09 the hammer rebounds on both CPU and CUDA with 10-digit identical primary impact force (`526.277 kN`), while midspan deflection magnitude is about 27% below R12 and late-time CSCM fracture chatter spreads residual rebound velocity across math libraries (`+0.99`–`+1.50 m/s`, reversal `Δv = 6.99–7.50 m/s`). In 10 thin-walled buckling bifurcation separates final internal energy across precisions and platforms (`4581.4`–`5267.0 J`). In 12 all backends delete eight cells and expose 20 interior faces; no force on a newly exposed face was recorded, so the energy drop cannot be attributed to renewed contact with the inner layer.
+
+Verification covered all 14/14 tests on AppleClang 21 (Release `17.46 s` for M10, ASan+UBSan, and TSan), Ubuntu GCC 13 (`-Wall -Wextra -Wpedantic -Werror`), and full **15/15 CTest (`cuda_smoke` + M1–M10, 48 CPU/CUDA trajectories in `118.88 s`)** plus the `589 MB` `1,195,448`-element `D1_MirrorFull_W1p5` bridge pier (`0` blockers, `500` GPU `FP32 Atomic` steps in `6.02 s` / `10.06 ns/elem-cycle` / `963.2 MB` VRAM) on NVIDIA RTX 4080 (`sm_89`, CUDA 12.1, MSVC 14.38 `/W4`). TSan exceeds 120 s on the 24-trajectory matrix, so the hosted TSan CI job omits `test_m10_v1_validation` while ASan+UBSan and all Release jobs retain it.
+
+See [measurement definitions, regression tolerances and reproduction steps](STRUCTURAL.md#m10-validation-matrix).
+
 ## [0.9.0] - 2026-12-31
 
 ### Added

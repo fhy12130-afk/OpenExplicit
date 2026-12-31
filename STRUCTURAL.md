@@ -2,6 +2,236 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
+## v1.0.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+
+This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
+
+### Fail-closed preflight
+
+```sh
+./build/openexplicit --check-deck examples/m9_impact.k --json compatibility.json
+```
+
+Only `--json PATH` may accompany `--check-deck PATH`. The [CLI](apps/fhy_gpufem_bench.cpp) parses includes and parameters without constructing a solver. Counts cover raw records before deletion, rigid-body merging or mass-set expansion. The report groups occurrences by normalized keyword in `supported` and `compat_ignored` and lists individual `unsupported_blockers` with keyword, file, line and reason. A reason can be empty for an unknown name.
+
+| Exit | Meaning | Next step |
+|---|---|---|
+| 0 | All parsed blocks are `Supported` or `CompatIgnored`. Fragments are allowed. | Review ignored controls and the field limits below. Run `--deck` to resolve references, build geometry and check the assembled model. |
+| 1 | Input, I/O or option error, including a missing include, invalid parameter or malformed required card. | Correct the diagnostic first. A complete JSON report may be unavailable. |
+| 2 | Preflight found at least one `UnsupportedBlocker`. | Inspect every reported location, including nested files. An unknown base keyword outside the compatibility list, an unsupported solid/shell/beam ELFORM or unsupported BLAST mode blocks the deck. |
+
+A regular `--deck` load throws at the first blocker and the CLI exits 1. There is no switch to run through an unknown physics keyword. **The check covers names, selected formulations and parsed fields.** Recognized cards can have unused columns and optional trailing records. A successful check gives no assurance that those options affect the solution, that cross-references resolve or that a model is numerically suitable.
+
+The **`CompatIgnored` list** below is exhaustive. Preflight counts these cards and skips their payloads.
+
+| Group | Names or prefixes |
+|---|---|
+| Database metadata | `*DATABASE_TRHIST`, `*DATABASE_TRACER`, `*DATABASE_EXTENT_BINARY` |
+| Binary output | All names beginning with `*DATABASE_BINARY_` except `*DATABASE_BINARY_D3PLOT`, which supplies a plot interval |
+| Controls | `*CONTROL_ENERGY`, `*CONTROL_OUTPUT`, `*CONTROL_PARALLEL`, `*CONTROL_ACCURACY`, `*CONTROL_SOLID`, `*CONTROL_CONTACT` and all names beginning with `*CONTROL_MPP_` |
+
+### File syntax, groups and curves
+
+Keyword and parameter names are case-insensitive. The reader strips `$` comments, accepts CRLF and skips a UTF-8 BOM at the beginning of a file. Suffixes `_TITLE` and `_ID` consume one heading line. Contact and cross-section headings can begin with an ID in the first ten columns. The `_LOCAL` suffix scopes parameter definitions to the active file and its children.
+
+Use commas to preserve empty columns or supply fixed-width fields. Most numeric cards use width 10. The reader tries fixed slicing before a whitespace fallback. Blank numeric fields become zero, and several scale fields map zero to one. Reals accept `E` and `D` exponents. Keep external IDs in the signed 32-bit range. In the tables, a slash between records indicates a new data line and an empty comma-separated field preserves an unused position.
+
+| Supported keyword | Card convention and scope |
+|---|---|
+| `*KEYWORD`, `*TITLE`, `*END` | Start the deck, read a title line, close the current file. An included file may end at EOF. |
+| `*INCLUDE`, `*INCLUDE_PATH`, `*INCLUDE_PATH_RELATIVE` | One path per line, optionally quoted. Search the including directory first, then added paths in order. A relative `*INCLUDE_PATH` in a child also adds the path relative to the top-level directory. Active include cycles fail. |
+| `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
+| `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
+| `*PART` | Optional heading followed by `PID,SECID,MID,,HGID`. Supply section and material definitions for active parts. |
+| `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
+| `*SET_SEGMENT`, `*SET_SEGMENT_LIST` | SID, then one ordered face per line. Use three or four NIDs, repeating N3 or omitting N4 for a triangle. Two NIDs can select a tied slave edge. |
+| `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, `*DELETE_ELEMENT_BEAM`, `*DELETE_ELEMENT_SHELL` | Direct PID or EID lists. Normal input removes matching records before assembly. OpenExplicit springback element deletions preserve inactive topology. |
+| `*DEFINE_CURVE` | `LCID,,SFA,SFO,OFFA,OFFO` / pairs `x,y` (fixed 2E20). Apply `SFA × (x + OFFA)` and `SFO × (y + OFFO)`. Abscissae must increase strictly. Time histories use linear interpolation and hold the endpoints. |
+| `*DEFINE_BOX` | `BOXID,xmin,xmax,ymin,ymax,zmin,zmax` for initial-velocity filtering. |
+
+### Mesh, sections and element formulations
+
+| Supported keyword | Input fields and interpretation |
+|---|---|
+| `*NODE` | `NID,X,Y,Z` (I8 + 3E16). A solid and a beam or shell sharing one NID advance together in translation. Use SPC cards for constraints. |
+| `*ELEMENT_SOLID`, `*ELEMENT_SOLID_TET4` | `EID,PID,N1,…,N8` in I8 or I10, optionally splitting after PID. Four explicit nodes or repeated final corners encode a tet. Wedge patterns include `a,b,c,c,d,e,f,f` and `a,b,c,d,e,e,f,f`. |
+| `*ELEMENT_SHELL`, `*ELEMENT_SHELL_THICKNESS` | `EID,PID,N1,N2,N3,N4` in I8. The thickness variant adds a row of corner thicknesses per element. Their active-corner mean overrides the section thickness. |
+| `*ELEMENT_BEAM` | `EID,PID,N1,N2,N3` in I8. Optional N3 gives the local y director for bending beams. |
+| `*ELEMENT_DISCRETE` | `EID,PID,N1,N2,VID,S,PF,OFFSET` (5I8, E16, I8, E16). Use distinct node IDs and VID=0. The force equals preload PF plus scale S times material force. OFFSET adds to extension. |
+| `*ELEMENT_MASS`, `*ELEMENT_MASS_NODE_SET` | `EID,NID or NSID,MASS,PID` (I8, I8, E16, I8). Every selected node receives the full positive mass. |
+
+Use `SECID,ELFORM` on solid sections, `SECID,ELFORM,SHRF,NIP` on shells and `SECID,ELFORM,SHRF,QR,CST` on beams. Omitted or zero ELFORM selects 1 for solids and beams, 2 for shells. Connectivity determines the solid topology. For example, only a tetrahedral connectivity with form 13 selects the nodal-pressure algorithm.
+
+| Section | Selector | Formulation and data |
+|---|---|---|
+| `*SECTION_SOLID` | 1 / 2 | Reduced one-point Hex8 with stiffness hourglass control / eight-point Hex8 with center dilatation. |
+| `*SECTION_SOLID` | 10 / 13 / 15 | Constant-strain Tet4 / Tet4 with material-specific nodal pressure averaging / two-point Wedge6 with mean dilatation. [Solid domain](#m5-solid-domain). |
+| `*SECTION_SHELL` | 2 / 4 | Four-node Belytschko–Tsay / three-node C0. An omitted N4, N4=0 or N4=N3 also gives a triangle. Second card `T1,T2,T3,T4`. Default SHRF=5/6 and NIP=5, with 2–9 layers. |
+| `*SECTION_BEAM` | 1 | Hughes–Liu. Fields 1 and 3 on card 2 give width and depth for CST=0 or outside and inside diameters for CST=1. A compact diameter-only card is accepted. Rectangular QR=0, 2, 3, 4 or 5 selects the [quadrature rule](#cards-and-conventions). |
+| `*INTEGRATION_BEAM` | QR = −IRID | `IRID,NIP,RA,ICST`. ICST=0 takes 1–32 normalized `s,t,weight,0` fibers with weights summing to one. ICST=1 (I) and 5 (box) take width, flange thickness, depth and web thickness. |
+| `*SECTION_BEAM` | 2 / 3 | Resultant section with `A,ISS,ITT,J` and four equivalent fibers / axial truss with `AREA`. |
+| `*SECTION_BEAM` | 6 | Tension-only MAT_071 cable. Card 2 uses VOL in field 1 and CA in field 4. CA falls back to VOL when omitted. |
+| `*SECTION_DISCRETE` | `SECID,DRO` | DRO=0 follows the chord. DRO=1, 2 or 3 selects global X, Y or Z and allows coincident end positions. |
+
+### Materials and failure
+
+Each pair of names on one row denotes the same law. Use MAT_001, MAT_003 or MAT_024 for deformable beams of forms 1–3 and for shells. Solids also support K&C and CSCM. See [materials and erosion](#materials-and-erosion) for rate laws, damage criteria and units.
+
+| Supported keyword or alias | Card convention |
+|---|---|
+| `*MAT_ELASTIC`, `*MAT_001` | `MID,RO,E,PR` for isotropic elasticity. |
+| `*MAT_PLASTIC_KINEMATIC`, `*MAT_003` | `MID,RO,E,PR,SIGY,ETAN,BETA` / `SRC,SRP,FS,VP`. Mixed J2 hardening with BETA from 0 (kinematic) to 1 (isotropic). VP=0. |
+| `*MAT_PIECEWISE_LINEAR_PLASTICITY`, `*MAT_024` | `MID,RO,E,PR,SIGY,ETAN,FAIL` / `C,P,LCSS,LCSR,VP`. VP=0. In place of LCSS supply up to eight EPS values followed by a row of ES values. Hardening starts at zero plastic strain. LCSR takes priority over C and P. |
+| `*MAT_CONCRETE_DAMAGE_REL3`, `*MAT_072R3` | `MID,RO,PR` / `FT,A0,A1,A2,B1,OMEGA,A1F`. Negative A0 selects strength scaling by −A0. Card 3 fields 4 and 6 set the length conversion and LCRATE. Other K&C constants use the solver defaults. |
+| `*MAT_CSCM_CONCRETE`, `*MAT_159_CONCRETE` | `MID,RO,,INCRE,IRATE,ERODE,RECOV,ITRACT` / optional PRED / `FPC,DAGG,UNITS`. IRATE=0 or 1. UNITS=0…4, with 4 for Pa, m, s. |
+| `*MAT_CSCM`, `*MAT_159` | Same first card. Accepts the generated-property layout above or explicit PRED, shear surface, Rubin factors, cap, damage and optional rate data. See [CSCM parameters](src/common/cscm.hpp). |
+| `*MAT_ADD_EROSION` | Solid MID, EXCL, MXPRES, MNEPS, EFFEPS, VOLEPS, NUMFIP, NCS / MNPRES, SIGP1, SIGVM, MXEPS, EPSSH, SIGTH, IMPULSE, FAILTM. Leave SIGTH and IMPULSE inactive. NCS=1…10 counts concurrent criteria. |
+| `*MAT_RIGID`, `*MAT_020` | `MID,RO,E,PR` / `CMO,CON1,CON2`. Rigid solids, beams and shells contribute mass and inertia. CMO=0 gives no locks. CMO=1 uses global locks described below. |
+| `*MAT_CABLE_DISCRETE_BEAM`, `*MAT_071` | `MID,RO,E,LCID,F0,TMAX,TRAMP,LREAD`. Use E or an LCID stress–strain law. TRAMP ramps prestress F0. TMAX and LREAD are metadata. |
+| `*MAT_SPRING_ELASTIC`, `*MAT_S01` | MID and stiffness. |
+| `*MAT_DAMPER_VISCOUS`, `*MAT_S02` | MID and viscosity. |
+| `*MAT_SPRING_NONLINEAR_ELASTIC`, `*MAT_S04` | MID, force–extension curve ID and optional relative-rate multiplier curve ID. |
+| `*MAT_DAMPER_NONLINEAR_VISCOUS`, `*MAT_S05` | MID and force–rate curve ID. |
+| `*MAT_SPRING_INELASTIC`, `*MAT_S08` | MID, envelope curve ID, unloading stiffness and CTF. CTF=1 selects compression and −1 tension. |
+
+For explicit `*MAT_CSCM` or `*MAT_159`, the standard field order after the control card is
+
+```text
+PRED
+G,K,ALPHA,THETA,LAMBDA,BETA,NH,CH
+ALPHA1,THETA1,LAMBDA1,BETA1,ALPHA2,THETA2,LAMBDA2,BETA2
+R,X0,W,D1,D2
+B,GFC,D,GFT,GFS,PWRC,PWRT,PMOD
+ETA0C,NC,ETA0T,NT,OVERC,OVERT,SRATIO,REPOW
+```
+
+PRED and the final rate row are optional. The [CSCM regression fixtures](tests/m6_cscm.hpp) also show split Rubin rows and the reserved zero card after PRED.
+
+### Controls, constraints and initial motion
+
+| Supported keyword | Card convention and limits |
+|---|---|
+| `*CONTROL_TERMINATION` | A positive ENDTIM takes precedence over ENDCYC. |
+| `*CONTROL_TIMESTEP` | Fields 1, 2 and 5 set the fixed step if positive, TSSFAC if positive and DT2MS mass scaling if negative. Otherwise automatic stepping uses CFL bounds. |
+| `*CONTROL_BULK_VISCOSITY` | Quadratic and linear coefficients Q1, Q2. |
+| `*HOURGLASS` | `HGID,IHQ,QM,,Q1,Q2`. Solids use QM and viscosity coefficients. Quads use IHQ 1–3 for viscous or 4 for stiffness stabilization. A single definition can serve as the default. |
+| `*CONTROL_SHELL` | `WRPANG,ESORT` / `,INTGRD`. WRPANG is metadata. ESORT=0 and 1 both permit degenerate quads. INTGRD=0 selects Gauss, 1 selects Lobatto for NIP≥3. |
+| `*DAMPING_GLOBAL` | `LCID,VALDMP`. A positive curve ID takes precedence over constant mass-proportional damping. |
+| `*BOUNDARY_SPC_NODE`, `*BOUNDARY_SPC_SET` | `NID or NSID,0,TX,TY,TZ,RX,RY,RZ`. Nonzero flags lock global axes. Solids have translations only. |
+| `*BOUNDARY_PRESCRIBED_MOTION_NODE`, `*BOUNDARY_PRESCRIBED_MOTION_SET` | `NID or NSID,DOF,VAD,LCID,SF`. Global DOFs 1–3 translate, 5–7 rotate where available. VAD=0 velocity or 2 displacement. |
+| `*BOUNDARY_PRESCRIBED_MOTION_RIGID` | `PID,DOF,VAD,LCID,SF,,DEATH,BIRTH`. Same global DOFs, with VAD=1 acceleration also supported. |
+| `*CONSTRAINED_NODAL_RIGID_BODY`, `*CONSTRAINED_NODAL_RIGID_BODY_SPC` | `PID,,NSID`. The SPC form adds `CMO,CON1,CON2`. For CMO=1, CON1 locks translations and CON2 rotations. Codes 0…7 mean free, X, Y, Z, XY, YZ, XZ, XYZ respectively. |
+| `*CONSTRAINED_EXTRA_NODES_NODE`, `*CONSTRAINED_EXTRA_NODES_SET` | Rigid PID followed by NID or NSID. A node can belong to only one final body. |
+| `*CONSTRAINED_RIGID_BODIES` | Master PID followed by slave PID. Merges precede inertia assembly. Cycles fail. |
+| `*CONSTRAINED_BEAM_IN_SOLID` | Enables coupling over the entire deformable beam and solid domains. Field 7 sets positive NCOUP (default 2) interior points per beam, plus shared endpoints. Part selectors do not restrict this search. |
+| `*INITIAL_VELOCITY_NODE` | NID, then global translational and angular velocity triples. |
+| `*INITIAL_VELOCITY` | `NSID,NSIDEX,BOXID,,0` / velocity and angular velocity triples / optional exempt-set rates. NSID=0 selects all nodes before box filtering. |
+| `*INITIAL_VELOCITY_GENERATION` | `ID,STYP,OMEGA,VX,VY,VZ,IVATN,0` / rotation center, axis direction and PHASE=0. STYP 0…3 selects all, a part set, a part or a node set. IVATN=0 or 1. Use `-999,N1,N2` in the axis slots for an axis through two nodes. |
+
+### Forces, pressure, blast and absorbing faces
+
+| Supported keyword | Card convention and limits |
+|---|---|
+| `*LOAD_BODY_X`, `*LOAD_BODY_Y`, `*LOAD_BODY_Z`, `*LOAD_BODY_PARTS` | Axis cards take LCID and SF. The applied acceleration is −SF times the curve. The parts card takes a PSID to restrict participating physical mass. |
+| `*LOAD_NODE_POINT`, `*LOAD_NODE_SET`, `*LOAD_RIGID_BODY` | `NID,DOF,LCID,SF` with NSID or PID for the corresponding variant. Global forces use 1–3, moments 5–7. A nodal force on a rigid body retains its lever arm. |
+| `*LOAD_SEGMENT`, `*LOAD_SEGMENT_SET` | `LCID,SF,AT,N1,N2,N3,N4` or `SSID,LCID,SF,AT`. Pressure follows current area, positive inward for outward winding. AT delays the curve. |
+| `*BOUNDARY_NON_REFLECTING` | `SSID,AD,AS`. Each face needs one adjacent deformable solid. AD=0 enables normal impedance and AS=0 enables shear impedance. |
+| `*LOAD_BLAST_ENHANCED` | `BID,mass,X,Y,Z,TBO,UNIT,BLAST` / `CFM,CFL,CFT,CFP,NIDBO,DEATH,NEGPHS`. Stationary positive phase only. BLAST=1 hemispherical or 2 spherical. See [unit mappings and the UNIT=3 caveat](#excitation-and-boundaries). |
+| `*LOAD_BLAST_SEGMENT`, `*LOAD_BLAST_SEGMENT_SET` | `BID,N1,N2,N3,N4,0,SF` or `BID,SSID,0,SF`. The ALE option must be zero. |
+
+### Three-dimensional contact
+
+| Supported keyword | Interface |
+|---|---|
+| `*CONTACT_SURFACE_TO_SURFACE`, `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE` | Directed pair or automatic two-pass search. |
+| `*CONTACT_NODES_TO_SURFACE`, `*CONTACT_AUTOMATIC_NODES_TO_SURFACE` | Slave nodes against master faces. |
+| `*CONTACT_AUTOMATIC_SINGLE_SURFACE` | Self-contact with neighbor exclusion. SSID=0 selects all parts. |
+| `*CONTACT_ERODING_SURFACE_TO_SURFACE`, `*CONTACT_ERODING_NODES_TO_SURFACE`, `*CONTACT_ERODING_SINGLE_SURFACE` | Update exposed faces after erosion. EROSOP controls detached-node retention. |
+| `*CONTACT_TIED_SURFACE_TO_SURFACE`, `*CONTACT_TIED_NODES_TO_SURFACE`, `*CONTACT_TIED_SHELL_EDGE_TO_SURFACE` | Penalty ties from reference projections of surfaces, nodes and shell edges. |
+
+The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5 select segment set, shell set, part set, part, node set and all parts. Type 4 is limited to nodal and tied-edge slaves. Use `FS,FD,DC,VC,VDC,PENCHK,BT,DT` for friction and activation, then `SFS,SFM,SST,MST,SFST,SFMT,FSF,VSF` for penalty and thickness. Eroding cards may add `ISYM,EROSOP,IADJ` before `SOFT,SOFSCL`. Use SOFT=0 for bulk or 1 for mass penalty. See [formulation and limits](#formulation-and-limits) for metadata-only fields, defaults and the absence of a distinct SOFT=2 algorithm.
+
+### Database selection and springback
+
+| Supported keyword | Input and effect |
+|---|---|
+| `*DATABASE_BINARY_D3PLOT` | Nonnegative DT drives the requested `--pvd` series of VTU grids. OpenExplicit writes VTK XML. |
+| `*DATABASE_GLSTAT`, `*DATABASE_MATSUM`, `*DATABASE_SPCFORC`, `*DATABASE_RCFORC`, `*DATABASE_RBDOUT`, `*DATABASE_NODOUT`, `*DATABASE_SECFORC`, `*DATABASE_ELOUT` | First field is the nonnegative DT for the corresponding `--db-dir` table. See [sampling priority](#sampling) and [CSV contents](#split-history-databases). |
+| `*DATABASE_HISTORY_NODE`, `*DATABASE_HISTORY_NODE_SET` | Lists of NIDs or node set IDs for nodout. |
+| `*DATABASE_HISTORY_SOLID`, `*DATABASE_HISTORY_SOLID_SET`, `*DATABASE_HISTORY_BEAM`, `*DATABASE_HISTORY_BEAM_SET`, `*DATABASE_HISTORY_SHELL`, `*DATABASE_HISTORY_SHELL_SET` | Lists of EIDs or corresponding set IDs for elout. Direct and expanded selections are combined and deduplicated. |
+| `*DATABASE_CROSS_SECTION_PLANE` | `PSID,X1,Y1,Z1,X2,Y2,Z2`. Normal points from the first point to the second. PSID=0 includes the whole model. Coincident legacy Y cuts may merge. |
+| `*INTERFACE_SPRINGBACK_LSDYNA` | Requests whole-model ASCII `dynain` at termination, including when no data card follows. `--save-dynain` overrides the destination. |
+| `*INITIAL_STRESS_SOLID` | `EID,NINT,NHISV,LARGE,IVEFLG`. NINT=1, 2 or 8. For NHISV=0/1 the reader imports stress and effective plastic strain and skips the optional extra slot. History layouts 5, 8 (IVEFLG=1) and 28 carry J2, K&C and CSCM state. |
+| `*INITIAL_STRESS_BEAM` | `EID,RULE,NPTS,LOCAL,LARGE,NHISV,NAXES`. Axial export uses RULE=1, NPTS=1, LOCAL=1, LARGE=1, NHISV=2 and NAXES=0. Fiber export uses `2,NPTS,0,1,5,12` with the section's fiber count. |
+| `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0 or 5, NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
+
+For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
+
+## M10 validation matrix
+
+The [SCNet Kunshan reference](tests/data/scnet_r12_12cases.json) comes from 16-core SMP LS-DYNA R12.1-190. OpenExplicit v1.0.0 measurements cover four-thread CPU (AppleClang Release) and NVIDIA RTX 4080 CUDA (NVCC 12.1 `sm_89` / MSVC 14.38 Release) with Gather assembly, unchanged decks and deck-defined database intervals. ME sums simultaneous kinetic and internal energies. KE denotes kinetic energy and IE denotes final internal energy.
+
+| ID | Case | Observable | SCNet R12 | CPU FP64 | CUDA FP64 | CUDA FP32 |
+|---|---|---|---:|---:|---:|---:|
+| 01 | Elastic wave, NRB | ME peak → end (J) | 0.252784 → 0.009884 | 0.253360 → 0.019358 | 0.253360 → 0.019358 | 0.253360 → 0.019358 |
+| 02 | Cyclic J2, 8-point Hex8 | Fy min / max (kN), IE (J) | −518.35 / +530.89, 4288.66 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 | −518.36 / +531.04, 4288.71 |
+| 03 | Tet4 cantilever, ELFORM 13 | Fx end (kN), IE (J) | −48.057, 454.59 | −48.176, 454.58 | −48.176, 454.58 | −48.176, 454.58 |
+| 04 | Merged L-shaped gyro | KE end (J) | 18.6361 | 18.3167 | 18.3167 | 18.3167 |
+| 05 | Steel slab, BLAST 1 | uz min (mm), Fz peak (kN), IE (kJ) | −66.37, 4055.0, 64.34 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 | −65.87, 3660.4, 61.47 |
+| 06 | RC column, BLAST 2 | uz min (mm), Fz peak (kN), IE (J) | −5.316, 952.47, 1401.2 | −4.612, 1036.05, 1354.4 | −4.664, 1036.05, 1352.5 | −4.530, 1036.05, 1358.0 |
+| 07 | Crater pushdown | P peak (kN), θz (rad), rebar (kN) | 771.52, −0.01354, 337.5 | 830.80, −0.01108, 329.44 | 830.80, −0.01108, 329.44 | 830.84, −0.01110, 329.63 |
+| 08 | Prestressed box girder | Fz end (kN), IE (J), T₅₀₀₁ / T₅₀₀₂ (kN) | 317.23, 2355.0, 74.65 / 71.80 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 | 329.32, 2412.8, 76.40 / 75.81 |
+| 09 | RC beam drop hammer | uz min (mm), vz end (m/s), Fz peak (kN) | −9.029, +1.189, 653.96 | −6.615, +1.048, 526.28 | −6.639, +0.987, 526.28 | −6.634, +1.149, 526.28 |
+| 10 | Tube crush and `dynain` | Fz peak (kN), IE (J), IE / 24 mm (kN) | 389.22, 5049.9, 210.41 | 362.21, 5267.0, 219.46 | 361.02, 4726.5, 196.94 | 362.08, 4581.4, 190.89 |
+| 11 | Isolated portal frame | KE initial (J), ux₁ max (mm), Fx peak (kN) | 3783.66, 45.248, 136.71 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 | 3783.66, 45.319, 136.67 |
+| 12 | Projectile and eroding slab | KE peak → end (J) | 2219.8 → 819.96 | 2119.5 → 143.89 | 2119.5 → 143.89 | 2119.5 → 143.79 |
+
+The supplied validation notes give the case 07 rebar reference and approximate 11 translations at 40 ms. Both CPU and CUDA in both precisions give 41.25 and 43.02 mm for nodes 1 and 17 (reference ≈41 and ≈43 mm). The JSON field `ux_end_mm=0` for 11 comes from the rotation table and is excluded. For 12 the R12 starting entry is a peak. OpenExplicit's initial and peak energies both equal 2119.5 J.
+
+**Limits of the comparison.** In 09 the hammer rebounds on both CPU and CUDA with 10-digit identical primary impact force (`526.277 kN`), while midspan deflection magnitude is about 27% below R12 and late-time CSCM fracture chatter spreads residual rebound velocity across math libraries (`+0.99`–`+1.50 m/s`, total velocity reversal `Δv = 6.99–7.50 m/s`, checked within 12% across backends). In 10 thin-walled buckling bifurcation separates final internal energy across precisions and platforms (`4581.4`–`5267.0 J`). In 12 all backends delete eight cells and expose 20 interior faces; no force on a newly exposed face was recorded, so the energy drop cannot be attributed to renewed contact with the inner layer.
+
+### Reproducing the measurements
+
+Build in Release mode with a Python 3 interpreter on the path. CMake generates `build/v1_matrix/*.k` from the [standalone generator](tools/gen_v1_validation_matrix.py) and the [M3d column generator](tools/gen_m3d_rc_column_deck.py). The first command below also works outside the build. It writes the same twelve inputs to a separate directory.
+
+```sh
+python3 tools/gen_v1_validation_matrix.py --out-dir decks
+./build/openexplicit --check-deck decks/case10_steel_tube_crush_dynain.k
+./build/openexplicit --deck decks/case10_steel_tube_crush_dynain.k --threads 4 --backend cpu --prec fp64 --db-dir tube_db --save-dynain tube.dynain
+ctest --test-dir build -C Release -R test_m10_v1_validation -V
+```
+
+The [matrix test](tests/test_m10_v1_validation.cpp) uses the numerical references in the table at their original precision. It checks every deck for blockers and ignored cards, runs both precisions to the requested end time and reads the same CSV columns as the CLI. Use a separate `--db-dir` per trajectory and leave `--steps`, `--sample-every` and `--db-dt` unset. Changing output times can change integration step boundaries. Without Python, the C++17 build runs only an inline case 04 rigid-body kernel check in this test.
+
+**How to read the numbers.** Energies come from `glstat`. Support resultants use `spcforc` set 0, with signed extrema in 02 and signed final values in 03 and 08. Other force peaks use absolute values. Case 07 uses the platen peak over every cycle and the final steel force in `secforc` section 102. Case 09 uses contact `rcforc`, distinct from the support reaction. Displacements use external node IDs 145, 739, 246 and 1 in cases 05, 06, 09 and 11. Mean crush force in case 10 is final internal energy divided by stroke.
+
+### Regression criteria
+
+These are per-observable checks. The project adds regression tolerances where the supplied benchmark only reports a value. In particular, the peak in 01, absolute energy in 04, numerical bands in 07 and 10, and displacement and force bands in 09 are project choices. They do not establish general model accuracy. Percentages below are relative to the absolute reference magnitude.
+
+| ID | Required checks in OpenExplicit |
+|---|---|
+| 01 | Peak ME within 5% and final / peak below 0.12. The measured energy reduction is 92.36% vs 96.09% in R12. |
+| 02–03 | Both signed force extrema and final IE within 5% for 02. Final force and IE within 6% for 03. |
+| 04 | One merged body, final KE within 3% and relative free-spin range below 10⁻⁶. After 4.01 ms, (max − min) / first KE is 5.43 × 10⁻¹⁵ in both runs. Absolute KE is 1.71% below R12. |
+| 05–06 | For 05, displacement −85 to −45 mm and IE 45 to 85 kJ. For 06, displacement −7.5 to −3.5 mm and base shear 700 to 1250 kN. |
+| 07 | Platen peak within 15%, final tilt within 25%, reinforcement within 6%. Require active CBIS and platen models. |
+| 08 | Final reaction within 15%. All four cables gain over 15 kN from 50 kN. Check `elout` histories for EIDs 5001 and 5002. |
+| 09 | Initial KE within 0.1% of 900 J, final hammer velocity above +0.3 m/s, deflection and contact force within 35%. |
+| 10 | Peak reaction and IE within 20%. Re-read the deformed `*NODE` coordinates and 768 `*INITIAL_STRESS_SHELL` records. Check the 24 mm stroke. |
+| 11 | Initial KE, peak base displacement, base shear and both approximate final translations within 6%. |
+| 12 | Incident KE within 0.1% of 2119.5 J from deck mass and speed. Require target erosion, exposed interior faces, a decrease in projectile axial momentum magnitude and final KE below 1400 J. |
+
+In case 12, projectile Z momentum changes from −56.52 to +12.21 N·s in both precisions. The last sampled nonzero contact force occurs at 0.18 ms and the first sampled deletion at 0.26 ms. The solver also reports `hit_exposed_face=false` across integration steps. The separate [M8 erosion test](tests/test_m8_contact_3d.cpp) checks second-layer load transfer in a different geometry.
+
+With a CUDA build and an available device, the matrix repeats each solve on CUDA, applies the same R12 checks and compares each recorded metric with the matching CPU precision. Case 12 requires identical erosion counts, exposed face counts and contact flags. For continuous quantities the relative tolerances range from 1% to 20%, with the widest allowance for tube folding energy (and 12% on case 09 total velocity reversal `vz + 6.0 m/s`). All 48 trajectories pass on NVIDIA RTX 4080 (`sm_89`, CUDA 12.1) in `118.88 s`, while the hosted CUDA CI job checks compilation and linking on CPU runners.
+
+### Numerical changes in v1.0.0
+
+- [CBIS](src/common/cbis.hpp) uses the difference between beam velocity and interpolated solid velocity at each coupling point. Compatible affine motion no longer incurs an artificial transfer impulse.
+- [CSCM](src/common/cscm.hpp) bounds the ductile damage threshold below by the energy measure at peak unconfined compression, following the default parameter discussion in [FHWA-HRT-05-062, chapter 2](https://www.fhwa.dot.gov/publications/research/infrastructure/pavements/05062/chapt2c.cfm). OpenExplicit takes the larger of the first yield measure and `fc / sqrt(E)` before the rate shift. This is a modeling choice for early shear yield.
+- For reduced [CSCM Hex8](src/common/hex8.hpp), the larger of tensile and compressive damage reduces hourglass stiffness. Only an increase in damage reduces stored modal force, so crack closure cannot restore a released numerical spring.
+
 ## M9 output and springback
 
 Run the [mixed impact example](examples/m9_impact.k) from the repository root. A rigid hammer strikes a structure containing Hex8, Tet4, a quadrilateral shell, a beam, a cable and a spring.
@@ -74,7 +304,7 @@ The file supplies `*NODE` coordinates in I8 + 3E16.8 format. In OpenExplicit, a 
 * `*INITIAL_STRESS_BEAM` stores fiber stresses, plastic strain, backstress and end axes (60 values for four Hughes–Liu fibers), axial stress for trusses or axial force for cables.
 * `*INITIAL_STRESS_SHELL` uses one plane, the layer count, history count, NTENSR and LARGE. Each layer carries its natural thickness coordinate, global stress, plastic strain and optional backstress. The reader rotates to the receiving frame and interpolates between supplied layers when needed.
 
-OpenExplicit comments preserve coordinate rounding residuals, stabilization state and discrete history. Other readers can ignore comments. Material history layouts, especially CSCM, need verification against the receiving solver. The M9 tests exercise OpenExplicit-to-OpenExplicit transfer. External LS-DYNA R12 loading has not been verified. The stage starts at time zero. Use `--save-ckpt` and `--load-ckpt` to resume the clock, velocities and contact history. `--load-dynain` is the separate K&C bar history overlay.
+OpenExplicit comments preserve coordinate rounding residuals, stabilization state and discrete history. Other readers can ignore comments. Material history layouts, especially CSCM, need verification against the receiving solver. The [M9 release notes](CHANGELOG.md) record bidirectional exchange with LS-DYNA R12. The [local regression](tests/m9_dynain.hpp) exercises OpenExplicit round trips without requiring LS-DYNA. The stage starts at time zero. Use `--save-ckpt` and `--load-ckpt` to resume the clock, velocities and contact history. `--load-dynain` is the separate K&C bar history overlay.
 
 ### M9 verification
 
@@ -237,13 +467,13 @@ ctest --test-dir build -C Release -R test_m6_dynamic_blast --output-on-failure -
 
 ### M6 regression results
 
-These are AppleClang Release CPU FP64 results from [the M6 tests](tests/test_m6_dynamic_blast.cpp) using reconstructed decks and supplied R12 reference values. Both CPU precisions check the same acceptance bands. The reference values cover selected paths. General multiaxial CSCM response and the full scaled-distance range have no independent R12 validation here.
+These are v1.0.0 AppleClang Release CPU FP64 results from [the M6 tests](tests/test_m6_dynamic_blast.cpp) using reconstructed decks and supplied R12 reference values. Both CPU precisions check the same acceptance bands. The reference values cover selected paths. General multiaxial CSCM response and the full scaled-distance range have no independent R12 validation here.
 
 | Observable | R12 | OpenExplicit |
 |---|---:|---:|
-| CSCM compression, peak / end (MPa) | −40.11 / −37.66 | −40.28 / −38.35 |
+| CSCM compression, peak / end (MPa) | −40.11 / −37.66 | −40.28 / −38.36 |
 | CSCM tension, peak / end (MPa) | 2.95 / 1.29 | 3.00 / 1.30 |
-| CSCM compression at 250/s, peak (MPa) | −65.27 | −66.93 |
+| CSCM compression at 250/s, peak (MPa) | −65.27 | −67.09 |
 | MAT_024 at 2/s and 250/s, end (MPa) | 596.84 / 941.83 | 587.65 / 924.23 |
 | MAT_003 at 2/s and 250/s, end (MPa) | 418.19 / 664.01 | 414.54 / 648.33 |
 | Free air, normal, arrival / peak / impulse (ms, MPa, Pa·s) | 0.998 / 6.192 / 1335.0 | 0.998 / 6.187 / 1329.71 |
@@ -309,13 +539,13 @@ The default 160 × 480 × 160 mm column has a fixed base, 40 mm concrete cubes, 
 
 | Preset | Concrete on the +X side | Peak normal reaction (kN) | Final RZ (rad) | Final steel share at mid-height |
 |---|---|---:|---:|---:|
-| `intact` | 192 intact elements in all | 1652.75 | ≈ 0 | 25.31% |
-| `pre_damaged` | 48 of 192 cells start at λ = 0.00035 between Y = 120 and 360 mm | 1536.41 | −0.002733 | 28.78% |
-| `crater` | 32 cells removed between Y = 160 and 320 mm, leaving 160 | 856.98 | −0.011158 | 48.96% |
+| `intact` | 192 intact elements in all | 1622.17 | ≈ 0 | 25.73% |
+| `pre_damaged` | 48 of 192 cells start at λ = 0.00035 between Y = 120 and 360 mm | 1491.01 | −0.002724 | 29.24% |
+| `crater` | 32 cells removed between Y = 160 and 320 mm, leaving 160 | 830.68 | −0.011077 | 49.55% |
 
-These are OpenExplicit CPU FP64 verification results. All 68 beams remain present in each specimen. CBIS points in the crater have no host. Steel share is the rebar axial force divided by the sum of both compressive forces at Y = 240 mm. The solver tracks the peak over every cycle in the current invocation, independently of the CSV interval. For a split run, take the larger peak from the two invocations.
+These are v1.0.0 four-thread CPU FP64 results without database step alignment. Enabling `--db-dir` in [case 07](#m10-validation-matrix) gives 830.80 kN for the crater. All 68 beams remain present in each specimen. CBIS points in the crater have no host. Steel share is the rebar axial force divided by the sum of both compressive forces at Y = 240 mm. The solver tracks the peak over every cycle in the current invocation, independently of the CSV interval. For a split run, take the larger peak from the two invocations.
 
-For an independent R12 comparison, run `lsdyna_mpp_sp_msmpi.exe i=rc_crater.k` in a separate directory. The generated deck requests RCFORC, SPCFORC, RBDOUT and SECFORC at 10 µs intervals. Section IDs 101–103 report concrete and 201–203 reinforcement at Y = 120, 240 and 360 mm. Align the output times and force signs before comparing peaks. The tests compare OpenExplicit's generated-deck and built-in paths. An external R12 run remains unverified.
+For an independent R12 comparison, run `lsdyna_mpp_sp_msmpi.exe i=rc_crater.k` in a separate directory. The generated deck requests RCFORC, SPCFORC, RBDOUT and SECFORC at 10 µs intervals. Section IDs 101–103 report concrete and 201–203 reinforcement at Y = 120, 240 and 360 mm. Align the output times and force signs before comparing peaks. The tests compare OpenExplicit's generated-deck and built-in paths. The M10 reference for the crater is the supplied SCNet R12 run.
 
 Two details matter when importing other decks.
 
@@ -331,7 +561,7 @@ Two details matter when importing other decks.
 ./build/openexplicit --deck rc_crater.k --load-ckpt split.bin --threads 4 --json final.json --vtk final.vtk
 ```
 
-The reader uses SI units. A third beam node supplies a director. Contact and beam-in-solid coupling operate on the corresponding domain. The legacy top plate uses a dedicated interface. General contact cards use the [M8 interface list](#m8-general-3d-contact).
+The examples use SI units. A third beam node supplies a director. Contact and beam-in-solid coupling operate on the corresponding domain. The legacy top plate uses a dedicated interface. General contact cards use the [M8 interface list](#m8-general-3d-contact).
 
 The reader accepts comma-separated and fixed-width cards, delayed references and noncontiguous external IDs. Supply topology and materials alongside any `*INITIAL_STRESS_SOLID`, `*INITIAL_STRESS_BEAM` or `*INITIAL_STRESS_SHELL` records. Omitted records start unstressed. In-memory histories are indexed in deformable element order and participate in the checkpoint fingerprint. The separate file-based history API below still expects complete records.
 
@@ -436,7 +666,7 @@ For CUDA include `gpu/structural_gpu.hpp` and call `solve_structural_gpu`. Refer
 - CBIS uses each unique end node plus `ncoup` equally spaced interior points per element (default 2). Half-segment tributaries at the endpoints share the physical beam mass without changing the mass matrix. A shared face uses the lowest containing EID. Deletion removes that host permanently. A shared beam node retains only surviving incident tributaries.
 - The M3 plate uses reference upward faces and their current positions. Erosion exposes underlying faces. Plate `nx,nz` count bottom sampling intervals. `plate.force` is the world resultant, `plate.normal_force` the scalar normal reaction and `plate.friction_force` the world tangential vector. The Coulomb bound applies to that vector. A tilted normal contributes to the total horizontal force. `theta_z` is in radians and `omega_z` is staggered at the half step.
 - A cut projects the resisting forces at the positive-side nodes of each intersected element onto the normal and negates their sum, giving positive compression. A node exactly on the plane belongs to the lower side. The values include the solid's viscosity and hourglass resistance. Use interior cuts. An oblique element is treated as a discrete cut through its connectivity.
-- Set `initial_stress_solid` for M3a K&C cards and `initial_stress_beam` for [R12 beam cards](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=2601). They may name the same file. Supply exported coordinates and one record per element. Beam EIDs default to index + 1 or use `beam_ids`. The beam reader supports RULE 2, NPTS 4, LOCAL 0, LARGE 1, NHISV 5, NAXES 12. It reconstructs the trace-free backstress and accepts two transverse directors per end in node-major or director-major order. Tests use synthetic fixed-width and free-format records. A native R12 export still needs verification.
+- Set `initial_stress_solid` for M3a K&C cards and `initial_stress_beam` for [R12 beam cards](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=2601). They may name the same file. Supply exported coordinates and one record per element. Beam EIDs default to index + 1 or use `beam_ids`. The beam reader supports RULE 2, NPTS 4, LOCAL 0, LARGE 1, NHISV 5, NAXES 12. It reconstructs the trace-free backstress and accepts two transverse directors per end in node-major or director-major order. This legacy file API uses synthetic fixed-width and free-format fixtures. The [structural deck reader](#database-selection-and-springback) supports additional R12 layouts.
 - Binary restart uses the same precision and native little-endian record layout. It restores forces, deletion flags, mass ratios, beam directors and fibers, all solid history, plate motion and tangential springs. Reference bindings are reconstructed from the checked input model. `cfg.steps` or `cfg.tend` is an absolute target. Use a step boundary for exact splits. A time-clipped partial run can have a different integration grid. Probes, cadence and assembly mode may change. Gather uses fixed summation order. CUDA Atomic summation can vary in the last bits.
 
 ## Checks and reference comparison
@@ -457,7 +687,7 @@ The CPU FP64 results below use the input geometry and time curves from the R12 c
 | Pinned column maximum on 0.4 ms output grid | 48.69 kN | full R12 series unavailable |
 | Pinned column maximum on 2 ms print grid | 34.73 kN | supplied 35.98 kN |
 | Pinned column force at 4 mm shortening | 15.88 kN | 16.99 kN |
-| Three composite axial stiffness cuts | 400.16–402.02 MN/m | 400.85 MN/m |
+| Three composite axial stiffness cuts | 399.86–402.66 MN/m | 400.85 MN/m |
 | Eccentric plate final rotation | +0.1939 rad | positive |
 | Maximum tangential / normal force | 0.3000 | ≤ 0.3 |
 | Maximum absolute global horizontal resultant / normal force | 0.3780 | includes tilted normal |

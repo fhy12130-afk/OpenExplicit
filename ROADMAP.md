@@ -1,6 +1,6 @@
 # OpenExplicit 演进路线图 (Roadmap)
 
-OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方强制依赖”**的推进原则：每一个里程碑都先在纯 CPU `FP64` 下与解析解及独立基准求解器（LS-DYNA R12）严格对齐，再放行 GPU 高吞吐核函数与跨平台自动化 CTest 门禁。
+各里程碑按单元、材料、耦合和整体验证分层记录。CPU 与 CUDA 共用物理内核，具体运行环境及验证范围见[结构求解器手册](STRUCTURAL.md)。
 
 ---
 
@@ -33,7 +33,7 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
   - 内置与 `.k` 生成双路径完好（`intact`）、偏心爆损（`pre_damaged`）与侧向爆坑（`crater`）RC 柱轴压推覆验证：与 LS-DYNA R12 同网格直跑对账，完整复现残余承载力单调退化、中截面钢筋轴力重分布（钢筋轴力误差 `0.58%–2.34%`）及刚性压板向爆坑侧偏心倾转。
   - **百万单元级真实爆后桥墩全模实测（`D1_MirrorFull_W1p5/main.k`，`589 MB`）**：零修改单遍导入 `1,177,674` 个 K&C 实体 + `17,774` 根钢筋梁 + `1,352` 个刚板单元及全量 `dynain` 爆后残余应力历史，在锁 180 W RTX 4080 上仅占 **`835.8 MB` 显存**（远低于 8 GB 主流显卡上限），耦合步速达 **`8.43 ns/elem-cycle`**（较 6 核 LS-DYNA R12 `133.5 ns/zc` 提速约 `16×`），并内嵌 `sm_89` PTX 保障新一代显卡 JIT 前向兼容。
 
-## M4 · 开放网格生态与多核 CPU 算力普惠（已完成核心目标 · `v0.4`）
+## M4 · 开放网格生态与多核 CPU 算力普惠（已完成 · `v0.4`）
 - [x] **零依赖多线程 CPU 并行后端（`--threads N|auto`）**：纯标准 `C++17` 常驻线程池同时加速直杆与耦合结构求解器；`Gather` 模式下 `1 / 2 / 4 / 8` 线程与跨线程断点续算保持 **100% 逐比特一致（`0.0` bit-exact）**，`Atomic` 模式采用无锁硬件原子累加并通过 TSan/ASan 验证（Apple Silicon M5 笔记本 4 万单元 K&C `FP64` 8 线程提速 `4.42×` 至 `52.65 ns/zc`）。
 - [x] **单遍流式非结构网格读取与 `1×` 真实尺度开放格式导出**：
   - `src/io/k_reader.hpp`：高速单遍解析自由逗号格式与无空格紧贴定宽格式（`10I8` / `I8+3F16` / `8F10` / `5F16`）LS-DYNA `.k` + `dynain` 耦合输入卡（`589 MB` 百万单元实产文件解析仅需 `~13 s`）。
@@ -64,5 +64,8 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
 - [x] 按各卡独立时间间隔或统一采样频率输出 LS-DYNA 兼容 `glstat`、`matsum`、`spcforc`、`rcforc`、`rbdout`、`nodout`、`secforc`、`elout` 八张 SI 制 CSV 时程数据库（冲击全程总能量守恒偏差 `0.0022%`）。
 - [x] 实体（`1/2/8` 积分点，含 J2 / `MAT_024` / K&C / `CSCM`）、梁索与分层板壳（`*INITIAL_STRESS_SHELL`）的完整双向 `dynain` 初态导出与重导入接棒（含变形外部节点与 `*DELETE_ELEMENT_*`，跨阶段平衡内力相对跳变 `3.0e-10`；参见[混合冲击算例](examples/m9_impact.k)与[输出规范](STRUCTURAL.md#m9-output-and-springback)）。
 
-## v1.0 · 通用结构与冲击抗爆验证计划
-- [ ] **M10 (`v1.0.0`) · 12 工况跨领域工程盲测验证矩阵与 `v1.0.0` 正式版发布**。
+## M10 · 跨领域工程盲测与关键字手册（已完成 · `v1.0.0`）
+- [x] [生成 12 份原始工况输入卡](tools/gen_v1_validation_matrix.py)，以昆山超算 16 核 LS-DYNA R12.1-190 结果为基准，完成四线程 CPU 与 NVIDIA RTX 4080 CUDA `FP64 / FP32` 全套 48 条轨迹实测与误差边界记录（见 [STRUCTURAL.md](STRUCTURAL.md#m10-validation-matrix)）。
+- [x] 修正梁固耦合对协调运动的耗散、CSCM 压损起点与损伤后的沙漏力，增加单元测试及钢管压溃 `dynain` 回读。
+- [x] 增补[关键字、卡片与单元公式手册](STRUCTURAL.md)，同步中英文 CLI、架构及性能说明。
+- [x] 完成三平台编译（macOS AppleClang、Linux GCC 13 `-Werror`、Windows MSVC `/W4` + NVCC 12.1 `sm_89`）、RTX 4080 全套 15/15 CTest 及百万单元桥墩 `D1_MirrorFull_W1p5` `v1.0.0` GPU 回归验证。

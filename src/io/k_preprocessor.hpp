@@ -119,6 +119,10 @@ struct Keyword {
             "*DATABASE_BINARY_D3PLOT","*INTERFACE_SPRINGBACK_LSDYNA","*SET_SOLID_LIST",
             "*DATABASE_GLSTAT","*DATABASE_MATSUM","*DATABASE_RCFORC","*DATABASE_SPCFORC",
             "*DATABASE_RBDOUT","*DATABASE_NODOUT","*DATABASE_SECFORC","*DATABASE_ELOUT",
+            "*DATABASE_HISTORY_NODE","*DATABASE_HISTORY_NODE_SET",
+            "*DATABASE_HISTORY_SOLID","*DATABASE_HISTORY_SOLID_SET",
+            "*DATABASE_HISTORY_BEAM","*DATABASE_HISTORY_BEAM_SET",
+            "*DATABASE_HISTORY_SHELL","*DATABASE_HISTORY_SHELL_SET",
         };
         static constexpr Text ignored[] = {
             "*DATABASE_TRHIST","*DATABASE_TRACER","*DATABASE_EXTENT_BINARY",
@@ -127,7 +131,6 @@ struct Keyword {
         };
         for (Text k : modeled) if (name==k) return KeywordSupport::Supported;
         for (Text k : ignored) if (name==k) return KeywordSupport::CompatIgnored;
-        if (name.find("*DATABASE_HISTORY_")==0) return KeywordSupport::Supported;
         if (name.find("*DATABASE_BINARY_")==0 ||
             name.find("*CONTROL_MPP_")==0)
             return KeywordSupport::CompatIgnored;

@@ -47,7 +47,7 @@ struct CBISView {
     FHY_HD void begin_beam(int n) const { beam_impulse[n] = {}; }
 
     FHY_HD void predict(int q, const unsigned char* solid_alive, const unsigned char* beam_alive,
-                        const Vec<T>* beam_v, bool atomic) const {
+                        const Vec<T>* beam_v, const Vec<T>* solid_v, bool atomic) const {
         const auto& p = points[q];
         T m = 0;
         if (p.host_eid >= 0 && solid_alive[p.host_eid]) {
@@ -57,19 +57,23 @@ struct CBISView {
         active_mass[q] = m;
         work[q] = {};
         if (!m) return;
-        const Vec<T> v = beam_v[p.a]*(1-p.s) + beam_v[p.b]*p.s;
-        work[q] = v;
+        // Couple the slip at the material point. Averaging the beam
+        // velocity into each corner separately damps even rigid rotation
+        // and compatible linear velocity fields on every time step.
+        Vec<T> host{};
+        for (int j = 0; j < p.corners; ++j) host = host + solid_v[p.nodes[j]]*p.N[j];
+        work[q] = beam_v[p.a]*(1-p.s) + beam_v[p.b]*p.s - host;
         if (atomic) {
             for (int j = 0; j < p.corners; ++j) {
                 const T w = p.N[j]*m;
                 structural_add(solid_added+p.nodes[j], w);
-                structural_add(solid_momentum+p.nodes[j], v*w);
+                structural_add(solid_momentum+p.nodes[j], work[q]*w);
             }
         }
     }
 
-    // Project the predictor onto the solid. Enforce the solid velocity
-    // constraints after this stage, before interpolating the response.
+    // Lump the added mass only in the solve for the velocity correction.
+    // Enforce solid constraints before interpolating the response.
     FHY_HD void project_solid(int i, const T* mass, Vec<T>* v, bool atomic) const {
         T dm = 0;
         Vec<T> dp{};
@@ -84,15 +88,17 @@ struct CBISView {
                 dp = dp + work[q]*w;
             }
         }
-        if (dm > 0) v[i] = (v[i]*mass[i] + dp)*(T(1)/(mass[i]+dm));
+        if (dm > 0) v[i] = v[i] + dp*(T(1)/(mass[i]+dm));
     }
 
-    FHY_HD void impulse(int q, const Vec<T>* solid_v, bool atomic) const {
+    // Use the corrected host velocity. Summed over points, this removes
+    // exactly the momentum transferred to the unconstrained solid.
+    FHY_HD void impulse(int q, const Vec<T>* solid_v, const Vec<T>* beam_v, bool atomic) const {
         if (!active_mass[q]) return;
         const auto& p = points[q];
         Vec<T> v{};
         for (int j = 0; j < p.corners; ++j) v = v + solid_v[p.nodes[j]]*p.N[j];
-        const Vec<T> dp = (v - work[q])*active_mass[q];
+        const Vec<T> dp = (v - (beam_v[p.a]*(1-p.s) + beam_v[p.b]*p.s))*active_mass[q];
         work[q] = dp;
         if (atomic) {
             structural_add(beam_impulse+p.a, dp*(1-p.s));

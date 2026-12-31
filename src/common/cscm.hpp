@@ -214,6 +214,20 @@ FHY_HD inline double radius(const CSCMParams& p, Cap c, Lode l, double I) {
     return meridian(p,c,I)*rubin(p,I).factor(l);
 }
 
+// Unconfined compression has q = I and Rubin factor 1. Intersect the
+// ultimate meridian (before NH scaling) with that line on the initial cap.
+// This also works for explicit cards that supply no compressive strength.
+FHY_HD inline double unconfined_strength(const CSCMParams& p) {
+    const Cap c=cap(p,0.);
+    double lo=0., hi=c.X;
+    for (int j=0; j<40; ++j) {
+        const double I=.5*(lo+hi);
+        if (meridian(p,c,I)>p.NH*I) lo=I;
+        else hi=I;
+    }
+    return .5*(lo+hi);
+}
+
 struct Point { double I, q; };
 
 // Closest point in the elastic compliance metric. For each I, first
@@ -330,10 +344,15 @@ FHY_HD inline void soften(const CSCMParams& p, CSCMState<T>& h, const double* st
     T& damage=tensile ? h.dt : h.dc;
     const double shape=tensile ? p.D : p.B;
     if (r==0) {
-        const double factor=1.+excess/(sqrt(E)*tau);
+        // FHWA-HRT-05-062, ch. 2, default damage parameters. Early shear
+        // yielding can occur well below the peak unconfined compression
+        // energy. Keep that energy as the ductile threshold floor, then
+        // apply the viscoplastic shift. Compute it only at initiation.
+        const double onset=tensile ? tau : fmax(tau,unconfined_strength(p)/sqrt(E));
+        const double factor=1.+excess/(sqrt(E)*onset);
         const double gf=p.Gfs+transition(p,s)*((tensile ? p.Gft : p.Gfc)-p.Gfs);
         const double w=cbrt(double(h.V0))/(gf*pow(factor,p.repow));
-        r=T(tau*factor);
+        r=T(onset*factor);
         const double b=r*w*(1.+shape)*log1p(shape)/shape;
         a=T(tensile ? b : b+sqrt(b*b+2*w*(1.+shape)*dilog(shape)));
     }
