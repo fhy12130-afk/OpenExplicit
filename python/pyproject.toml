@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyopenexplicit"
+version = "2.5.0"
+description = "Python interface and native database readers for OpenExplicit"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+hdf5 = ["h5py", "numpy"]
+
+[tool.setuptools]
+packages = ["pyopenexplicit"]

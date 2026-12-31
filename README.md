@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.3.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,23 @@
 OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它支持 [LS-DYNA、Abaqus 与 Gmsh 输入](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+
+## M20 · 结果回放、曲线对账与参数扫描
+
+[Desktop 2.5](desktop/README.md) 可直接播放 `d3plot` 分卷，按 **1× 真实坐标**显示变形和侵蚀后露出的内表面。选择 `d3eigv` 可逐阶查看归一化振型。只有振型有视觉振幅控制。手动调整色标时，图例同时标明显示区间和全场原始范围。
+
+在**曲线对账**中选择两份时程的列和对象，叠加 CSV 或 LS-DYNA ASCII，查看峰值、RMSE、NRMSE、最大绝对误差和冲量误差，导出 CSV 或 SVG。**DOE 扫描**从主文件的数值参数生成一维或二维网格，最多 100 组。生成的模型逐个进入预检队列，全部结束后自动输出 `doe_summary.csv`。
+
+[pyopenexplicit](python/README.md) 支持 Python 3.9 及以上版本。先编译 CLI，再从仓库根目录执行 `python -m pip install ./python`。下例在独立目录运行冲击算例，读取末帧坐标和 LSDA 动能。详见[字段、时间轴与指标定义](STRUCTURAL.md#m20-post-processing-and-automation)。
+
+```python
+import pyopenexplicit as oe
+
+job = oe.run_deck("examples/m9_impact.k", "impact", backend="cpu", d3plot=True, binout=True)
+plot = oe.D3Plot(job.out_dir / "d3plot")
+print(plot.read_state(-1).coords[0])
+print(oe.Binout(job.out_dir / "binout0000").read("glstat", "kinetic_energy")[-1])
+```
 
 ## M19 · 弧长法与显式子循环
 
@@ -81,7 +98,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.3.0）
+## 核心架构与已落地特性（v2.5.0）
 
 ```mermaid
 flowchart TD
@@ -491,6 +508,7 @@ OpenExplicit/
 - [x] **M16 / v2.0.0** 增加可选 CUDA 插件、桌面工作站、硬件探测、内存估算和三平台发布流程。
 - [x] **M18 / v2.2.0** 增加 [Abaqus、Gmsh 读卡和 CFL 体检](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。
 - [x] **M19 / v2.3.0** 增加[弧长法与多步长子循环](STRUCTURAL.md#m19-arc-length-and-subcycling)。
+- [x] **M20 / v2.5.0** 增加[结果回放、曲线对账、DOE 与 Python SDK](STRUCTURAL.md#m20-post-processing-and-automation)。
 - [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 
 ---

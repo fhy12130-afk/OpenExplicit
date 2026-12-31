@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.3.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -151,6 +151,13 @@ target_compile_definitions(test_m6_dynamic_blast PRIVATE
 # The library, CLI and inline parser fixtures build without an interpreter.
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    if(Python3_VERSION VERSION_GREATER_EQUAL 3.9)
+        add_test(NAME test_m20_pyopenexplicit
+            COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_pyopenexplicit.py" -v)
+        set_tests_properties(test_m20_pyopenexplicit PROPERTIES
+            ENVIRONMENT "OPENEXPLICIT_BIN=$<TARGET_FILE:openexplicit>;PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/python"
+            TIMEOUT "${OPENEXPLICIT_TEST_TIMEOUT}")
+    endif()
     target_compile_definitions(test_m16_hardware_plugin PRIVATE M16_PYTHON="$<TARGET_FILE:Python3::Interpreter>")
     set(generator "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_m3d_rc_column_deck.py")
     foreach(preset IN ITEMS intact pre_damaged crater)

@@ -1,13 +1,13 @@
 {
   "name": "openexplicit-desktop",
   "private": true,
-  "version": "2.3.0",
+  "version": "2.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test tests/queue.test.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

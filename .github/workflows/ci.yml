@@ -25,14 +25,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Configure CMake (no CUDA, default Metal on macOS)
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF ${{ matrix.compiler }}
 
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite through M19
-        run: ctest --test-dir build -C Release --output-on-failure -V
+      - name: Run full CTest suite through M20 including pyopenexplicit
+        shell: bash
+        run: |
+          ctest --test-dir build -C Release -N -R '^test_m20_pyopenexplicit$' | grep 'Total Tests: 1'
+          ctest --test-dir build -C Release --output-on-failure -V
+
+      - name: Install SDK and verify NPZ and HDF5 round trips
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install './python[hdf5]'
+          python -c 'import pyopenexplicit, h5py, numpy; assert pyopenexplicit.__version__ == "2.5.0"'
+          ctest --test-dir build -C Release -R '^test_m20_pyopenexplicit$' --no-tests=error --output-on-failure -V
 
       - name: Check Metal target and hardware inventory
         if: runner.os == 'macOS'
@@ -221,8 +235,8 @@ jobs:
           assert (base / "post/d3eigv01").stat().st_size
           PYTHON
           # Hosted runners must exercise the generated decks, not the no-Python fallback.
-          decks=(build/v1_matrix/case*.k)
-          test "${#decks[@]}" -eq 12
+          decks=(build/v1_matrix/case[0-9][0-9]_*.k)
+          test "${#decks[@]}" -eq 13
           for deck in "${decks[@]}"; do
             "$BIN" --check-deck "$deck"
           done

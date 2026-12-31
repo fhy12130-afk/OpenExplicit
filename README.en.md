@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.3.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,23 @@
 OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads [LS-DYNA, Abaqus and Gmsh inputs](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+
+## M20 · Playback, curve comparison and parameter sweeps
+
+[Desktop 2.5](desktop/README.md) plays multi-volume `d3plot` histories at **true 1× deformation**, exposing live interior faces after erosion. Select `d3eigv` to animate a normalized mode. Only modes have a visual amplitude control. Manual color limits display the chosen range alongside the original full-field extrema.
+
+**Curve Compare** overlays CSV or LS-DYNA ASCII histories by entity and column. Inspect peak error, RMSE, NRMSE, maximum absolute error and impulse error, then export CSV or SVG. **DOE sweep** generates up to 100 cases from one or two numeric parameters in the main deck, queues each for preflight and writes `doe_summary.csv` after all cases finish.
+
+Build the CLI, then run `python -m pip install ./python` from the repository root for the [Python 3.9+ SDK](python/README.md). This example reads final coordinates and LSDA kinetic energy from an isolated impact run. See [field, time and metric conventions](STRUCTURAL.md#m20-post-processing-and-automation).
+
+```python
+import pyopenexplicit as oe
+
+job = oe.run_deck("examples/m9_impact.k", "impact", backend="cpu", d3plot=True, binout=True)
+plot = oe.D3Plot(job.out_dir / "d3plot")
+print(plot.read_state(-1).coords[0])
+print(oe.Binout(job.out_dir / "binout0000").read("glstat", "kinetic_energy")[-1])
+```
 
 ## M19 · Arc length and multi-rate explicit stepping
 
@@ -81,7 +98,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.3.0)
+## Architecture & Features (v2.5.0)
 
 ```mermaid
 flowchart TD
@@ -368,6 +385,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M16 / v2.0.0** adds the optional CUDA plugin, desktop workbench, hardware inventory, memory estimates and three-platform release workflow.
 - [x] **M18 / v2.2.0** adds [Abaqus and Gmsh readers and CFL diagnostics](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics).
 - [x] **M19 / v2.3.0** adds [arc length and multi-rate subcycling](STRUCTURAL.md#m19-arc-length-and-subcycling).
+- [x] **M20 / v2.5.0** adds [playback, curve comparison, DOE and the Python SDK](STRUCTURAL.md#m20-post-processing-and-automation).
 - [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 
 ---

@@ -128,3 +128,10 @@
 - [x] [CUDA 局部耦合](STRUCTURAL.md#explicit-cuda-coupling)在设备更新温度、塑性热和不排水孔压，扩散子步复用稀疏矩阵乘法。
 - [x] [Case 09 九组对照](STRUCTURAL.md#m19-case-09-physical-audit)量化接触、速率效应、断裂能和厚度离散的影响，保留原始模型和容差。
 - [ ] 用 CUDA 12.1 与 12.8 以及 NVIDIA 实机核验编译、耦合计算差异和传输耗时。取得 R12 有符号接触力时程后直接积分，并继续核对跨中挠度差异。
+
+## M20 · 结果回放、曲线对账、参数扫描与 Python SDK（`v2.5.0`）
+
+- [x] [桌面工作站](desktop/README.md)读取 SP / DP 的单文件与分卷结果，支持 1× 物理变形、侵蚀面过滤、归一化振型动画和色标截断披露。
+- [x] 对齐 CSV、TSV 或原生 ASCII 时程，按对象叠加曲线与残差，计算[统一指标](STRUCTURAL.md#m20-post-processing-and-automation)并导出 CSV 和 SVG。
+- [x] 从 LS-DYNA 与 Abaqus 的主文件参数生成最多 100 组一维或二维工况，接入预检与作业队列，自动输出 `doe_summary.csv`。
+- [x] [pyopenexplicit](python/README.md)支持求解、批量运行、原生 d3plot 和 binout 读取，提供可选的 NPZ / HDF5 导出。标准库核心纳入 CTest。

@@ -38,6 +38,8 @@ export default function JobQueueSidebar({jobs, selected, choose, remove, playing
           <span className="row"><span className="mono muted">{String(i + 1).padStart(2, "0")}</span>
             <strong className="truncate">{basename(job.deck)}</strong>
             <span className="format-badge ml-auto">{formatLabel[job.format]}</span></span>
+          {job.doe && <span className="mono truncate w-full">DOE · {Object.entries(job.doe.parameters)
+            .map(([name, value]) => name + "=" + value).join(" · ")}</span>}
           <span className="row between"><StatusBadge job={job}/>
             <span className="muted mono uppercase">{job.config.backend} · {job.config.precision}</span>
           </span>

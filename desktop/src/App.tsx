@@ -1,4 +1,4 @@
-import { Activity, Boxes, FileCheck2, FolderOpen, Play, Terminal, UploadCloud, X } from "lucide-react";
+import { Activity, Boxes, ChartSpline, FileCheck2, FolderOpen, Play, Terminal, UploadCloud, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as api from "./api/tauri";
 import { samples } from "./api/preview";
@@ -8,6 +8,8 @@ import PreflightConfigTab from "./components/PreflightConfigTab";
 import LiveMonitorTab from "./components/LiveMonitorTab";
 import ConsoleLogTab from "./components/ConsoleLogTab";
 import ArtifactsPreviewTab from "./components/ArtifactsPreviewTab";
+import CompareCurvesTab from "./components/CompareCurvesTab";
+import DoeSweepModal, { DoeSummaries } from "./components/DoeSweepModal";
 import SettingsModal from "./components/SettingsModal";
 import D3dumpWizardModal from "./components/D3dumpWizardModal";
 import { StatusBadge } from "./components/Shared";
@@ -40,7 +42,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
   const [jobs, setJobs] = useState<Job[]>(() => api.preview ? samples.map(createJob) : []);
   const [selected, choose] = useState("");
   const [tab, show] = useState(0);
-  const [modal, open] = useState<"settings" | "bridge" | null>(null);
+  const [modal, open] = useState<"settings" | "bridge" | "doe" | null>(null);
   const [hardware, detect] = useState<HardwareInfo>();
   const [lastQuery, refresh] = useState(0);
   const [error, warn] = useState("");
@@ -145,6 +147,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
     [Activity, t("实时监测", "Live monitor")],
     [Terminal, t("控制台", "Console")],
     [Boxes, t("结果与预览", "Artifacts & preview")],
+    [ChartSpline, t("曲线对账", "Curve Compare")],
   ] as const;
   const configure = () => open("settings");
   const close = () => open(null);
@@ -169,6 +172,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
     }
   }}>
     <TopBar hardware={hardware} settings={settings} update={update} add={add} configure={configure}
+      sweep={current && current.format !== "gmsh" ? () => open("doe") : undefined}
       bridge={() => open("bridge")} busy={!!mode || jobs.some(busy)}/>
     {error && <div className="banner row error" role="alert">
       <span>{error}</span><button className="icon ml-auto" title={t("关闭", "Close")} onClick={() => warn("")}><X/></button>
@@ -207,9 +211,16 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
           {tab === 1 && <LiveMonitorTab job={current} dark={settings.dark}/>}
           {tab === 2 && <ConsoleLogTab logs={current.logs}/>}
           {tab === 3 && <ArtifactsPreviewTab job={current} settings={settings} enqueue={path => enqueue([path])}/>}
+          {tab === 4 && <CompareCurvesTab job={current} dark={settings.dark}/>}
         </div>
       </main>}
     </div>
+    <DoeSummaries jobs={jobs} warn={warn}/>
+    {modal === "doe" && current && <DoeSweepModal key={current.id} job={current} jobs={jobs} close={close} enqueue={cases => {
+      const batch = cases.map(doe => ({...createJob(doe.deck_path), config: current.config, doe}));
+      setJobs(list => [...list, ...batch]);
+      choose(batch[0].id); show(0); close();
+    }}/>}
     {modal === "settings" && <SettingsModal settings={settings} hardware={hardware} close={close} save={s => {
       if (s.solver !== settings.solver) setJobs(list => list.map(j => j.start || busy(j)
         ? {...j, quality: undefined} : {...j, ...recheckJob(j.config)}));

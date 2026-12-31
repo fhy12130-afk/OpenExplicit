@@ -1,4 +1,4 @@
-# OpenExplicit Desktop 2.3.0
+# OpenExplicit Desktop 2.5.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
@@ -10,6 +10,26 @@
 4. 选 CPU、NVIDIA GPU、Apple GPU 或 SSH，再选精度、装配和输出。内存栏显示**本机**最近一次探测的可用量，黄色表示估算值超出预算。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
 5. 运行单个作业或启动队列。队列按顺序等待预检、跳过阻塞和失败项。暂停派发只影响后续作业。切换到实时监测可暂停当前求解。进度按累计步数或终止时间计算，ETA 为按运行进度外推的估计。
 6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览仅提供模拟数据。
+
+## 结果回放 / Timeline and modes
+
+在**预检与配置**勾选 `d3plot`，运行 [冲击算例](../examples/m9_impact.k)。在**结果与预览**选择根文件或任一分卷，拖动进度条查看时间，选择 0.25× 至 2× 调节播放速度。求解过程中点击刷新可重新索引已写完的帧。点击单元读数，取消“仅存活单元”可查看被侵蚀的单元。手动设置色标下限或上限时，`Clamped` 和 `True data` 同时显示，重置为自动即可恢复全范围。
+
+运行 [悬臂梁模态算例](../examples/m12_modal.k)，选择 `d3eigv`。进度条选择阶次，播放键让该阶振型正弦往复。振幅默认设为初始包围盒对角线 D 的 5%。振型颜色表示原始振型幅值，显示缩放不改变数值。保留同目录的 `eigout.csv` 可区分频率和屈曲因子。
+
+Select a root or numbered volume to inspect the whole family. The camera stays fixed on the reference box during playback. Speed controls presentation cadence. The timestamp follows the displayed frame. Only the normalized mode player offers visual amplification. Transient frames and VTU use true 1× positions. The color controls apply to both readers. Manual limits always disclose the unclipped data range, including hidden cells and unsampled data. See [field conventions and limits](../STRUCTURAL.md#m20-post-processing-and-automation).
+
+## 曲线对账 / Curve Compare
+
+运行时选择 CSV 或 ASCII 输出。第五个标签页默认优先读取当前作业的 `glstat.csv`。分别选择 A、B 文件、Y 列和对象，检查单位、接触面和符号约定，再打开残差曲线。对账 CSV 第一行数据附带全部指标，其余行保留对齐的 A、B 和差值。SVG 导出当前选择的曲线和指标。
+
+Use **Browse** for an external reference. The readers recognize generic numeric CSV/TSV, OpenExplicit tables and LS-DYNA ASCII `glstat`, `spcforc`, `rcforc` and `nodout`. Solid blue is A, dashed amber is B, and green is A − B. Both the chart and metrics use A's samples inside the common interval. The [metric definitions](../STRUCTURAL.md#comparable-histories) explain interpolation, signed extrema and integrals. No automatic unit conversion is performed.
+
+## DOE 参数扫描 / DOE sweep
+
+选择含数值参数的 `.k` 或 `.inp` 主文件，点击顶栏 **DOE 扫描**。按行号确认参数，输入数值列表或等距起点、终点和点数。可以添加第二个轴。核对组合数后选择新目录并点击**生成并加入队列**。主文件保持原样。生成的独立工况沿用当前配置并依次预检。**运行队列**会派发队列中所有就绪作业，包括仍在队中的原模型。
+
+Choose one or two main-deck parameters, up to 100 combinations. Include trees stay in place. Use a local backend for models with includes. Each `case_001_…` folder holds a generated deck. Solver output still goes to its usual isolated run directory. Keep the sweep jobs in the queue until they finish. Desktop writes `doe_summary.csv` in the sweep root with parameters, status, backend, precision, duration, final step, time, energy, erosion count and paths. Failed, blocked and stopped cases remain visible. Reopen the dialog to export a completed group again.
 
 ## 网格质量与 CFL 体检 / Mesh Quality & CFL
 

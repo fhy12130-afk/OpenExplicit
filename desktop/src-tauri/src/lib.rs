@@ -1,4 +1,7 @@
 mod bridge;
+mod compare;
+mod d3plot_preview;
+mod doe;
 mod solver;
 mod vtu_preview;
 
@@ -315,6 +318,13 @@ pub fn run() {
             cancel_job,
             list_artifacts,
             vtu_preview::read_vtu_preview,
+            d3plot_preview::inspect_d3plot,
+            d3plot_preview::read_d3plot_frame,
+            compare::read_curve_file,
+            compare::export_curve,
+            doe::scan_deck_parameters,
+            doe::generate_doe_sweep,
+            doe::export_doe_summary,
             open_external_tool,
             generate_d3dump_bridge,
             run_remote_ssh_job,

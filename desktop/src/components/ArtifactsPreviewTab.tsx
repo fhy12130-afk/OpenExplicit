@@ -4,6 +4,8 @@ import * as api from "../api/tauri";
 import { useText } from "../locale";
 import type { Artifact, Job, Settings } from "../types";
 import VtuCanvas3D from "./VtuCanvas3D";
+import D3plotPlayer from "./D3plotPlayer";
+import { plotRoot } from "../preview";
 
 export default function ArtifactsPreviewTab({job, settings, enqueue}: {
   job: Job; settings: Settings; enqueue: (path: string) => void;
@@ -15,6 +17,7 @@ export default function ArtifactsPreviewTab({job, settings, enqueue}: {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const dir = job.directory;
+  const family = plotRoot(selected);
   useEffect(() => {
     if (!dir) { setFiles([]); return; }
     let active = true;
@@ -24,6 +27,7 @@ export default function ArtifactsPreviewTab({job, settings, enqueue}: {
       if (!active) return;
       setFiles(entries);
       select(prev => entries.find(f => f.path === prev)?.path ??
+        entries.find(f => /(^|\/)d3(plot|eigv)$/i.test(f.name))?.path ??
         entries.find(f => /(^|\/)(final|last)\.vtu$/i.test(f.name))?.path ??
         entries.filter(f => /\.vtu$/i.test(f.name)).at(-1)?.path ?? entries[0]?.path ?? "");
     }, err => { if (active) setError(String(err)); }).finally(() => { if (active) setLoading(false); });
@@ -33,8 +37,8 @@ export default function ArtifactsPreviewTab({job, settings, enqueue}: {
     folder: dir,
     paraview: /\.(pvd|vtu|vtk)$/i.test(selected) ? selected :
       files.find(f => /\.pvd$/i.test(f.name))?.path ?? files.find(f => /\.(vtu|vtk)$/i.test(f.name))?.path,
-    lsprepost: /(?:^|[\\/])(?:d3plot|d3eigv|binout0000|dynain|[^/]+\.k)$/i.test(selected) ? selected :
-      files.find(f => /(^|\/)d3plot$/i.test(f.name))?.path ?? files.find(f => /(^|\/)(d3eigv|binout0000|dynain)$/i.test(f.name))?.path,
+    lsprepost: family ?? (/(?:^|[\\/])(?:binout0000|dynain|[^/]+\.k)$/i.test(selected) ? selected :
+      files.find(f => /(^|\/)d3plot$/i.test(f.name))?.path ?? files.find(f => /(^|\/)(d3eigv|binout0000|dynain)$/i.test(f.name))?.path),
   };
   function open(tool: keyof typeof targets) {
     setError("");
@@ -63,9 +67,11 @@ export default function ArtifactsPreviewTab({job, settings, enqueue}: {
             <small className="ml-auto muted">{f.size < 1048576 ? Math.ceil(f.size / 1024) + " KiB" : (f.size / 1048576).toFixed(1) + " MiB"}</small>
           </button>)}
         </div>
-        {/\.vtu$/i.test(selected) && !api.preview
+        {family && !api.preview
+          ? <D3plotPlayer key={family + update + job.status} path={family} lang={settings.lang}/>
+          : /\.vtu$/i.test(selected) && !api.preview
           ? <VtuCanvas3D key={selected + update} path={selected} lang={settings.lang}/>
-          : <div className="preview-empty muted">{api.preview ? t("桌面端可预览真实 VTU 文件", "Open a real VTU in Desktop") : t("选择 .vtu 文件查看 1× 变形网格", "Select a .vtu to inspect 1× deformation")}</div>}
+          : <div className="preview-empty muted">{api.preview ? t("请在桌面端预览真实文件", "Open real files in Desktop") : t("选择 d3plot、d3eigv 或 .vtu 预览", "Select d3plot, d3eigv or .vtu to preview")}</div>}
       </div>}
   </div>;
 }

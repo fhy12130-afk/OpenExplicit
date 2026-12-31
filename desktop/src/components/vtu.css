@@ -6,6 +6,7 @@
   min-width: 0;
 }
 .vtu-view canvas {
+  contain: size;
   width: 100%;
   height: 100%;
   min-height: 0;
@@ -23,3 +24,18 @@
   border-radius: 3px;
   background: linear-gradient(90deg,#2952a9,#18acc3,#78cf97,#fbc44e,#d84832);
 }
+.vtu-scale.stack { gap: 5px; }
+.vtu-scale input { width: 112px; flex: 1; }
+.vtu-scale .mono { overflow-wrap: anywhere; }
+.plot-player { display: grid; grid-template-rows: auto 1fr; gap: 10px; }
+.plot-transport { display: grid; gap: 7px; padding: 12px 14px; }
+.plot-transport input[type=range] {
+  accent-color: var(--cta);
+  cursor: pointer;
+  min-height: 18px;
+  padding: 0;
+  flex: 1;
+  width: 100%;
+}
+.plot-transport label input[type=range] { width: auto; }
+.plot-transport .mono { font-size: 12px; }

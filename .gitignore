@@ -28,3 +28,8 @@ __pycache__/
 !/desktop/src-tauri/resources/README.txt
 !/desktop/src/components/D3dumpWizardModal.tsx
 /release/
+!/desktop/src-tauri/src/d3plot_preview.rs
+!/desktop/src/components/D3plotPlayer.tsx
+!/python/pyopenexplicit/d3plot.py
+!/python/pyopenexplicit/binout.py
+/python/*.egg-info/

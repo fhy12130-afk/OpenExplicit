@@ -2,11 +2,13 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit Hex8 subset](#m17-apple-silicon-metal). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
+See [M20 post-processing and automation](#m20-post-processing-and-automation) for binary layouts, visual scales, metrics and sweeps.
+
 See [M19 continuation and multi-rate integration](#m19-arc-length-and-subcycling) and the [Case 09 audit](#m19-case-09-physical-audit).
 
 See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
 
-## v2.3.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.5.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -1448,3 +1450,40 @@ OE_M19_AUDIT_DIR=build_m19/case09_histories build_m19/test_m19_riks_subcycling_a
 ```
 
 The CSVs record SI units, database flags, spring counts, summed stiffness, hammer and beam positions, signed force, cumulative impulse, momentum change and tensile damage. To reproduce either explicit SOFT choice in a deck copy, insert a line containing `0` or `1` after the contact SFS/SFM card and before `*DATABASE_GLSTAT`. In separate CLI runs with `--threads 4 --db-dir`, all 301 samples of node 246 uz and sign-reversed slave-side Fz matched the observer exactly for each choice. Select just one side of `rcforc.csv` when integrating the signed force.
+
+## M20 post-processing and automation
+
+### Binary frames and visualization
+
+The [Rust preview](desktop/src-tauri/src/d3plot_preview.rs) and [Python reader](python/pyopenexplicit/d3plot.py) follow the [C++ structural reader](src/io/d3plot_reader.hpp). Use the unnumbered root. Control words 11, 15 and 17 (zero-based) must be 1, 4 and 6 at a common little-endian word size of 4 or 8 bytes. The readers accept the unpacked structural layout with MDLOPT 0 or 2. They index the root and consecutive numbered volumes at the stride computed from the control record. Only a timestamp of `-999999.0` at a frame boundary ends a volume. Titles, padding and stress values cannot create extra frames. A numbered volume must have an EOF.
+
+- Geometry uses a shared node table and one-based connectivity. NARBS supplies external IDs. With arbitrary part numbering, NSRMU maps the last connectivity entry to the external PID. Repeated corners encode a Tet4, Wedge6 or triangular shell. The Python SDK retains the padded file rows.
+- State order is the clock, globals, coordinates, optional temperature, velocity and acceleration, then solid, beam and shell records. When control word 36 is negative the final deletion flags follow **solid, shell, beam** order. A nonzero flag means live. Hiding eroded cells reveals the surviving side of each shared interface.
+- Transient coordinates are already deformed. The preview uses the stored positions and derives displacement by subtracting the reference once. SP positions can lose small differences when a large coordinate offset is present. Select `--d3plot-prec dp` when this matters. Riks uses cumulative arc length as the output clock. Desktop recognizes this via the run's `summary.json`.
+- The first six solid and middle-surface shell values give Cauchy stresses. The displayed von Mises stress is the square root of half the sum of the three squared pairwise normal-stress differences plus three times the sum of squared shear stresses. Slot 6 carries effective plastic strain or a material-specific scalar. Beam resultants have different dimensions and are omitted from these ranges. The displacement legend covers all nodes. Faces use mean nodal magnitudes.
+- For `d3eigv`, the clock holds frequency or buckling load factor. The CLI writes a DP family with the normalized vector added to the reference positions. Desktop uses the sibling `eigout.csv` header to choose Hz or λ. If the header is unavailable the quantity stays unclassified. The Rust frame API accepts a multiplier on the stored mode vector. The player requests unit gain once per mode and normalizes by the largest nodal vector norm for display. For diagonal D and slider fraction a, peak travel is aD (default 0.05D) and the phase factor is sin(2πφ). A zero translational mode stays fixed. The color field is the original modal magnitude.
+- Desktop samples at most 18,000 faces, lines and points after computing full-field extrema. Its binary preview checks a 1 GiB estimated decoded mesh budget and indexes at most one million frames. Manual limits affect the color mapping alone. Hidden cells and unsampled values remain in the reported true data range.
+
+### Comparable histories
+
+Use the same quantity, units, direction and entity on both sides. Desktop accepts numeric CSV/TSV and [ASCII](src/io/lsdyna_ascii_writer.hpp) `glstat`, `spcforc`, `rcforc` and `nodout` blocks. Node, part, set, section and contact identifiers separate histories. Contact side and element domain are part of the grouping where present. Empty measurements remain missing. ASCII precision can limit agreement.
+
+[TypeScript](desktop/src/compare.ts) and [Python](python/pyopenexplicit/metrics.py) require finite samples in strictly increasing time order. Retain A's samples in the closed intersection of the two time intervals and interpolate B linearly there. All ten results use that grid. A single sample gives zero integrals. No common A sample is an error. For the aligned signals A, B, residual r = A − B and floor ε = 10⁻³⁰, the definitions are
+
+| Quantity | Definition |
+| --- | --- |
+| `peak_a`, `peak_b` | First signed sample at the maximum absolute magnitude of each signal |
+| `peak_error_pct` | 100 (abs(peak_a) − abs(peak_b)) / max(abs(peak_b), ε) |
+| `rmse`, `max_abs_error` | sqrt(mean(r²)), max(abs(r)) |
+| `nrmse_pct` | 100 rmse / max(max(B) − min(B), abs(peak_b), ε) |
+| `impulse_a`, `impulse_b` | Signed trapezoidal integral using each actual time increment |
+| `impulse_error_pct` | 100 (impulse_a − impulse_b) / max(abs(impulse_b), ε) |
+| `overlap_points` | Number of retained A samples |
+
+An integral has the units of the signal times the abscissa. Only force integrated over physical time yields impulse. In particular, a Riks integral uses arc length. Near-zero references can give very large percentages. Inspect the raw peaks, integrals and residuals before interpreting the percentages.
+
+### Parameter sweeps and datasets
+
+The [Desktop generator](desktop/src-tauri/src/doe.rs) scans main-deck numeric literals in LS-DYNA `*PARAMETER` and `*PARAMETER_LOCAL`, or Abaqus `*PARAMETER`. Select one or two distinct names without the LS-DYNA type prefix. Integer axes require integral samples. The last axis varies fastest. The Cartesian product is limited to 100 cases. Generated decks keep the source directory available to relative includes. Each job has its own preflight result, working directory and terminal status. See [Desktop usage](desktop/README.md) for the summary columns.
+
+The [Python SDK](python/README.md) supports ordered concurrent sweeps and indexed LSDA histories. Its optional NPZ and HDF5 exports preserve geometry, identifiers, original coordinates, displacement, fields and masks for graph construction. HDF5 writes one state at a time. Neither export applies a display transform.

@@ -106,7 +106,14 @@ inline void benchmark() {
             stats.tier_counts==std::array<std::uint64_t,5>{200,100,100,19800,0},
             "M19 smooth tiers on graded mesh");
     require(stats.evaluations==704000 && stats.eval_savings_pct>=60.,"M19 element evaluation savings");
-    require(speedup>=2.,"M19 measured single-thread wall-clock speedup below 2x");
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    constexpr bool instrumented=true;
+#elif defined(__has_feature)
+    constexpr bool instrumented=__has_feature(address_sanitizer) || __has_feature(thread_sanitizer);
+#else
+    constexpr bool instrumented=false;
+#endif
+    if (!instrumented) require(speedup>=2.,"M19 measured single-thread wall-clock speedup below 2x");
     require(std::abs(q.uy/ref.uy-1)<.005 && std::abs(q.reaction/ref.reaction-1)<.005 &&
             std::abs(q.ie/ref.ie-1)<.005,"M19 graded bar displacement, reaction or energy");
     require(std::abs(q.energy_error)<.005,"M19 graded bar energy balance");

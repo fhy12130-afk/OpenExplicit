@@ -2,6 +2,15 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.5.0] - 2027-01-01
+
+### Added
+
+- [Desktop](desktop/README.md) indexes SP and DP `d3plot` and `d3eigv` families, plays physical frames at 1× and animates a selected normalized eigenmode. VTU and binary previews share face extraction, erosion filtering and explicit color-limit disclosures.
+- Curve Compare reads native CSV, numeric CSV/TSV and four LS-DYNA ASCII histories. It aligns samples, overlays curves and residuals, and exports metrics to CSV and plots to SVG.
+- DOE sweep creates isolated keyword or Abaqus decks, queues them for preflight and writes a summary with parameter values, job status and final telemetry.
+- [pyopenexplicit 2.5.0](python/README.md) provides a Python 3.9+ standard-library interface to the CLI, native structural and LSDA readers, parallel sweeps and the [same comparison metrics](STRUCTURAL.md#m20-post-processing-and-automation). NumPy and h5py enable optional dataset exports. CTest runs `test_m20_pyopenexplicit` when a compatible interpreter is present.
+
 ## [2.3.0] - 2027-01-01
 
 ### Added

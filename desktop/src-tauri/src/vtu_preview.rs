@@ -8,7 +8,7 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_FACES: usize = 18000;
+pub(crate) const MAX_FACES: usize = 18000;
 const RAW: &[u8] = b"<AppendedData encoding=\"raw\">_";
 
 #[derive(Serialize)]
@@ -18,6 +18,9 @@ pub struct Preview {
     face_count: usize,
     sampled_count: usize,
     points: Vec<[f64; 3]>,
+    // Only normalized modes need a second position for client-side oscillation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_reference: Option<Vec<[f64; 3]>>,
     faces: Vec<Face>,
     // Full-resolution, unfiltered ranges for VM stress, damage/epsp, and |u|.
     ranges: [[f64; 2]; 3],
@@ -34,6 +37,8 @@ struct Face {
     // Interior interface revealed only when dead cells are hidden.
     exposed: bool,
     values: [f64; 3],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_tensor: bool,
 }
 
 struct Vtu<'a> {
@@ -159,7 +164,7 @@ fn topology(kind: u8) -> Result<(usize, &'static [&'static [usize]]), String> {
 
 fn extend(range: &mut [f64; 2], value: f64) -> Result<(), String> {
     if !value.is_finite() {
-        return Err("Non-finite VTU data".into());
+        return Err("Non-finite field data".into());
     }
     range[0] = range[0].min(value);
     range[1] = range[1].max(value);
@@ -185,13 +190,77 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
     let ids = v.array("element_id", "Int32", nc)?;
     let vm = v.array("von_mises_pa", "real", nc)?;
     let damage = v.array("damage_or_epsp", "real", nc)?;
+    let mut start = 0;
+    for (i, &kind) in kinds.iter().enumerate() {
+        let end = offsets.index(i) as usize;
+        if end != start + topology(kind)?.0 || end > conn.data.len() / 4 {
+            return Err("Invalid VTU connectivity".into());
+        }
+        start = end;
+    }
+    surface(
+        Mesh {
+            np,
+            kinds,
+            alive,
+            element: &|i| ids.index(i),
+            node: &|i, j| {
+                conn.index(if i == 0 {
+                    j
+                } else {
+                    offsets.index(i - 1) as usize + j
+                })
+            },
+            point: &|i| points.xyz(i),
+            magnitude: &|i| {
+                let [x, y, z] = u.xyz(i);
+                (x * x + y * y + z * z).sqrt()
+            },
+            scalars: &|i| Some([vm.real(i), damage.real(i)]),
+            mode_reference: None,
+        },
+        priority_elements,
+        max_faces,
+    )
+}
+
+// Borrow either raw VTU arrays or one decoded d3plot state. Both readers
+// use the same topology, interface visibility, sampling and full-field ranges.
+pub(crate) struct Mesh<'a> {
+    pub np: usize,
+    pub kinds: &'a [u8],
+    pub alive: &'a [u8],
+    pub element: &'a dyn Fn(usize) -> u32,
+    pub node: &'a dyn Fn(usize, usize) -> u32,
+    pub point: &'a dyn Fn(usize) -> [f64; 3],
+    pub magnitude: &'a dyn Fn(usize) -> f64,
+    pub scalars: &'a dyn Fn(usize) -> Option<[f64; 2]>,
+    pub mode_reference: Option<&'a [[f64; 3]]>,
+}
+
+pub(crate) fn surface(
+    mesh: Mesh<'_>,
+    priority_elements: &[u32],
+    max_faces: usize,
+) -> Result<Preview, String> {
+    let Mesh {
+        np,
+        kinds,
+        alive,
+        element,
+        node,
+        point,
+        magnitude,
+        scalars,
+        mode_reference,
+    } = mesh;
+    let nc = kinds.len();
+    if nc == 0 || alive.len() != nc || mode_reference.is_some_and(|r| r.len() != np) {
+        return Err("Invalid preview dimensions".into());
+    }
     let mut ranges = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
-    let magnitude = |i| {
-        let [x, y, z] = u.xyz(i);
-        (x * x + y * y + z * z).sqrt()
-    };
     for i in 0..np {
-        if !points.xyz(i).iter().all(|p| p.is_finite()) {
+        if !point(i).iter().all(|p| p.is_finite()) {
             return Err("Non-finite point".into());
         }
         extend(&mut ranges[2], magnitude(i))?;
@@ -208,21 +277,18 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
     let priority: HashSet<_> = priority_elements.iter().copied().collect();
     let mut pinned = Vec::new();
     let mut surface = Vec::new();
-    let mut start = 0;
     for (i, &kind) in kinds.iter().enumerate() {
         let (size, faces) = topology(kind)?;
-        let end = offsets.index(i) as usize;
-        if end != start + size
-            || end > conn.data.len() / 4
-            || (start..end).any(|n| conn.index(n) as usize >= np)
-        {
-            return Err("Invalid VTU connectivity".into());
+        if (0..size).any(|j| node(i, j) as usize >= np) {
+            return Err("Invalid mesh connectivity".into());
         }
-        extend(&mut ranges[0], vm.real(i))?;
-        extend(&mut ranges[1], damage.real(i))?;
+        if let Some([vm, damage]) = scalars(i) {
+            extend(&mut ranges[0], vm)?;
+            extend(&mut ranges[1], damage)?;
+        }
         // Preserve every side of a requested cell even if it is wholly
         // interior. Still use its keys for culling the neighboring faces.
-        if priority.contains(&ids.index(i)) {
+        if priority.contains(&element(i)) {
             pinned.extend((0..faces.len()).map(|j| (i as u32, j as u8, false)));
             if pinned.len() > max_faces {
                 return Err("Too many priority element faces for the preview".into());
@@ -234,13 +300,16 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
             for (j, face) in faces.iter().enumerate() {
                 let mut key = [u32::MAX; 4];
                 for (k, &local) in face.iter().enumerate() {
-                    key[k] = conn.index(start + local);
+                    key[k] = node(i, local);
                 }
                 key.sort_unstable();
                 volumes.push((key, i as u32, j as u8));
             }
         }
-        start = end;
+    }
+    if !ranges[0][0].is_finite() {
+        ranges[0] = [0.; 2];
+        ranges[1] = [0.; 2];
     }
     volumes.sort_unstable();
     let mut i = 0;
@@ -263,7 +332,7 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
     }
     drop(volumes);
     if !pinned.is_empty() {
-        surface.retain(|&(i, _, _)| !priority.contains(&ids.index(i as usize)));
+        surface.retain(|&(i, _, _)| !priority.contains(&element(i as usize)));
     }
     let remaining = surface.len().min(max_faces - pinned.len());
     let mut result = Preview {
@@ -272,6 +341,7 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
         face_count: surface.len() + pinned.len(),
         sampled_count: remaining + pinned.len(),
         points: vec![],
+        mode_reference: mode_reference.map(|_| vec![]),
         faces: vec![],
         ranges,
     };
@@ -279,27 +349,28 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
     let samples = (0..remaining).map(|sample| surface[sample * surface.len() / remaining]);
     for (cell, side, exposed) in samples.chain(pinned) {
         let c = cell as usize;
-        let (size, faces) = topology(kinds[c])?;
-        let base = offsets.index(c) as usize - size;
+        let (_, faces) = topology(kinds[c])?;
         let mut nodes = Vec::new();
         let mut displacement = 0.;
         for &local in faces[side as usize] {
-            let vertex = conn.index(base + local) as usize;
+            let vertex = node(c, local) as usize;
             displacement += magnitude(vertex);
             nodes.push(*remap.entry(vertex).or_insert_with(|| {
-                result.points.push(points.xyz(vertex));
+                if let (Some(out), Some(reference)) = (&mut result.mode_reference, mode_reference) {
+                    out.push(reference[vertex]);
+                }
+                result.points.push(point(vertex));
                 result.points.len() - 1
             }));
         }
-        let values = [
-            vm.real(c),
-            damage.real(c),
-            displacement / nodes.len() as f64,
-        ];
+        let fields = scalars(c);
+        let [vm, damage] = fields.unwrap_or_default();
+        let values = [vm, damage, displacement / nodes.len() as f64];
         let half_quad = nodes.len() == 4;
         let mut emit = |vertices| {
             result.faces.push(Face {
-                element: ids.index(c),
+                element: element(c),
+                no_tensor: fields.is_none(),
                 alive: alive[c] != 0,
                 exposed,
                 values,

@@ -120,6 +120,7 @@ export interface SolverEvent {
 }
 export type Status = "checking" | "ready" | "blocked" | "running" | "paused" | "stopped" | "success" | "failed";
 export interface Job {
+  doe?: import("./doe").DoeCase;
   id: string;
   deck: string;
   format: DeckFormat;
