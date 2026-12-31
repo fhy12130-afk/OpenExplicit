@@ -9,6 +9,7 @@
 #include "gpu/structural_gpu.hpp"
 #endif
 
+#include <cstdint>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -383,10 +384,11 @@ int report_deck(const Options& o) {
     const auto& ignored = report.compat_ignored;
     const auto& blockers = report.unsupported_blockers;
     std::cout << o.check_deck << (blockers.empty() ? "  OK\n" : "  BLOCKED\n")
-              << "| Raw nodes | Solids | Beams | Parts | Curves | Blockers |\n"
-              << "|----------:|-------:|------:|------:|-------:|---------:|\n"
+              << "| Raw nodes | Solids | Beams | Shells | Discretes | Masses | Parts | Curves | Blockers |\n"
+              << "|----------:|-------:|------:|-------:|----------:|-------:|------:|-------:|---------:|\n"
               << "| " << report.raw_node_count << " | " << report.raw_solid_count
-              << " | " << report.raw_beam_count << " | " << report.part_count
+              << " | " << report.raw_beam_count << " | " << report.raw_shell_count
+              << " | " << report.raw_discrete_count << " | " << report.raw_mass_count << " | " << report.part_count
               << " | " << report.curve_count << " | " << blockers.size() << " |\n"
               << "| Support | Keyword | Count or location |\n|:---|:---|:---|\n";
     for (const auto& k : supported)
@@ -405,6 +407,9 @@ int report_deck(const Options& o) {
             << ",\n  \"raw_element_count\": " << report.raw_element_count
             << ",\n  \"raw_solid_count\": " << report.raw_solid_count
             << ",\n  \"raw_beam_count\": " << report.raw_beam_count
+            << ",\n  \"raw_shell_count\": " << report.raw_shell_count
+            << ",\n  \"raw_discrete_count\": " << report.raw_discrete_count
+            << ",\n  \"raw_mass_count\": " << report.raw_mass_count
             << ",\n  \"part_count\": " << report.part_count
             << ",\n  \"curve_count\": " << report.curve_count;
         const auto counts = [&](const char* label, const auto& group) {
@@ -450,6 +455,8 @@ void structural_fields(const StructuralSample<T>& s, Emit emit) {
     emit("applied_fx",s.applied_force.x);
     emit("applied_fy",s.applied_force.y);
     emit("applied_fz",s.applied_force.z);
+    emit("probe_ux_m",s.beam_u.x); emit("probe_uy_m",s.beam_u.y); emit("probe_uz_m",s.beam_u.z);
+    emit("probe_fx_n",s.beam_force.x); emit("probe_fy_n",s.beam_force.y); emit("probe_fz_n",s.beam_force.z);
 }
 
 template<class T>
@@ -464,13 +471,14 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     const auto eroded = std::count(a.solid_alive.begin(),a.solid_alive.end(),0);
     const auto failed = std::count(a.beam_alive.begin(),a.beam_alive.end(),0);
     const auto assembly = c.assembly==AssemblyMode::Gather ? "gather" : "atomic";
-    const auto material = m.solid_materials.size()>1 ? "mixed" :
+    const auto material = !m.solid.element_count() ? "per-element" :
+                          m.solid_materials.size()>1 ? "mixed" :
                           c.material==MaterialModel::KCConcrete ? "kc" :
                           c.material==MaterialModel::CSCM ? "cscm" :
                           !c.hardening.empty() ? "mat024" :
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
-    const auto count = std::size_t(es)+m.beams.size();
+    const auto count = std::size_t(es)+m.beams.size()+m.shells.size()+m.discrete.size();
     const double ns = count ? r.loop_seconds*1e9 / (double(count)*executed) : 0;
     for (const auto& sample : r.samples)
         structural_fields(sample,[](const char* name, double value) {
@@ -478,9 +486,15 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         });
 
     std::cout << std::setprecision(10) << o.backend << ' ' << o.precision << ' ' << assembly
-              << " | " << (o.deck.empty()?o.rc_column:o.deck) << " | " << es << " solids, "
-              << m.beams.size() << " beams";
-    if (!m.rigid_bodies.empty()) std::cout << ", " << m.rigid_bodies.size() << " rigid bodies";
+              << " | " << (o.deck.empty()?o.rc_column:o.deck) << " | " << es << (es==1 ? " solid, " : " solids, ")
+              << m.beams.size() << (m.beams.size()==1 ? " beam" : " beams");
+    const auto items=[](std::size_t n,const char* singular,const char* plural) {
+        if (n) std::cout << ", " << n << ' ' << (n==1 ? singular : plural);
+    };
+    items(m.shells.size(),"shell","shells");
+    items(m.discrete.size(),"discrete element","discrete elements");
+    items(m.point_masses.size(),"point mass","point masses");
+    items(m.rigid_bodies.size(),"rigid body","rigid bodies");
     if (o.backend=="cpu") std::cout << " | " << ThreadPool::resolve(c.threads) << " threads";
     std::cout << "\n| steps | t (s) | plate_uy (mm) | plate_rz (rad) | plate_Fn (kN) | peak_Fn (kN) "
                  "| conc_mid (kN) | rebar_mid (kN) | eroded_solids | failed_beams | added_mass (kg) "
@@ -541,6 +555,10 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("beam_node_count",m.beam_x.size());
     emit("deformable_solid_count",es);
     emit("beam_count",m.beams.size());
+    emit("shell_count",m.shells.size()); emit("rigid_shell_count",info.rigid_shell_count);
+    emit("discrete_count",m.discrete.size()); emit("mass_count",m.point_masses.size());
+    emit("shared_node_count",m.shared_nodes.size());
+    emit("eroded_shells",std::count(a.shell_alive.begin(),a.shell_alive.end(),0));
     emit("requested_steps",c.steps);
     emit("executed_steps",executed);
     emit("tend_s",c.tend);

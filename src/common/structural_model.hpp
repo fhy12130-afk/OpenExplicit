@@ -1,6 +1,8 @@
 #pragma once
 
 #include "beam_hl.hpp"
+#include "discrete.hpp"
+#include "shell.hpp"
 #include "cbis.hpp"
 #include "rigid_contact.hpp"
 #include "dynain_io.hpp"
@@ -10,6 +12,11 @@
 #include <unordered_map>
 
 namespace fhy {
+
+struct SharedNode { int solid, beam; };
+
+template<class T>
+struct PointMass { int node; T mass; int pid=0; };
 
 struct SectionPlane {
     Vec<double> point, normal;
@@ -34,6 +41,13 @@ struct StructuralModel {
     Mesh<T> solid{};
     std::vector<Vec<T>> beam_x;
     std::vector<BeamElement<T>> beams;
+    // Shells, lines and concentrated masses all index the six-DOF beam_x
+    // domain. A shared solid corner is a mirror of one such node.
+    std::vector<ShellElement<T>> shells;
+    std::vector<DiscreteElement<T>> discrete;
+    std::vector<PointMass<T>> point_masses;
+    std::vector<SharedNode> shared_nodes;
+    std::vector<int> shell_ids, shell_part_id, discrete_ids, discrete_part_id;
     std::vector<TimePoint> beam_tables;
     AppliedLoads applied;
     // Optional nodal fields. Empty solid_bc inherits Bottom/LockX/LockZ from
@@ -88,9 +102,11 @@ struct StructuralState {
     std::vector<Vec<T>> beam_u, beam_v, beam_omega, beam_force, beam_moment;
     std::vector<State<T>> solid_state;
     std::vector<BeamState<T>> beam_state;
-    std::vector<unsigned char> solid_alive, beam_alive;
+    std::vector<ShellState<T>> shell_state;
+    std::vector<DiscreteState<T>> discrete_state;
+    std::vector<unsigned char> solid_alive, beam_alive, shell_alive;
     // Effective / physical mass per element. Retained on erosion and restart.
-    std::vector<double> solid_scale, beam_scale;
+    std::vector<double> solid_scale, beam_scale, shell_scale;
     ContactHistory<T> contact;
     std::vector<State<T>> solid_ip_state; // compact, only multi-point elements
     std::vector<RigidBodyState> rigid_bodies;

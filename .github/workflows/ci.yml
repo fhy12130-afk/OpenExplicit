@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M6)
+      - name: Run CTest physics, structural coupling, I/O & thread verification suite (M1–M7)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
@@ -47,6 +47,9 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          "$BIN" --check-deck examples/m7_mixed.k --json ci_m7_check.json
+          "$BIN" --deck examples/m7_mixed.k --steps 47 --save-ckpt ci_m7.bin
+          "$BIN" --deck examples/m7_mixed.k --threads 4 --load-ckpt ci_m7.bin --vtk ci_m7.vtk
           "$BIN" --check-deck examples/m6_rc_panel.k --json ci_m6_check.json
           "$BIN" --deck examples/m6_rc_panel.k --prec fp32 --steps 1100 --save-ckpt ci_m6.bin
           "$BIN" --deck examples/m6_rc_panel.k --prec fp32 --threads 4 --steps 1400 --load-ckpt ci_m6.bin --vtk ci_m6.vtk

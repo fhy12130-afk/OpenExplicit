@@ -2,6 +2,61 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
+## M7 structural elements
+
+The [mixed example](examples/m7_mixed.k) combines shell skins, a solid, a frame, a truss, a cable, a rigid top and a discrete foundation. The [oscillator](examples/m7_sdof.k) needs only two nodes. Run both from the repository root.
+
+```sh
+./build/openexplicit --check-deck examples/m7_mixed.k --json check.json
+./build/openexplicit --deck examples/m7_mixed.k --steps 47 --save-ckpt cut.bin
+./build/openexplicit --deck examples/m7_mixed.k --threads 4 --load-ckpt cut.bin --vtk final.vtk
+./build/openexplicit --deck examples/m7_sdof.k --sample-every 1 --csv sdof.csv
+ctest --test-dir build -R test_m7 -V
+```
+
+### Shared nodes and time integration
+
+Shells, beams, cables, trusses, discrete elements and point masses index `beam_x`. A repeated external NID across a solid and this domain creates a `SharedNode{solid,beam}`. Gather and Atomic finish element assembly before adding the two contributions. The six-DOF node advances once. Its displacement and velocity are copied to the solid after drift and the second kick. Both views expose the same combined mass and resisting force on that NID. Sum unique nodes or use `result.physical_mass`. Body loads use the selected parts' physical mass. Only shell and bending beam elements contribute nodal rotary inertia. A rigid attachment collects moments, forces and tributary masses once.
+
+The automatic step takes the minimum over wave speeds and the discrete stiffness and damping bounds. A prescribed or fixed anchor can have zero mass. A free point connected only to discrete elements needs a point mass. Fixed `DT` overrides automatic selection. The initial assembly evaluates preload, dashpot velocity and cable tension before the first kick.
+
+### Cards and conventions
+
+| Cards | Interpretation |
+|---|---|
+| `*SECTION_SHELL`, `*ELEMENT_SHELL[_THICKNESS]` | Default ELFORM 2 is a four-node Belytschko–Tsay shell. ELFORM 4, a missing fourth corner or N3=N4 gives a C0 triangle. Thickness at the center is the mean of the active corner thicknesses. Element thickness overrides the section. SHRF defaults to 5/6 and NIP to 5. |
+| `*CONTROL_SHELL`, `*HOURGLASS` | ESORT=1 promotes degenerate quads, also handled by default. WRPANG is retained as metadata. INTGRD=1 on the second card selects Lobatto integration for NIP 3–9. NIP 2 uses Gauss points to integrate bending exactly. The default is Gauss integration for NIP 2–9. Quad hourglass control uses IHQ=4 and QH=0.10 by default. IHQ 1–3 give viscous stabilization. |
+| `*SECTION_BEAM` ELFORM 1 | The third node sets the local y direction. CST=0 uses TS1 for width and TT1 for depth. QR=2 uses 2×2 Gauss, QR=3 uses 3×3 Gauss, QR=4 uses 3×3 Lobatto, QR=5 uses 4×4 Gauss. For QR=0 the reader splits the rectangle into quadrants and uses 2×2 Gauss on each. This integrates the fully plastic moment exactly. The explicit QR=2 rule overestimates that limit by 15.47%. CST=1 uses TS1 and TT1 for outer and inner diameters. |
+| `*INTEGRATION_BEAM` | A negative QR references a rule. ICST=1 and 5 generate I and box sections from width, flange thickness, depth and web thickness. Torsion uses thin-wall approximations. ICST=0 accepts up to 32 normalized single-material fibers with a net area fraction and relative weights. |
+| `*SECTION_BEAM` ELFORM 2 and 3 | Form 2 uses four equivalent fibers matching A, ISS, ITT and a separate torsional J. This reproduces elastic resultants. Plastic response depends on the assumed fibers. Form 3 uses AREA and a signed axial engineering strain. |
+| ELFORM 6, `*MAT_071` | Card 2 uses VOL in field 1 and CA in field 4. An omitted CA falls back to VOL. Positive VOL supplies the mass volume, otherwise it is CA times reference length. LCID ordinates are stress versus engineering strain. Force is prestress plus area times stress, clipped at zero. Positive TRAMP ramps F0 from zero. TMAX and LREAD are metadata. |
+| `*ELEMENT_DISCRETE`, `*SECTION_DISCRETE` | DRO=0 follows the chord, DRO=1–3 project onto global X, Y or Z, including coincident nodes. VID=0 is supported. Card 2 is optional. S defaults to 1 and multiplies the material force. PF adds preload. S01 and S02 use constant stiffness and viscosity. S04 and S05 use displacement and rate curves. S08 uses an envelope with unloading stiffness and permanent set. |
+| `*ELEMENT_MASS[_NODE_SET]` | Each selected node receives the specified mass. Fixed-width fields are I8, I8, E16, I8. |
+
+The [shell kernel](src/common/shell.hpp) works in the current center frame. It transfers corner velocity through each signed warp arm and applies the transpose correction to moments. Edge shear gaps, projected quad hourglass modes and a penalty on drill rotation relative to membrane spin stabilize the element. Each layer has its own plane-stress state. MAT_003 and MAT_024 use a normal-strain Newton correction and support rate dependence. A failed point loses stress. Failure of every point removes the shell resistance and its pressure and blast loads. Mass is retained. The layer, tangent rank, bending patch and [twisted cantilever](https://help.altair.com/hwsolvers/os/topics/solvers/os/twisted_cantilever_beam_verification_r.htm) checks are in [m7_shell.hpp](tests/m7_shell.hpp).
+
+Checkpoint v4 saves layer histories, stabilization terms, deletion and scaling, section fibers, axial reference lengths, discrete history and the existing contact, blast and rigid states. It accepts compatible v1–v3 files with the same topology and precision. A deck that previously split one physical NID into independent solid and beam nodes must be restarted from a new initial state. VTK merges shared points at `X0 + u`. Solids precede beam and discrete lines, then quads and triangles. A rigid-only deck exports its moving mass points as vertices. The CSV `probe_ux_m` and corresponding force columns refer to the first active six-DOF node by default. The force columns store internal resistance.
+
+### M7 verification
+
+[The M7 test](tests/test_m7_shells_cables_discrete.cpp) reconstructs the supplied R12 cases. The results below are CPU Gather results on Apple Silicon. No R12 executable was run. Both precisions also exercise four threads, Atomic and binary restart. CUDA-enabled builds run the backend comparisons.
+
+| Measurement | LS-DYNA R12 | FP64 | FP32 | Tolerance |
+|---|---:|---:|---:|---:|
+| Quad4 tip Fz (N) | −174.81 | −168.762 | −168.768 | 6% |
+| Tri3 tip Fz (N) | −138.46 | −134.164 | −134.162 | 12% |
+| Rectangular beam tip Fz (N) | −34,293.3 | −33,144.9 | −33,179 | 5% |
+| Cable extension Fx (N) | −153,620 | −154,600 | −154,599 | 1.5% |
+| Cable shortening Fx (N) | 0 | 0 | 0 | 1e−6 N |
+| Truss tension / compression Fx (N) | ∓56,822.7 | ∓56,840 | ∓56,840 | 0.5% |
+| Oscillator maximum (mm, `LCTM=5 µs`) | 2.8742 | 2.87400 | 2.87400 | 0.1% |
+| Oscillator minimum (mm, `LCTM=5 µs`) | −2.3551 | −2.35515 | −2.35515 | 0.1% |
+| Oscillator at 25 ms (mm, `LCTM=5 µs`) | 1.9209 | 1.92041 | 1.92042 | 0.1% |
+
+The cantilevers use a clamped root, a free in-plane tip, SHRF=5/6, β=1, a 1 µs step and a half-cosine displacement tabulated at 10 kHz. The beam uses QR=2. Fz is the negative sum of internal forces at the driven tip. With 100 kHz tables the FP64 results change to −161.16 N, −163.96 N and −31.55 kN respectively. These instantaneous reactions are sensitive to the acceleration jumps at the interpolation knots. The plates stay elastic under this stroke. Both refined plate values are close to the elementary bending estimate of −160 N. Separate material tests exercise yielding and failure.
+
+**Oscillator timestep note.** In LS-DYNA R12, `DTINIT` on `*CONTROL_TIMESTEP` sets only the first cycle's step (allowing an uncapped discrete spring-mass system to jump to ~2.2 ms steps / 65 cycles total, giving `2.8696 / -2.3231 / +1.9681 mm` at `t = 24.46 ms`), whereas capping the R12 step to `DT = 5.0 µs` via `LCTM` (Field 6, `5,001` cycles) yields `2.8742 / -2.3551 / +1.9209 mm` (`t = 24.995 ms`), matching both the exact analytical solution `exp(-20t) sin(√99600 t) / √99600` (`1.920629 mm` at `25 ms`) and OpenExplicit (`1.92041 mm`, max error `0.000679 mm` across all 5,000 samples) within `0.026%`.
+
 ## M6 dynamic materials and loads
 
 The [SI panel example](examples/m6_rc_panel.k) couples two selectively integrated CSCM bricks and two MAT_024 beam elements. The blast travels toward the top face. The bottom face has an absorbing boundary. This small case exercises the solver and restart path. Its coarse discretization is unsuitable for estimating structural capacity.
@@ -58,7 +113,7 @@ Structural checkpoint v3 stores the pulse parameters, all point histories, latch
 
 The [preprocessor](src/io/k_preprocessor.hpp) streams nested files, resolves quoted paths from the including file and include search directories, and rejects cycles. Parameter names are case-insensitive. Local parameters go out of scope when their file ends. Fixed-width fields are sliced before looking up `&name` or `&-name`, so the value cannot change the width of the next column. Expressions accept arithmetic, parentheses, powers (`**` or `^`), trigonometric functions, `atan2`, `sqrt`, `abs`, `exp`, `log`, `min` and `max`.
 
-[check_k_deck](src/io/k_reader.hpp) parses the cards and counts nodes, solid and beam elements, parts and curves before deletion. The CLI returns 0 for compatible syntax and keywords, 2 for unsupported keywords or element formulations and 1 for input errors. JSON includes counts by keyword and each blocker's file, line and reason. Only the explicit output and control allowlist in `Keyword::support` is ignored. The checker also accepts model fragments. `load_k_deck` resolves cross-references and geometry and rejects unsupported physics. A clean keyword report alone cannot establish numerical suitability.
+[check_k_deck](src/io/k_reader.hpp) parses the cards and counts nodes, solid, shell, beam, discrete and mass records, parts and curves before deletion. The CLI returns 0 for compatible syntax and keywords, 2 for unsupported keywords or element formulations and 1 for input errors. JSON includes counts by keyword and each blocker's file, line and reason. Only the explicit output and control allowlist in `Keyword::support` is ignored. The checker also accepts model fragments. `load_k_deck` resolves cross-references and geometry and rejects unsupported physics. A clean keyword report alone cannot establish numerical suitability.
 
 ## M5 solid domain
 
@@ -72,7 +127,7 @@ The structural solver accepts arbitrary mixtures of the following formulations. 
 | 13 | `Tet4_NodalPressure` with material-specific nodal averaging | 1 | 10 |
 | 15 | `Wedge6_2Pt` with mean dilatation | 2 | 13 |
 
-`solid_materials` holds material configurations. `solid_material_id[e]` selects the configuration, and `model.cfg` supplies global integration controls. Models with an empty table continue to use `cfg` for material properties. The reader groups cells by form and material, preserves the external EIDs in `solid_ids`, and reorders inline initial histories with the cells. `state.solid_ip_state` stores the individual integration point histories for forms 2 and 15 in element order. `state.solid_state` stores volume-averaged stresses for those cells. Structural checkpoints include all these histories and the rigid states. The v3 loader accepts compatible version 1 and 2 files.
+`solid_materials` holds material configurations. `solid_material_id[e]` selects the configuration, and `model.cfg` supplies global integration controls. Models with an empty table continue to use `cfg` for material properties. The reader groups cells by form and material, preserves the external EIDs in `solid_ids`, and reorders inline initial histories with the cells. `state.solid_ip_state` stores the individual integration point histories for forms 2 and 15 in element order. `state.solid_state` stores volume-averaged stresses for those cells. Structural checkpoints include all these histories and the rigid states. The v4 loader accepts compatible version 1, 2 and 3 files.
 
 The signed accelerations in `load_body_x`, `load_body_y` and `load_body_z` include the negative sign of the deck's base acceleration. For `*LOAD_BODY_PARTS`, only the selected parts' physical mass participates, even at shared nodes. In the C++ API, assign the part IDs to `part_sets[psid]` and set `load_body_psid`. Each `SectionPlane{point,normal,psid}` in `section_planes` uses a normalized reference normal. The deck supplies a point and a second point on that normal. A zero PSID selects all elements. Samples contain the legacy `section_y` cuts first, then the general planes.
 
@@ -143,7 +198,7 @@ void run_deck(const std::string& path) {
 }
 ```
 
-The [VTK writer](src/io/vtk_writer.hpp) exports the deformable grid in legacy ASCII format. Points already include the reference translation and physical displacement. Applying a second warp by the displacement vector would double the displacement. Mixed solids precede beam lines. Dead cells retain their connectivity with `alive=0` and zero pressure and von Mises stress. The damage scalar stores K&C delta, active CSCM damage, J2 equivalent plastic strain or the maximum beam fiber plastic strain. The bar overload takes a mesh, configuration and checkpoint.
+The [VTK writer](src/io/vtk_writer.hpp) exports the deformable grid in legacy ASCII format. Points already include the reference translation and physical displacement. Applying a second warp by the displacement vector would double the displacement. Mixed solids precede lines and shell faces. Dead cells retain their connectivity with `alive=0` and zero pressure and von Mises stress. The damage scalar stores K&C delta, active CSCM damage, J2 equivalent plastic strain or the maximum beam or shell point plastic strain. The bar overload takes a mesh, configuration and checkpoint.
 
 The CSV and JSON mid-section values use the middle entry of the section list (upper middle for even counts). Without section planes they are zero. The terminal table uses mm and kN, and machine-readable files use SI units. Loop timing excludes setup and final state export. Elapsed wall time includes parsing, checkpoint I/O and VTK output through the start of reporting.
 

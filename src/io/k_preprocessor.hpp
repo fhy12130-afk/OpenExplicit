@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -31,6 +32,7 @@ struct DeckKeyword {
 
 struct DeckCheckReport {
     std::size_t raw_node_count = 0, raw_solid_count = 0, raw_beam_count = 0;
+    std::size_t raw_shell_count = 0, raw_discrete_count = 0, raw_mass_count = 0;
     std::size_t raw_element_count = 0, part_count = 0, curve_count = 0;
     std::map<std::string,std::size_t> supported, compat_ignored;
     std::vector<DeckKeyword> keywords, unsupported_blockers;
@@ -84,6 +86,12 @@ struct Keyword {
             "*PARAMETER","*PARAMETER_EXPRESSION","*DELETE_PART","*DELETE_ELEMENT_SOLID",
             "*DELETE_ELEMENT_BEAM","*NODE","*ELEMENT_SOLID","*ELEMENT_SOLID_TET4",
             "*ELEMENT_BEAM","*PART","*SECTION_SOLID","*SECTION_BEAM","*HOURGLASS",
+            "*ELEMENT_SHELL","*ELEMENT_SHELL_THICKNESS","*SECTION_SHELL","*CONTROL_SHELL",
+            "*INTEGRATION_BEAM","*ELEMENT_DISCRETE","*SECTION_DISCRETE",
+            "*ELEMENT_MASS","*ELEMENT_MASS_NODE_SET","*MAT_CABLE_DISCRETE_BEAM","*MAT_071",
+            "*MAT_SPRING_ELASTIC","*MAT_S01","*MAT_DAMPER_VISCOUS","*MAT_S02",
+            "*MAT_SPRING_NONLINEAR_ELASTIC","*MAT_S04","*MAT_DAMPER_NONLINEAR_VISCOUS",
+            "*MAT_S05","*MAT_SPRING_INELASTIC","*MAT_S08",
             "*MAT_ELASTIC","*MAT_001","*MAT_PLASTIC_KINEMATIC","*MAT_003",
             "*MAT_024","*MAT_PIECEWISE_LINEAR_PLASTICITY","*MAT_159","*MAT_CSCM",
             "*MAT_159_CONCRETE","*MAT_CSCM_CONCRETE","*SET_SEGMENT","*SET_SEGMENT_LIST",

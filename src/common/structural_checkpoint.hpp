@@ -12,7 +12,7 @@ namespace structural_detail {
 // Hash inputs that determine the evolution. Targets, probes, assembly mode
 // and cold-start files may change. Never hash vector internals or bool padding.
 template<class T>
-std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false) {
+std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool old_beams=false) {
     checkpoint_detail::Hash h;
     auto add = [&](auto x) { h.add(&x,sizeof(x)); };
     auto field = [&](const auto& a) { add(std::uint64_t(a.size())); h.add(a); };
@@ -23,14 +23,45 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false) {
     field(m.beam_x); field(m.beam_bc); field(m.solid_bc);
     field(m.beam_load); field(m.beam_torque);
     if (!m.beam_tables.empty()) { add('T'); field(m.beam_tables); }
-    for (const auto& b : m.beams) {
-        add(b.a); add(b.b); add(b.orient);
-        const auto& p = b.mat;
+    auto material = [&](const auto& p, T diameter) {
         add(p.E); add(p.nu); add(p.rho); add(p.sigy);
-        add(p.etan); add(p.beta); add(p.fs_fail); add(p.D);
+        add(p.etan); add(p.beta); add(p.fs_fail); add(diameter);
         if (p.dynamic.tabulated() || p.dynamic.rate_sensitive()) {
             add('Y'); add(p.dynamic.src); add(p.dynamic.srp);
             add(p.dynamic.hardening); add(p.dynamic.rate);
+        }
+    };
+    for (const auto& b : m.beams) {
+        add(b.a); add(b.b); add(b.orient);
+        const auto& p=b.mat;
+        material(p,p.D);
+        if (!old_beams) {
+            add(p.elform); add(p.cst); add(p.inner); add(p.b); add(p.h); add(p.shrf);
+            add(p.A); add(p.Iss); add(p.Itt); add(p.J); add(p.volume);
+            add(p.f0); add(p.tmax); add(p.tramp); add(p.lread); add(p.cable);
+            add(p.nfiber);
+            for (const auto& r : p.fibers) add(r);
+        }
+    }
+    if (!m.shared_nodes.empty()) { add('U'); field(m.shared_nodes); }
+    if (!m.point_masses.empty()) {
+        add('P'); add(std::uint64_t(m.point_masses.size()));
+        for (const auto& p : m.point_masses) { add(p.node); add(p.mass); add(p.pid); }
+    }
+    if (!m.shells.empty()) {
+        add('H'); add(std::uint64_t(m.shells.size()));
+        if (m.load_body_psid) field(m.shell_part_id);
+        for (const auto& e : m.shells) {
+            for (int n : e.node) add(n);
+            add(e.count); add(e.nip); add(e.h); add(e.shrf); add(e.qh); add(e.ihq); add(e.lobatto);
+            material(e.mat,T(0));
+        }
+    }
+    if (!m.discrete.empty()) {
+        add('D'); add(std::uint64_t(m.discrete.size()));
+        for (const auto& e : m.discrete) {
+            add(e.a); add(e.b); add(e.dro); add(e.kind); add(e.scale); add(e.pf);
+            add(e.offset); add(e.k); add(e.curve); add(e.rate_scale); add(e.ctf);
         }
     }
     const std::vector<PrescribedMotion>* const motion_sets[] = {&m.beam_motion,&m.solid_motion};
@@ -87,17 +118,24 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false) {
         add(p.free_rz); add(p.sofscl); add(p.mu); add(p.vdc); add(p.nx); add(p.nz);
         field(m.plate_uy); field(m.plate_vy);
     }
-    // Tag optional histories separately. With none present the v1 input
-    // hash stays unchanged, including for legacy file-based imports.
+    // Tag optional histories separately. Older readers used shorter
+    // histories for both solids (v1-v2) and beams (v1-v3).
     static_assert(sizeof(State<T>) == 32*sizeof(T)+3*sizeof(double)+sizeof(CSCMState<T>), "Padded solid history");
-    static_assert(sizeof(BeamState<T>) == 56*sizeof(T), "Padded beam history");
+    static_assert(offsetof(BeamState<T>,reference)==56*sizeof(T), "Changed legacy beam layout");
+    static_assert(sizeof(BeamState<T>)==253*sizeof(T), "Padded beam history");
+    static_assert(sizeof(ShellState<T>)==128*sizeof(T), "Padded shell history");
+    static_assert(sizeof(DiscreteState<T>)==5*sizeof(T), "Padded connector history");
     if (!m.initial_solid_data.empty()) {
         add('S'); add(std::uint64_t(m.initial_solid_data.size()));
         for (const auto& s : m.initial_solid_data)
             h.add(&s,legacy ? offsetof(State<T>,cscm) : sizeof(s));
     }
     if (!m.initial_solid_alive.empty()) { add('A'); field(m.initial_solid_alive); }
-    if (!m.initial_beam_data.empty()) { add('B'); field(m.initial_beam_data); }
+    if (!m.initial_beam_data.empty()) {
+        add('B'); add(std::uint64_t(m.initial_beam_data.size()));
+        for (const auto& b : m.initial_beam_data)
+            h.add(&b,old_beams ? offsetof(BeamState<T>,reference) : sizeof(b));
+    }
     return h.value;
 }
 
@@ -125,6 +163,8 @@ void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
     s.beam_force.resize(nb); s.beam_moment.resize(nb);
     s.solid_ip_state.resize(ip_count(m.solid)); s.rigid_bodies.resize(m.rigid_bodies.size());
     s.solid_state.resize(es); s.solid_alive.resize(es,1); s.solid_scale.resize(es,1);
+    s.shell_state.resize(m.shells.size()); s.shell_alive.resize(m.shells.size(),1);
+    s.shell_scale.resize(m.shells.size(),1); s.discrete_state.resize(m.discrete.size());
     s.beam_state.resize(eb); s.beam_alive.resize(eb,1); s.beam_scale.resize(eb,1);
 }
 
@@ -144,6 +184,8 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
         s.beam_u.size()!=nb || s.beam_v.size()!=nb || s.beam_omega.size()!=nb ||
         s.beam_force.size()!=nb || s.beam_moment.size()!=nb || s.solid_state.size()!=es ||
         s.solid_alive.size()!=es || s.solid_scale.size()!=es || s.beam_state.size()!=eb ||
+        s.shell_state.size()!=m.shells.size() || s.shell_scale.size()!=m.shells.size() ||
+        s.shell_alive.size()!=m.shells.size() || s.discrete_state.size()!=m.discrete.size() ||
         s.beam_alive.size()!=eb || s.beam_scale.size()!=eb || s.contact.friction.size()!=friction)
         throw std::runtime_error("Structural restart model or state size mismatch");
     const auto nrev = m.contact ? (1ULL+m.plate.nx)*(1ULL+m.plate.nz) : 0;
@@ -155,10 +197,10 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
           c.time > 0 && c.dt > 0 && c.stable_dt > 0 && c.kick > 0 &&
           std::isfinite(c.time) && std::isfinite(c.dt) && std::isfinite(c.stable_dt)))
         throw std::runtime_error("Invalid structural restart clock");
-    const std::vector<unsigned char>* const flag_sets[] = {&s.solid_alive,&s.beam_alive};
+    const std::vector<unsigned char>* const flag_sets[] = {&s.solid_alive,&s.beam_alive,&s.shell_alive};
     for (const auto* flags : flag_sets)
         for (auto a : *flags) if (a > 1) throw std::runtime_error("Invalid deletion flag");
-    const std::vector<double>* const scale_sets[] = {&s.solid_scale,&s.beam_scale};
+    const std::vector<double>* const scale_sets[] = {&s.solid_scale,&s.beam_scale,&s.shell_scale};
     for (const auto* scales : scale_sets)
         for (double a : *scales)
             if (!(a >= 1 && std::isfinite(a))) throw std::runtime_error("Invalid mass ratio");
@@ -167,7 +209,7 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
 // Native, little-endian POD records. Length prefixes are checked against
 // model-derived extents before reading any field, never used for allocation.
 template<class S, class IO>
-void payload(S& s, IO io, int version=3) {
+void payload(S& s, IO io, int version=4) {
     auto field = [&](auto& v) {
         using U = typename std::decay_t<decltype(v)>::value_type;
         static_assert(std::is_trivially_copyable<U>::value,"Checkpoint field must be POD");
@@ -176,26 +218,31 @@ void payload(S& s, IO io, int version=3) {
         if (size != v.size()*sizeof(U)) throw std::runtime_error("Invalid checkpoint field size");
         if (size) io(v.data(),size);
     };
-    auto solids = [&](auto& v) {
-        if (version==3) { field(v); return; }
-        // v1/v2 records ended after the K&C state. The appended fields
-        // remain value-initialized when reading those older records.
-        using U=typename std::decay_t<decltype(v)>::value_type;
-        constexpr auto prefix=offsetof(U,cscm);
+    // Older records have a shorter stride, so read the common prefix of
+    // each record separately. The new tail is value-initialized by resize.
+    auto history = [&](auto& v, int current, std::size_t prefix) {
+        if (version>=current) { field(v); return; }
         std::uint64_t size=v.size()*prefix;
         io(&size,sizeof(size));
         if (size!=v.size()*prefix) throw std::runtime_error("Invalid legacy history size");
         for (auto& a : v) io(&a,prefix);
     };
+    using Solid=typename std::decay_t<decltype(s.solid_state)>::value_type;
+    using Beam=typename std::decay_t<decltype(s.beam_state)>::value_type;
     io(&s.step,sizeof(s.step));
     field(s.solid_u); field(s.solid_v); field(s.solid_force); field(s.contact_force);
     field(s.beam_u); field(s.beam_v); field(s.beam_omega); field(s.beam_force); field(s.beam_moment);
-    solids(s.solid_state); field(s.beam_state); field(s.solid_alive); field(s.beam_alive);
+    history(s.solid_state,3,offsetof(Solid,cscm));
+    history(s.beam_state,4,offsetof(Beam,reference));
+    field(s.solid_alive); field(s.beam_alive);
     field(s.solid_scale); field(s.beam_scale);
     io(&s.contact.plate,sizeof(s.contact.plate)); field(s.contact.friction);
     field(s.contact.reverse_host);
-    if (version>=2) { solids(s.solid_ip_state); field(s.rigid_bodies); }
-    if (version==3) field(s.blast_pulses);
+    if (version>=2) { history(s.solid_ip_state,3,offsetof(Solid,cscm)); field(s.rigid_bodies); }
+    if (version>=3) field(s.blast_pulses);
+    if (version>=4) {
+        field(s.shell_state); field(s.shell_alive); field(s.shell_scale); field(s.discrete_state);
+    }
 }
 
 } // namespace structural_detail
@@ -208,8 +255,8 @@ void save_structural_checkpoint(const std::string& path, const StructuralState<T
         h.add(p,bytes);
         out.write(static_cast<const char*>(p),std::streamsize(bytes));
     };
-    const std::uint64_t header[] = {3,sizeof(T),state.setup_hash};
-    write("FHYSTR03",8); write(header,sizeof(header));
+    const std::uint64_t header[] = {4,sizeof(T),state.setup_hash};
+    write("FHYSTR04",8); write(header,sizeof(header));
     structural_detail::payload(state,write);
     out.write(reinterpret_cast<const char*>(&h.value),sizeof(h.value));
     out.close();
@@ -228,10 +275,10 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
     char magic[8];
     std::uint64_t header[3];
     read(magic,8); read(header,sizeof(header));
-    if (header[0]<1 || header[0]>3 || std::memcmp(magic,"FHYSTR0",7) ||
+    if (header[0]<1 || header[0]>4 || std::memcmp(magic,"FHYSTR0",7) ||
         magic[7]!='0'+int(header[0]) || header[1]!=sizeof(T) ||
         (header[0]==1 && (structural_detail::ip_count(m.solid) || !m.rigid_bodies.empty())) ||
-        header[2]!=structural_detail::fingerprint(m,header[0]<3))
+        header[2]!=structural_detail::fingerprint(m,header[0]<3,header[0]<4))
         throw std::runtime_error("Incompatible structural checkpoint");
     StructuralState<T> s;
     s.setup_hash=structural_detail::fingerprint(m);
@@ -240,6 +287,12 @@ StructuralState<T> load_structural_checkpoint(const std::string& path, const Str
         make_contact(m.solid,m.plate,m.has_concrete()).init(s.contact);
     const auto count = s.contact.friction.size();
     structural_detail::payload(s,read,int(header[0]));
+    if (header[0]<4) {
+        for (const auto& b : m.beams) {
+            if (b.mat.elform!=1 || b.mat.cst!=1 || b.mat.inner!=0 || b.mat.nfiber)
+                throw std::runtime_error("Incompatible legacy beam section");
+        }
+    }
     std::uint64_t footer;
     if (!in.read(reinterpret_cast<char*>(&footer),sizeof(footer)) || footer!=h.value ||
         in.peek()!=std::char_traits<char>::eof() || in.bad())

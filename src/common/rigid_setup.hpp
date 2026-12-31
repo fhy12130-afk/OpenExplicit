@@ -5,6 +5,7 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -38,6 +39,17 @@ struct RigidWorkspace {
                              *beam_gyration2(beam.mat);
             rotary[beam.a] += r;
             rotary[beam.b] += r;
+        }
+        for (std::size_t e=0; e<m.shells.size(); ++e) {
+            const auto& h=m.shells[e];
+            const auto& history=s.shell_state[e];
+            const double r=double(h.mat.rho)*h.h*history.area*shell_gyration2(h,history)/h.count;
+            for (int a=0; a<h.count; ++a) rotary[h.node[a]]+=r;
+        }
+        std::vector<int> shared;
+        if (!m.shared_nodes.empty()) {
+            shared.assign(ns,-1);
+            for (const auto pair : m.shared_nodes) shared[pair.solid]=pair.beam;
         }
         const auto finite = [](V a) {
             return std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z);
@@ -74,7 +86,10 @@ struct RigidWorkspace {
                 add(pos,mass,gravity.empty() ? mass : gravity[n]);
                 members.push_back({id,pos});
             };
-            for (int n : body.solid_nodes) attach(n,false);
+            for (int n : body.solid_nodes) {
+                if (!shared.empty() && shared.at(n)>=0) attach(shared[n],true);
+                else attach(n,false);
+            }
             for (int n : body.beam_nodes) attach(n,true);
             b.end = int(members.size());
             if (!(b.mass>0 && std::isfinite(b.mass) && std::isfinite(b.grav_mass)))

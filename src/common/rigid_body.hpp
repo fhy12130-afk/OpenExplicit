@@ -311,8 +311,10 @@ struct RigidView {
                 df=df+load.force;
                 torque=torque+load.torque;
             }
-            if (bar) torque = torque + (v.torque ? fp64(v.torque[n]) : V{}) - fp64(v.moment[n]);
-            else if (v.external) df = df+fp64(v.external[n]);
+            if (bar) {
+                torque = torque + (v.torque ? fp64(v.torque[n]) : V{}) - fp64(v.moment[n]);
+                if (v.to_solid) df=df+fp64(v.extra_load(n));
+            } else if (v.external) df = df+fp64(v.external[n]);
             f = f + df;
             torque = torque + cross(rotate(s.q,a.r),df);
         }

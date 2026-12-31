@@ -1,6 +1,8 @@
 #pragma once
 
 #include "j2.hpp"
+#include <cfloat>
+#include <cstdint>
 #include <cmath>
 #include <algorithm>
 #include <cctype>
@@ -12,29 +14,138 @@
 
 namespace fhy {
 
-// CST=1, QR=2. Local x follows the chord. orient points towards local y.
+// Local x follows the chord; orient points towards local y (s). Default
+// section is the M3 circular rebar. Custom quadrature stores physical
+// {area, y, z} in the section frame, including any flange/web offsets.
 template<class T>
 struct BeamMaterial {
     T E = T(160e9), nu = T(.3), rho = T(7800), sigy = T(410e6), etan = T(1.5e9);
     T beta = T(.5), fs_fail = T(.14), D = T(.016);
     DynamicStrength dynamic{};
 
-    FHY_HD T area() const { return T(.78539816339744830962)*D*D; }
+    int elform=1, cst=1;
+    T inner{}, b{}, h{}, shrf=T(1), A{}, Iss{}, Itt{}, J{};
+    T volume{}, f0{}, tmax{}, tramp{}, lread{};
+    structural_detail::Curve cable{};
+    int nfiber{};
+    Vec<T> fibers[32]{};
+
+    FHY_HD bool axial() const { return elform==3 || elform==6; }
+    FHY_HD int fiber_count() const { return axial() ? 1 : (nfiber ? nfiber : 4); }
+    FHY_HD T area() const {
+        if (elform!=1 || nfiber) return A;
+        if (cst==0) return b*h;
+        return T(.78539816339744830962)*(D-inner)*(D+inner);
+    }
+    FHY_HD T torsion() const {
+        if (J>0) return J;
+        if (nfiber) {
+            T polar{};
+            for (int i=0;i<nfiber;++i) {
+                const auto r=fibers[i];
+                polar+=r.x*(r.y*r.y+r.z*r.z);
+            }
+            return polar;
+        }
+        if (cst==1) return area()*(D*D+inner*inner)/T(8);
+        // Saint-Venant series for a solid rectangle. For aspect >= 1,
+        // the odd terms n >= 5 differ from 1/n^5 by < 1e-10 in sum.
+        const double wide=b>h ? b : h, thin=b>h ? h : b;
+        const double u=1.57079632679489662*wide/thin;
+        const double series=tanh(u)+(tanh(3*u)-1)/243.+.00452376279513962;
+        return T(wide*thin*thin*thin/3*(1-.6274106194662509*thin/wide*series));
+    }
     FHY_HD T shear() const { return E/(T(2)*(T(1)+nu)); }
     FHY_HD T hardening() const { return E*(etan/(E-etan)); }
     FHY_HD bool failed(T epsp) const { return fs_fail > 0 && epsp >= fs_fail; }
 
+    void validate_tables(std::size_t n) const {
+        dynamic.validate(n);
+        if (cable.begin<0 || cable.end<cable.begin || std::size_t(cable.end)>n)
+            throw std::invalid_argument("Invalid cable curve interval");
+    }
+
     void validate() const {
-        const T vals[] = {E,nu,rho,sigy,etan,beta,fs_fail,D};
+        const T vals[] = {E,nu,rho,sigy,etan,beta,fs_fail,D,inner,b,h,shrf,A,Iss,Itt,J,
+                          volume,f0,tmax,tramp,lread};
         for (T v : vals)
             if (!std::isfinite(v)) throw std::invalid_argument("Nonfinite beam material");
+        if (!(rho>0 && area()>0 && std::isfinite(area()) && nfiber>=0 && nfiber<=32))
+            throw std::invalid_argument("Invalid beam area, density or integration count");
+        if (elform==6) {
+            if (!(volume>=0 && f0>=0 && nfiber==0 && (E>0 || cable.end>cable.begin)))
+                throw std::invalid_argument("Invalid cable volume, prestress or stiffness");
+            return;
+        }
+        if (nfiber) {
+            double total=0, polar=0;
+            for (int i=0;i<nfiber;++i) {
+                const auto r=fibers[i];
+                if (!(r.x>0 && std::isfinite(r.y) && std::isfinite(r.z)))
+                    throw std::invalid_argument("Invalid section fiber");
+                total+=r.x;
+                polar+=r.x*(r.y*r.y+r.z*r.z);
+            }
+            if (!(elform==1 && J>=0 && polar>0 && std::abs(total-A)<=1.e-5*A))
+                throw std::invalid_argument("Inconsistent beam integration area or inertia");
+        } else if (elform==1) {
+            if (!((cst==1 && D>inner && inner>=0) || (cst==0 && b>0 && h>0)))
+                throw std::invalid_argument("Invalid circular or rectangular section");
+        } else if (elform!=3 && !(elform==2 && Iss>0 && Itt>0 && J>0))
+            throw std::invalid_argument("Invalid beam formulation or section inertia");
         if (!(E > 0 && nu > -1 && nu < T(.5) && rho > 0 && sigy > 0 && etan >= 0 &&
-              etan < E && beta >= 0 && beta <= 1 && fs_fail >= 0 && D > 0 && area() > 0 &&
+              etan < E && beta >= 0 && beta <= 1 && fs_fail >= 0 && shrf>0 &&
               std::isfinite(dynamic.src) && std::isfinite(dynamic.srp) &&
               std::isfinite(area()) && std::isfinite(shear()) && std::isfinite(hardening())))
-            throw std::invalid_argument("Invalid beam material or diameter");
+            throw std::invalid_argument("Invalid beam material");
     }
 };
+
+// Generate an equivalent user-defined section. x and w describe one
+// normalized dimension of the tensor-product rule over [-1,1].
+template<class T>
+void rectangular_fibers(BeamMaterial<T>& m,int n,const double* x,const double* w) {
+    if (m.elform!=1 || m.cst!=0 || n<2 || n>4 || !(m.b>0 && m.h>0))
+        throw std::invalid_argument("Invalid rectangular beam quadrature");
+    m.A=m.b*m.h;
+    m.nfiber=0;
+    m.J=0;
+    m.J=m.torsion();
+    for (int i=0;i<n;++i) {
+        for (int j=0;j<n;++j) {
+            m.fibers[m.nfiber++]={T(.25*m.A*w[i]*w[j]),T(.5*m.b*x[i]),T(.5*m.h*x[j])};
+        }
+    }
+}
+
+// Split at both centroidal axes before applying 2 x 2 Gauss quadrature.
+// This integrates |y| and |z| exactly, including the fully yielded section.
+template<class T>
+void set_rectangular_composite(BeamMaterial<T>& m) {
+    const double a=.5+.5/std::sqrt(3.), b=1-a;
+    const double x[]={-a,-b,b,a}, w[]={.5,.5,.5,.5};
+    rectangular_fibers(m,4,x,w);
+}
+
+template<class T>
+void set_rectangular_quadrature(BeamMaterial<T>& m,int qr) {
+    if (qr==0) {
+        set_rectangular_composite(m);
+    } else if (qr==2) {
+        m.nfiber=0; // compact 2 x 2 Gauss rule
+        m.J=0;
+    } else if (qr==3 || qr==4) {
+        const double a=qr==3 ? std::sqrt(.6) : 1., b=qr==3 ? 5./9 : 1./3;
+        const double x[]={-a,0,a}, w[]={b,2-2*b,b};
+        rectangular_fibers(m,3,x,w);
+    } else if (qr==5) {
+        const double x[]={-.86113631159405258,-.33998104358485626,
+                           .33998104358485626,.86113631159405258};
+        const double w[]={.34785484513745386,.65214515486254614,
+                          .65214515486254614,.34785484513745386};
+        rectangular_fibers(m,4,x,w);
+    } else throw std::invalid_argument("Unsupported rectangular beam integration rule");
+}
 
 template<class T>
 struct BeamElement {
@@ -61,6 +172,12 @@ struct BeamState {
     BeamFiber<T> fiber[4]{};
     BeamFrame<T> frame{}, end[2]{};
     T length{};
+    // Keep the original four-fiber record as the v1-v3 restart prefix.
+    T reference{};
+    BeamFiber<T> extra[28]{};
+
+    FHY_HD BeamFiber<T>& point(int i) { return i<4 ? fiber[i] : extra[i-4]; }
+    FHY_HD const BeamFiber<T>& point(int i) const { return i<4 ? fiber[i] : extra[i-4]; }
 };
 
 template<class T>
@@ -70,8 +187,24 @@ struct BeamForces {
 
 template<class T>
 FHY_HD inline Vec<T> beam_fiber_offset(const BeamMaterial<T>& m, int k) {
-    const T d = m.D/T(4);
-    return {0,k & 2 ? d : -d,k & 1 ? d : -d};
+    if (m.nfiber) return {0,m.fibers[k].y,m.fibers[k].z};
+    if (m.axial()) return {};
+    T y,z;
+    if (m.elform==2) {
+        y=root(m.Itt/m.A); z=root(m.Iss/m.A);
+    } else if (m.cst==0) {
+        const T gauss=T(.28867513459481288); // 2 x 2 Gauss-Legendre
+        y=m.b*gauss; z=m.h*gauss;
+    } else {
+        y=z=(m.inner>0 ? root(m.D*m.D+m.inner*m.inner) : m.D)/T(4);
+    }
+    return {0,k & 2 ? y : -y,k & 1 ? z : -z};
+}
+
+template<class T>
+FHY_HD inline T beam_mass(const BeamElement<T>& beam,T length) {
+    const auto& m=beam.mat;
+    return m.elform==6 && m.volume>0 ? m.rho*m.volume : m.rho*m.area()*length;
 }
 
 // Exact backward-Euler plane-stress return. d has engineering shears. The
@@ -147,18 +280,50 @@ FHY_HD inline void beam_return(BeamFiber<T>& f, Vec<T> d, const BeamMaterial<T>&
                trial - Vec<T>{m.E*ax,T(3)*G*sy,T(3)*G*sz};
 }
 
-// Isotropic lumped rotary inertia, using the bending radius of gyration.
+// Isotropic lumped rotary inertia uses the larger principal bending
+// radius. Axial links contribute no rotary mass, even on a frame node.
 template<class T>
-FHY_HD inline T beam_gyration2(const BeamMaterial<T>& m) { return m.D*m.D/T(16); }
+FHY_HD inline T beam_gyration2(const BeamMaterial<T>& m) {
+    if (m.axial()) return 0;
+    if (m.nfiber) {
+        T yy{},zz{},yz{};
+        for (int i=0;i<m.nfiber;++i) {
+            const auto r=m.fibers[i];
+            yy+=r.x*r.y*r.y; zz+=r.x*r.z*r.z; yz+=r.x*r.y*r.z;
+        }
+        const T twice=yy+zz+root((yy-zz)*(yy-zz)+T(4)*yz*yz);
+        return (twice>m.J ? twice : m.J)/(T(2)*m.A);
+    }
+    if (m.elform==2) {
+        const T major=m.Iss>m.Itt ? m.Iss : m.Itt;
+        return (major>m.J/T(2) ? major : m.J/T(2))/m.A;
+    }
+    if (m.cst==0) return (m.b>m.h ? m.b*m.b : m.h*m.h)/T(12);
+    return (m.D*m.D+m.inner*m.inner)/T(16);
+}
+
+FHY_HD inline double peak_slope(structural_detail::Curve f,const TimePoint* p) {
+    if (f.begin==f.end) return 0;
+    double slope=0;
+    for (int i=f.begin+1;i<f.end;++i)
+        slope=fmax(slope,fabs((p[i].value-p[i-1].value)/(p[i].time-p[i-1].time)));
+    return slope;
+}
 
 template<class T>
-FHY_HD inline double beam_dt(const BeamMaterial<T>& m, T length) {
-    // 2/omega_max of the two-node lumped element. Bending and axial
-    // modes coincide, Jp/A = 2 I/A. The shear mode couples translation
-    // difference and mean rotation and bounds the step for long elements.
-    const double L = length, G = m.shear();
+FHY_HD inline double beam_dt(const BeamMaterial<T>& m, T length, const TimePoint* points=nullptr) {
+    // 2/omega_max of the two-node lumped element. The chosen rotary
+    // inertia bounds bending by E and torsion by 2G. The shear mode
+    // couples translation difference and mean rotation in long elements.
+    const double L = length;
+    if (m.axial()) {
+        const double E=points && m.cable.end>m.cable.begin ? peak_slope(m.cable,points) : double(m.E);
+        const double mass=m.elform==6 && m.volume>0 ? m.volume : L*m.A;
+        return E>0 ? sqrt(mass*m.rho*L/(m.A*E)) : DBL_MAX;
+    }
+    const double G = m.shear();
     const double longitudinal = m.E > 2*G ? m.E : 2*G;
-    const double transverse = G*(1 + L*L/(4*double(beam_gyration2(m))));
+    const double transverse = m.shrf*G*(1 + L*L/(4*double(beam_gyration2(m))));
     return L*root(double(m.rho)/(longitudinal > transverse ? longitudinal : transverse));
 }
 
@@ -230,6 +395,13 @@ BeamState<T> make_beam_state(const BeamElement<T>& beam, Vec<T> chord) {
     s.length = root(dot(chord,chord));
     if (!(s.length > 0 && std::isfinite(s.length)))
         throw std::invalid_argument("Invalid reference beam chord");
+    if (beam.mat.axial()) {
+        s.reference=s.length;
+        return s;
+    }
+    const T radius2=beam_gyration2(beam.mat);
+    if (!(radius2>0 && std::isfinite(radius2)))
+        throw std::invalid_argument("Invalid beam rotary inertia");
     const auto x = beam_detail::unit(chord);
     auto y = beam.orient;
     if (dot(y,y) == 0)
@@ -241,17 +413,56 @@ BeamState<T> make_beam_state(const BeamElement<T>& beam, Vec<T> chord) {
     return s;
 }
 
-// One axial station, four circular section fibers. At zero dt only
+// Axial strain is engineering strain relative to the original chord.
+// No end directors or rotational degrees of freedom enter either law.
+template<class T>
+FHY_HD inline double advance_axial(const BeamElement<T>& beam,Vec<T> chord,T L,double dt,
+                                   BeamState<T>& s,unsigned char& alive,BeamForces<T>& out,
+                                   const TimePoint* points,double time) {
+    const auto& m=beam.mat;
+    auto& f=s.fiber[0];
+    if (!(s.reference>0)) return 0;
+    T tension;
+    if (m.elform==6) {
+        const T ramp=m.tramp>0 && time<m.tramp ? T(time/m.tramp) : T(1);
+        const T strain=(L-s.reference)/s.reference;
+        const T stress=m.cable.begin==m.cable.end ? m.E*strain : T(m.cable.value(points,strain));
+        tension=ramp*m.f0+m.A*stress;
+        if (tension<0) tension=0;
+        f.stress.x=tension/m.A;
+    } else {
+        if (dt>0) beam_return(f,{(L-s.length)/s.reference,0,0},m,dt,points);
+        if (m.failed(f.epsp)) {
+            alive=0;
+            f.stress={};
+            return DBL_MAX;
+        }
+        tension=m.A*f.stress.x;
+    }
+    s.length=L;
+    const double axial_dt=beam_dt(m,s.reference,points);
+    // A slack cable has no direction when both ends coincide. It can
+    // separate and carry tension again without resetting the rest length.
+    if (L==0) return tension==0 ? axial_dt : 0;
+    out.force[1]=chord*(tension/L);
+    out.force[0]=out.force[1]*T(-1);
+    // Geometric stiffness F/L bounds the transverse wave under prestress.
+    return tension>0 ? fmin(axial_dt,sqrt(double(beam_mass(beam,s.reference))*L/tension)) : axial_dt;
+}
+
+// One axial station, section-integrated fibers. At zero dt only
 // reconstruct the resistances, e.g. on entry from an ASCII dynain file.
 template<class T>
 FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
                                   Vec<T> wa, Vec<T> wb, double dt,
                                   BeamState<T>& s, unsigned char& alive, BeamForces<T>& out,
-                                  const TimePoint* points=nullptr) {
+                                  const TimePoint* points=nullptr,double time=0) {
     out = {};
     if (!alive) return DBL_MAX;
     const T L = root(dot(chord,chord));
-    if (!(L > 0 && L <= std::numeric_limits<T>::max() && s.length > 0)) return 0;
+    const auto& m=beam.mat;
+    if (!(L<=std::numeric_limits<T>::max()) || (m.elform!=6 && !(L>0 && s.length>0))) return 0;
+    if (m.axial()) return advance_axial(beam,chord,L,dt,s,alive,out,points,time);
     Vec<T> strain{}, curvature{};
     if (dt > 0) {
         const beam_detail::Spin<T> a(wa*T(dt)), b(wb*T(dt));
@@ -266,20 +477,37 @@ FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
         s.length = L;
         s.frame = next;
     }
-    const auto& m = beam.mat;
+    // Scale the generalized strains and their work-conjugate resultants
+    // symmetrically. This preserves pure axial and bending rigidity while
+    // representing corrected shear GA and Saint-Venant torsion GJ.
+    const T shear=root(m.shrf);
+    T twist=T(1);
+    if (m.elform==2 || (m.nfiber && m.J>0) || (!m.nfiber && m.cst==0)) {
+        T polar=0;
+        for (int k=0;k<m.fiber_count();++k) {
+            const auto r=beam_fiber_offset(m,k);
+            polar+=dot(r,r)*(m.nfiber ? m.fibers[k].x : m.area()*T(.25));
+        }
+        twist=root(m.torsion()/polar);
+    }
+    strain.y*=shear; strain.z*=shear;
+    curvature.x*=twist;
     Vec<T> force{}, moment{};
     int count = 0;
-    for (int k = 0; k < 4; ++k) {
-        auto& f = s.fiber[k];
+    for (int k = 0; k < m.fiber_count(); ++k) {
+        auto& f = s.point(k);
         const auto r = beam_fiber_offset(m,k);
         if (dt > 0) beam_return(f,strain+cross(curvature,r),m,dt,points);
         if (m.failed(f.epsp)) { f.stress = {}; continue; }
         ++count;
-        force = force + f.stress;
-        moment = moment + cross(r,f.stress);
+        const Vec<T> df=m.nfiber ? f.stress*m.fibers[k].x : f.stress;
+        force = force + df;
+        moment = moment + cross(r,df);
     }
     if (!count) { alive = 0; return DBL_MAX; }
-    const T weight = m.area()*T(.25);
+    force.y*=shear; force.z*=shear;
+    moment.x*=twist;
+    const T weight = m.nfiber ? T(1) : m.area()*T(.25);
     const auto F = s.frame.global(force)*weight, M = s.frame.global(moment)*weight;
     const auto couple = cross(F,chord)*T(.5);
     out = {{F*T(-1),F},{couple-M,couple+M}};
@@ -386,6 +614,8 @@ void apply_dynain_beam_state(std::vector<BeamState<T>>& state,
         throw std::invalid_argument("Mismatched beam EID table");
     std::unordered_map<int,int> pending;
     for (int i = 0; i < int(beams.size()); ++i) {
+        if (beams[i].mat.fiber_count()!=4)
+            throw std::invalid_argument("Initial beam stress import requires four fibers");
         const int id = element_ids.empty() ? i+1 : element_ids[i];
         if (id < 1 || !pending.emplace(id,i).second)
             throw std::invalid_argument("Invalid or duplicate beam EID");

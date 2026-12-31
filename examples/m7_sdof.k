@@ -1,0 +1,40 @@
+*KEYWORD
+*TITLE
+Free vibration of a 10 kg point mass with a parallel spring and damper
+$ SI units. Node 2 is listed first to make it the default CLI probe.
+*CONTROL_TIMESTEP
+5e-6
+*CONTROL_TERMINATION
+.025
+*NODE
+2,.1,0,0
+1,0,0,0
+*ELEMENT_DISCRETE
+1,1,1,2,0,0
+2,2,1,2
+*SECTION_DISCRETE
+1,0
+0,0
+*SECTION_DISCRETE
+2,0
+0,0
+*MAT_SPRING_ELASTIC
+1,1e6
+*MAT_DAMPER_VISCOUS
+2,400
+*ELEMENT_MASS
+       3       2  1.00000000E+01       0
+*PART
+Spring
+1,1,1
+*PART
+Damper
+2,2,2
+*SET_NODE_LIST
+1
+1
+*BOUNDARY_SPC_SET
+1,0,1,1,1,1,1,1
+*INITIAL_VELOCITY_NODE
+2,1,0,0
+*END

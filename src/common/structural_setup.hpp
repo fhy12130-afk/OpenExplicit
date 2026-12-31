@@ -5,6 +5,7 @@
 #include "rigid_setup.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <unordered_set>
 
 namespace fhy {
@@ -58,7 +59,10 @@ struct Workspace {
     Control clock;
     std::vector<Vec<T>> x, load, corner_force;
     std::vector<BeamForces<T>> end_force;
-    std::vector<int> bptr, bidx;
+    std::vector<int> bptr, bidx, shell_ptr, shell_idx, to_solid, to_beam;
+    std::vector<ShellForces<T>> shell_force;
+    std::vector<T> shell_part, point_mass;
+    double discrete_dt=DBL_MAX;
     std::vector<T> solid_part, beam_part, solid_phys, beam_phys, inertia;
     std::vector<double> stable;
     std::vector<TimePoint> curves;
@@ -95,19 +99,22 @@ struct Workspace {
         else for (const auto& c : m.solid_materials) material(c);
         const auto& mesh = m.solid;
         if (mesh.X0.size()+m.beam_x.size()>INT_MAX || mesh.nodes.size()>INT_MAX ||
-            m.beams.size()>INT_MAX/2 || m.section_y.size()+m.section_planes.size()>INT_MAX)
+            m.beams.size()+m.discrete.size()>INT_MAX/2 || m.shells.size()>INT_MAX/4 ||
+             m.section_y.size()+m.section_planes.size()>INT_MAX)
             throw std::length_error("Structural model exceeds CSR capacity");
         const int ns = mesh.node_count(), es = mesh.element_count();
         const int nb = int(m.beam_x.size()), eb = int(m.beams.size());
+        const int nh=int(m.shells.size()), nd=int(m.discrete.size());
         auto optional_size = [](const auto& v, int count) {
             return v.empty() || v.size()==std::size_t(count);
         };
         if (!optional_size(m.initial_solid_data,es) || !optional_size(m.initial_solid_alive,es) ||
             !optional_size(m.initial_beam_data,eb) || !optional_size(m.solid_part_id,es) ||
             !optional_size(m.solid_material_id,es) || !optional_size(m.solid_ids,es) ||
-            !optional_size(m.beam_part_id,eb))
+            !optional_size(m.beam_part_id,eb) || !optional_size(m.shell_part_id,nh) ||
+            !optional_size(m.discrete_part_id,nd))
             throw std::invalid_argument("Incorrect element history or part ID count");
-        if (materials.size()>1 && m.solid_material_id.empty())
+        if (es && materials.size()>1 && m.solid_material_id.empty())
             throw std::invalid_argument("Missing solid material IDs");
         for (int id : m.solid_material_id)
             if (id<0 || std::size_t(id)>=materials.size())
@@ -116,7 +123,8 @@ struct Workspace {
              (!m.initial_solid_data.empty() || !m.initial_solid_alive.empty())) ||
             (!m.initial_stress_beam.empty() && !m.initial_beam_data.empty()))
             throw std::invalid_argument("Conflicting file and in-memory initial histories");
-        if (!(es || eb || !m.rigid_bodies.empty()) || !(m.dt2ms<=0 && std::isfinite(m.dt2ms)) ||
+        if (!(es || eb || nh || nd || !m.point_masses.empty() || !m.rigid_bodies.empty()) ||
+            !(m.dt2ms<=0 && std::isfinite(m.dt2ms)) ||
             (m.cfg.assembly!=AssemblyMode::Gather && m.cfg.assembly!=AssemblyMode::Atomic) ||
             (m.contact_body>=0 && (!m.contact || std::size_t(m.contact_body)>=m.rigid_bodies.size())) ||
             (m.cbis && (!es || !eb)) || (m.contact && !es) ||
@@ -151,9 +159,10 @@ struct Workspace {
         } else {
             resize_state(s,m);
             s.setup_hash = fingerprint(m);
-            // A rigid-only model has no wave CFL. Supply a finite grid
-            // when the deck did not prescribe a time increment.
-            s.step.stable_dt = es || eb ? DBL_MAX : m.cfg.tend/(1000*m.cfg.tssfac);
+            // Rigid bodies, point masses and discrete-only models have no
+            // wave CFL. Discrete stiffness and damping may restrict this grid.
+            s.step.stable_dt = es || eb || nh ? DBL_MAX :
+                (m.cfg.tend>0 ? m.cfg.tend : 1.)/(1000*m.cfg.tssfac);
             if (!m.initial_solid_data.empty()) s.solid_state = m.initial_solid_data;
             if (!m.initial_solid_alive.empty()) {
                 for (auto flag : m.initial_solid_alive)
@@ -169,6 +178,7 @@ struct Workspace {
                 if (!(std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)))
                     throw std::invalid_argument("Nonfinite nodal field");
         };
+        check(m.beam_x,nb);
         check(m.beam_load,nb); check(m.beam_torque,nb);
         check(m.solid_v,ns); check(m.beam_v,nb); check(m.beam_omega,nb);
         if (!initial) {
@@ -202,6 +212,30 @@ struct Workspace {
             }
         }
         check(load,ns);
+        if (!m.shared_nodes.empty()) {
+            to_solid.assign(nb,-1); to_beam.assign(ns,-1);
+            for (const auto pair : m.shared_nodes) {
+                const int i=pair.solid, j=pair.beam;
+                if (i<0 || i>=ns || j<0 || j>=nb || to_solid[j]>=0 || to_beam[i]>=0 ||
+                    x[i].x!=m.beam_x[j].x || x[i].y!=m.beam_x[j].y || x[i].z!=m.beam_x[j].z)
+                    throw std::invalid_argument("Invalid shared node");
+                to_solid[j]=i; to_beam[i]=j;
+                auto& a=sbc[i];
+                auto& b=bbc[j];
+                for (int k=0; k<3; ++k) {
+                    const auto bit=static_cast<unsigned char>(1<<k);
+                    if (a.curve[k].begin!=a.curve[k].end && b.curve[k].begin==b.curve[k].end) {
+                        b.curve[k]=a.curve[k];
+                        b.velocity|=a.velocity&bit;
+                    }
+                    a.curve[k]=b.curve[k];
+                }
+                b.mask|=a.mask;
+                a.mask=b.mask&7;
+                a.velocity=b.velocity&7;
+                if (!initial && m.beam_v.empty()) s.beam_v[j]=s.solid_v[i];
+            }
+        }
         // The initial viscosity and contact dashpot must see admissible
         // rates, including the zero rates of locked degrees of freedom.
         if (!initial) {
@@ -223,9 +257,9 @@ struct Workspace {
         solid_part.resize(es); beam_part.resize(eb);
         solid_phys.resize(ns); beam_phys.resize(nb); inertia.resize(nb);
         result.solid_mass.resize(ns); result.beam_mass.resize(nb);
-        stable.resize(es+eb);
+        stable.resize(es+eb+nh);
         if (m.cfg.assembly==AssemblyMode::Gather || !m.section_y.empty() || !m.section_planes.empty()) {
-            corner_force.resize(8*es); end_force.resize(eb);
+            corner_force.resize(8*es); end_force.resize(eb+nd); shell_force.resize(nh);
         }
         int next_ip=0;
         if (!s.solid_ip_state.empty()) ip_offset.resize(es);
@@ -254,24 +288,68 @@ struct Workspace {
             if (b.a<0 || b.a>=nb || b.b<0 || b.b>=nb)
                 throw std::invalid_argument("Invalid beam end");
             ++bptr[b.a+1]; ++bptr[b.b+1];
-            b.mat.dynamic.validate(m.beam_tables.size());
+            b.mat.validate_tables(m.beam_tables.size());
             const auto ref = make_beam_state(b,m.beam_x[b.b]-m.beam_x[b.a]);
-            beam_part[e] = b.mat.rho*b.mat.area()*ref.length;
+            beam_part[e] = beam_mass(b,ref.length);
             if (!(beam_part[e]>0 && std::isfinite(beam_part[e])))
                 throw std::invalid_argument("Invalid beam mass");
             if (!initial) {
                 if (m.initial_beam_data.empty()) s.beam_state[e] = ref;
                 else if (!(s.beam_state[e].length>0 && std::isfinite(s.beam_state[e].length)))
                     throw std::invalid_argument("Invalid initial beam length");
-                s.step.stable_dt = std::min(s.step.stable_dt,beam_dt(b.mat,ref.length));
+                s.step.stable_dt = std::min(s.step.stable_dt,beam_dt(b.mat,ref.length,curves.data()));
             }
         }
+        std::vector<Vec<double>> bounds(nd ? nb : 0);
+        for (int e=0; e<nd; ++e) {
+            const auto& d=m.discrete[e];
+            if (d.a<0 || d.a>=nb || d.b<0 || d.b>=nb || d.a==d.b)
+                throw std::invalid_argument("Invalid discrete end");
+            const auto ref=make_discrete_state(d,m.beam_x[d.b]-m.beam_x[d.a]);
+            if (!initial) s.discrete_state[e]=ref;
+            const auto stiffness=discrete_bounds(d,m.beam_tables);
+            bounds[d.a]=bounds[d.a]+stiffness;
+            bounds[d.b]=bounds[d.b]+stiffness;
+            ++bptr[d.a+1]; ++bptr[d.b+1];
+        }
         for (int i=0; i<nb; ++i) bptr[i+1] += bptr[i];
-        bidx.resize(2*eb);
+        bidx.resize(2*(eb+nd));
         auto cursor = bptr;
         for (int e=0; e<eb; ++e) {
             bidx[cursor[m.beams[e].a]++] = 2*e;
             bidx[cursor[m.beams[e].b]++] = 2*e+1;
+        }
+        for (int e=0; e<nd; ++e) {
+            bidx[cursor[m.discrete[e].a]++]=2*(eb+e);
+            bidx[cursor[m.discrete[e].b]++]=2*(eb+e)+1;
+        }
+        if (nh) {
+            shell_part.resize(nh);
+            shell_ptr.resize(nb+1);
+            for (int e=0; e<nh; ++e) {
+                const auto& h=m.shells[e];
+                if (h.count!=3 && h.count!=4) throw std::invalid_argument("Invalid shell count");
+                Vec<T> pos[4]{};
+                for (int a=0; a<h.count; ++a) {
+                    const int n=h.node[a];
+                    if (n<0 || n>=nb || std::find(h.node,h.node+a,n)!=h.node+a)
+                        throw std::invalid_argument("Invalid shell connectivity");
+                    pos[a]=m.beam_x[n]-m.beam_x[h.node[0]];
+                    ++shell_ptr[n+1];
+                }
+                h.mat.dynamic.validate(m.beam_tables.size());
+                const auto ref=make_shell_state(h,pos);
+                if (!initial) s.shell_state[e]=ref;
+                shell_part[e]=h.mat.rho*h.h*ref.area;
+                if (!(shell_part[e]>0 && std::isfinite(shell_part[e])))
+                    throw std::invalid_argument("Invalid shell mass");
+            }
+            for (int i=0; i<nb; ++i) shell_ptr[i+1]+=shell_ptr[i];
+            shell_idx.resize(shell_ptr.back());
+            cursor=shell_ptr;
+            for (int e=0; e<nh; ++e)
+                for (int a=0; a<m.shells[e].count; ++a)
+                    shell_idx[cursor[m.shells[e].node[a]]++]=4*e+a;
         }
         auto selected_parts=[&](int psid) {
             std::unordered_set<int> set;
@@ -296,15 +374,41 @@ struct Workspace {
                     solid_gravity[i]+=part;
             }
         }
+        if (!m.point_masses.empty()) point_mass.resize(nb);
+        for (const auto& p : m.point_masses) {
+            if (p.node<0 || p.node>=nb || !(p.mass>0 && std::isfinite(p.mass)))
+                throw std::invalid_argument("Invalid point mass");
+            point_mass[p.node]+=p.mass;
+            result.physical_mass+=p.mass;
+            if (m.load_body_psid && selected.count(p.pid)) beam_gravity[p.node]+=p.mass;
+        }
         for (int i=0; i<nb; ++i) {
+            if (!point_mass.empty()) beam_phys[i]=point_mass[i];
+            if (!to_solid.empty() && to_solid[i]>=0) {
+                beam_phys[i]+=solid_phys[to_solid[i]];
+                if (m.load_body_psid) beam_gravity[i]+=solid_gravity[to_solid[i]];
+            }
             for (int j=bptr[i]; j<bptr[i+1]; ++j) {
                 const int e=bidx[j]/2;
+                if (e>=eb) continue;
                 const T part=beam_part[e]*T(.5);
                 beam_phys[i]+=part;
                 if (m.load_body_psid && selected.count(m.beam_part_id.empty()?2:m.beam_part_id[e]))
                     beam_gravity[i]+=part;
             }
-            if (!(beam_phys[i]>0)) throw std::invalid_argument("Unconnected beam node");
+            if (nh) for (int j=shell_ptr[i]; j<shell_ptr[i+1]; ++j) {
+                const int e=shell_idx[j]/4;
+                const T part=shell_part[e]/T(m.shells[e].count);
+                beam_phys[i]+=part;
+                if (m.load_body_psid && selected.count(m.shell_part_id.empty()?3:m.shell_part_id[e]))
+                    beam_gravity[i]+=part;
+            }
+            // Gershgorin bounds for the mass-normalized spring/dashpot
+            // system include all parallel connectors incident on the node.
+            if (nd && beam_phys[i]>0 && (bounds[i].x>0 || bounds[i].y>0)) {
+                const double d=bounds[i].y/beam_phys[i], w2=2*bounds[i].x/beam_phys[i];
+                discrete_dt=std::min(discrete_dt,2/(std::sqrt(w2+d*d)+d));
+            }
         }
         if (!initial) {
             s.step.stable_dt = std::max(s.step.stable_dt,-m.dt2ms);
@@ -322,10 +426,17 @@ struct Workspace {
                 }
             }
         }
-        applied.setup(m.applied,mesh,nb,x,materials,m.solid_material_id,m.rigid_bodies,
+        applied.setup(m.applied,mesh,m.beam_x,m.shells,shell_ptr,shell_idx,x,materials,m.solid_material_id,m.rigid_bodies,
                       curves,s.blast_pulses,initial!=nullptr);
         pressure.setup(mesh,m.solid_material_id,s.solid_state,m.cfg.assembly==AssemblyMode::Atomic);
         rigid.setup(m,s,x,solid_phys,beam_phys,solid_gravity,beam_gravity,initial!=nullptr,capacity,curves);
+        for (int i=0; i<nb; ++i) {
+            if (!std::isfinite(beam_phys[i])) throw std::invalid_argument("Invalid structural nodal mass");
+            if (beam_phys[i]>0 || (!rigid.membership.empty() && rigid.membership[ns+i])) continue;
+            if (bptr[i]==bptr[i+1]) throw std::invalid_argument("Unconnected beam node");
+            if (!(bbc[i].mask&7)) throw std::invalid_argument("Unconstrained massless discrete node");
+        }
+        if (!initial) for (const auto pair : m.shared_nodes) s.solid_v[pair.solid]=s.beam_v[pair.beam];
         for (const auto& body : m.rigid_bodies)
             for (const auto& point : body.points) result.physical_mass+=point.mass;
         clock.step = s.step;
@@ -359,6 +470,20 @@ struct Workspace {
                 const auto& b=m.beams[e];
                 const int mask=upper(m.beam_x[b.a])+2*upper(m.beam_x[b.b]);
                 if (mask==1 || mask==2) cuts.push_back({es+e,mask});
+            }
+            for (int e=0; e<nd; ++e) {
+                if (plane.psid && !parts.count(m.discrete_part_id.empty()?4:m.discrete_part_id[e])) continue;
+                const auto& d=m.discrete[e];
+                const int mask=upper(m.beam_x[d.a])+2*upper(m.beam_x[d.b]);
+                if (mask==1 || mask==2) cuts.push_back({es+eb+e,mask});
+            }
+            for (int e=0; e<nh; ++e) {
+                if (plane.psid && !parts.count(m.shell_part_id.empty()?3:m.shell_part_id[e])) continue;
+                const auto& h=m.shells[e];
+                int mask=0;
+                for (int a=0; a<h.count; ++a)
+                    if (upper(m.beam_x[h.node[a]])) mask|=1<<a;
+                if (mask && mask!=(1<<h.count)-1) cuts.push_back({es+eb+nd+e,mask});
             }
             if (cuts.size()>INT_MAX) throw std::length_error("Too many section cuts");
             cut_ptr.push_back(int(cuts.size()));
@@ -405,7 +530,11 @@ struct Workspace {
                 map(s.beam_moment),map(s.contact_force),map(s.solid_state),map(s.beam_state),
                 map(s.solid_alive),map(s.beam_alive),map(s.solid_scale),map(s.beam_scale),map(stable),
                 map(corner_force),map(end_force),cbis.view(map),plate,
-                int(normals.size()),map(normals),map(cuts),map(cut_ptr),map(frames),map(sections)};
+                int(normals.size()),map(normals),map(cuts),map(cut_ptr),map(frames),map(sections),
+                int(m.shells.size()),int(m.discrete.size()),int(m.shared_nodes.size()),
+                map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),
+                map(s.shell_alive),map(s.shell_scale),map(shell_part),map(point_mass),
+                map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt};
     }
 
     void collect() {
@@ -430,7 +559,7 @@ struct Workspace {
                 result.added_mass += part[i]*(scale[i]-1);
             }
         };
-        mass(solid_part,s.solid_scale); mass(beam_part,s.beam_scale);
+        mass(solid_part,s.solid_scale); mass(beam_part,s.beam_scale); mass(shell_part,s.shell_scale);
         return std::move(result);
     }
 };

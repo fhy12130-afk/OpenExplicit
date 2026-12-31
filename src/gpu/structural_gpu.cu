@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <chrono>
+#include <cstdint>
 #include <algorithm>
 #include <cmath>
 #include "structural_gpu.hpp"
@@ -78,7 +79,7 @@ __global__ void reduce_minimum(Control* clock, const double* in, int n, double* 
     } else out[blockIdx.x] = shared[0];
 }
 
-inline int blocks(int n) { return (n-1)/threads+1; }
+inline int blocks(int n) { return n>0 ? (n-1)/threads+1 : 0; }
 
 template<class T>
 struct Gpu {
@@ -105,6 +106,8 @@ void download_state(StructuralResult<T>& r, const View<T>& v) {
     read(s.beam_omega,v.omega); read(s.beam_moment,v.moment);
     read(s.solid_ip_state,v.ip); read(s.rigid_bodies,v.rigid.state);
     read(s.solid_state,v.hex); read(s.beam_state,v.bar);
+    read(s.shell_state,v.shell_state); read(s.discrete_state,v.discrete_state);
+    read(s.shell_alive,v.shell_alive); read(s.shell_scale,v.shell_scale);
     read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive);
     read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
     read(r.solid_mass,v.solid.mass); read(r.beam_mass,v.beam.mass);
@@ -126,10 +129,12 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
     Workspace<T> w(m,initial,batch_size);
     Device mem;
     const auto v = w.view(mem);
-    Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.es+v.eb))};
+    Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.wave_count()))};
     w.result.device_bytes = mem.bytes;
-    if (initial) gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
-    else cycle(gpu,v,true,false);
+    if (initial) {
+        gpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
+        if (v.shared_count) gpu.template launch<Phase::JoinMass>(v.shared_count);
+    } else cycle(gpu,v,true,false);
     checked(cudaStreamSynchronize(0));
     const auto start = std::chrono::steady_clock::now();
     // Do not transfer mesh fields, histories, forces or per-element minima

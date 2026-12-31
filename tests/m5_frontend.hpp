@@ -1,6 +1,7 @@
 #pragma once
 
 #include "io/k_reader.hpp"
+#include <cstdint>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -93,14 +94,14 @@ inline void test() {
 
     std::ofstream(root) << "*KEYWORD\n*INCLUDE\nincludes/child.k\n*END\n";
     std::ofstream(child) << "$ Comment\n*DATABASE_BINARY_D3PLOT\n.001\n*ALE_MULTI-MATERIAL_GROUP\n"
-                         << "1\n*EOS_JWL\n2\n*MAT_999\n3\n*ELEMENT_SHELL\n*CONTROL_IMPLICIT_GENERAL\n";
+                         << "1\n*EOS_JWL\n2\n*MAT_999\n3\n*ELEMENT_TSHELL\n*CONTROL_IMPLICIT_GENERAL\n";
     const auto blocked = check_k_deck(root);
     check(blocked.unsupported_blockers.size()==5 && blocked.unsupported_blockers[0].line==4 &&
           blocked.unsupported_blockers[1].keyword=="*EOS_JWL" &&
           blocked.unsupported_blockers[2].keyword=="*MAT_999","Unknown physics fail-closed");
     reject([&]{ load_k_deck<double>(root); },
            child+":4: Unsupported physics keyword *ALE_MULTI-MATERIAL_GROUP (run --check-deck for compatibility report)");
-    std::ofstream(child) << "*SECTION_SOLID_TITLE\nBad\n1,97\n*SECTION_BEAM\n2,3\n";
+    std::ofstream(child) << "*SECTION_SOLID_TITLE\nBad\n1,97\n*SECTION_BEAM\n2,97\n";
     const auto forms = check_k_deck(root);
     check(forms.unsupported_blockers.size()==2 && forms.unsupported_blockers[0].reason=="ELFORM=97",
           "Unsupported ELFORM accepted");

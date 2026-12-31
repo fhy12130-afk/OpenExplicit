@@ -2,6 +2,8 @@
 
 #include "conwep_blast.hpp"
 #include "mesh.hpp"
+#include "shell.hpp"
+#include <cstdint>
 #include "rigid_body.hpp"
 #include <climits>
 #include <cmath>
@@ -46,6 +48,7 @@ struct Surface {
     int node[4], count, first, end;
     PressureLaw pressure;
     double zp=0, zs=0;
+    bool shell=false;
 };
 struct RigidSurface {
     Vec<double> center, area;
@@ -97,7 +100,8 @@ struct LoadView {
     // impedance before each half-kick using the velocity at that instant.
     template<class T>
     FHY_HD void evaluate(int k, const Vec<T>* x, const Vec<T>* u, const Vec<T>* v,
-                         const unsigned char* alive, const TimePoint* data, double t) const {
+                         const unsigned char* alive, const Vec<T>* bx, const Vec<T>* bu,
+                         const unsigned char* shell_alive, const TimePoint* data, double t) const {
         const int i=active[k];
         LoadResult out{};
         for (int j=ptr[i]; j<ptr[i+1]; ++j) {
@@ -110,9 +114,10 @@ struct LoadView {
             }
             const auto& face=faces[entry.face];
             bool live=face.first==face.end;
-            for (int a=face.first; a<face.end && !live; ++a) live=alive[owners[a]]!=0;
+            const auto* flags=face.shell ? shell_alive : alive;
+            for (int a=face.first; a<face.end && !live; ++a) live=flags[owners[a]]!=0;
             if (!live) continue;
-            const auto area=area_vector(face.node,x,u);
+            const auto area=face.shell ? area_vector(face.node,bx,bu) : area_vector(face.node,x,u);
             if (face.zp || face.zs) {
                 const double A=sqrt(dot(area,area));
                 if (!(A>0)) continue;
@@ -149,12 +154,14 @@ struct LoadWorkspace {
     std::vector<int> rigid_ptr;
 
     template<class T>
-    void setup(const AppliedLoads& a, const Mesh<T>& mesh, int nb, const std::vector<Vec<T>>& x,
+    void setup(const AppliedLoads& a, const Mesh<T>& mesh, const std::vector<Vec<T>>& bx,
+               const std::vector<ShellElement<T>>& shells, const std::vector<int>& shell_ptr,
+               const std::vector<int>& shell_idx, const std::vector<Vec<T>>& x,
                const std::vector<Material<T>>& materials, const std::vector<int>& ids,
                const std::vector<RigidBodySpec>& bodies, std::vector<TimePoint>& data, std::vector<BlastPulse>& pulses, bool restart) {
         int next_pulse=0;
         if (a.faces.empty() && a.nodes.empty()) return;
-        const int ns=mesh.node_count(), es=mesh.element_count(), nn=ns+nb;
+        const int ns=mesh.node_count(), es=mesh.element_count(), nn=ns+int(bx.size());
         if (a.nodes.size()>INT_MAX || a.faces.size()>(INT_MAX-a.nodes.size())/4)
             throw std::length_error("Too many loads");
         std::vector<Curve> curves;
@@ -171,6 +178,7 @@ struct LoadWorkspace {
         }
         for (const auto& p : a.faces) {
             Surface f{};
+            f.shell=p.body<0 && p.node[0]>=ns;
             f.count=p.node[3]==p.node[2] ? 3 : 4;
             f.pressure.scale=p.scale; f.pressure.start=p.start;
             std::copy_n(p.node,4,f.node);
@@ -181,9 +189,9 @@ struct LoadWorkspace {
                     throw std::invalid_argument("Invalid segment connectivity");
                 if (p.body>=0) coord[j]=bodies.at(p.body).points.at(n).x;
                 else {
-                    if (n>=ns) throw std::invalid_argument("Invalid segment node");
+                    if (n>=nn || (n>=ns)!=f.shell) throw std::invalid_argument("Invalid segment node");
                     ++ptr[n+1];
-                    coord[j]=rigid_detail::fp64(x[n]);
+                    coord[j]=rigid_detail::fp64(f.shell ? bx[n-ns] : x[n]);
                 }
                 center=center+coord[j];
             }
@@ -201,8 +209,24 @@ struct LoadWorkspace {
                 continue;
             }
             f.first=int(owners.size());
+            if (f.shell) {
+                if (p.kind==SurfaceLoad::Kind::Impedance)
+                    throw std::invalid_argument("NRB requires deformable solid nodes");
+                for (int& n : f.node) n-=ns;
+                const int n=f.node[0];
+                for (int j=shell_ptr[n]; j<shell_ptr[n+1]; ++j) {
+                    const int e=shell_idx[j]/4;
+                    const auto& shell=shells[e];
+                    int found=0;
+                    for (int k=0; k<shell.count; ++k)
+                        for (int b=0; b<f.count; ++b) found+=shell.node[k]==f.node[b];
+                    if (found==f.count) owners.push_back(e);
+                }
+                if (owners.size()==std::size_t(f.first))
+                    throw std::invalid_argument("Segment has no shell face");
+            }
             const int n=f.node[0];
-            for (int j=mesh.node_corner_ptr[n]; j<mesh.node_corner_ptr[n+1]; ++j) {
+            if (!f.shell) for (int j=mesh.node_corner_ptr[n]; j<mesh.node_corner_ptr[n+1]; ++j) {
                 const int e=mesh.node_corner_idx[j]%es;
                 int mask=0, found=0;
                 for (int k=0; k<mesh.corners(e); ++k) {
@@ -240,7 +264,7 @@ struct LoadWorkspace {
             entries[cursor[l.node]++]={-1,l.axis,curves.at(l.history),l.scale};
         for (int i=0; i<int(faces.size()); ++i)
             for (int j=0; j<faces[i].count; ++j)
-                entries[cursor[faces[i].node[j]]++].face=i;
+                entries[cursor[faces[i].node[j]+(faces[i].shell ? ns : 0)]++].face=i;
     }
 
     template<class Map>

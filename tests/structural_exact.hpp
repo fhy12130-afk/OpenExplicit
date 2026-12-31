@@ -1,5 +1,6 @@
 #pragma once
 #include "common/structural_model.hpp"
+#include <cstdint>
 #include <cstring>
 
 namespace test_detail {
@@ -32,6 +33,10 @@ void exact_state(const StructuralState<T>& a, const StructuralState<T>& b) {
     exact(a.solid_scale,b.solid_scale,"restart solid scaling");
     exact(a.beam_scale,b.beam_scale,"restart beam scaling");
     exact(a.beam_state,b.beam_state,"restart beam history");
+    exact(a.shell_state,b.shell_state,"restart shell history");
+    exact(a.shell_scale,b.shell_scale,"restart shell scaling");
+    exact(a.shell_alive,b.shell_alive,"restart shell deletion");
+    exact(a.discrete_state,b.discrete_state,"restart discrete history");
     exact(a.solid_state,b.solid_state,"restart solid history");
     exact(a.solid_ip_state,b.solid_ip_state,"restart integration points");
     exact(a.rigid_bodies,b.rigid_bodies,"restart rigid state");

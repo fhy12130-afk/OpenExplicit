@@ -2,6 +2,14 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [0.7.0] - 2026-12-31
+
+### Added
+- **4-Node Belytschko-Tsay (`ELFORM=2`) & 3-Node `C0` (`ELFORM=4`) Mindlin-Reissner Shells (`src/common/shell.hpp`)**: Corotational mid-surface frame with signed warping-arm velocity/moment projection (passing MacNeal-Harder `36×3` twisted-ribbon and warped Kirchhoff bending patch tests), `NIP = 2..9` Gauss/Lobatto through-thickness plane-stress ($\sigma_{zz}=0$) integration for `*MAT_001`, `*MAT_003`, and rate-sensitive `*MAT_024` (with `FS`/`FAIL` layer & element deletion), projected stiffness/viscous hourglass stabilization (`IHQ=1..4`), drill-rotation stabilization, and follower `*LOAD_SEGMENT[_SET]` + ConWep `*LOAD_BLAST_SEGMENT[_SET]` loads directly on shell faces (`3.1%–3.5%` vs LS-DYNA R12 on cantilever bending).
+- **General Beam Cross-Sections, 3D Trusses (`ELFORM=3`) & Prestressed Tension-Only Cables (`ELFORM=6` + `*MAT_071`, `src/common/beam_hl.hpp`)**: Rectangular (`CST=0` multi-fiber Gauss/Lobatto/quadrant-composite), tubular/pipe (`CST=1`), resultant (`ELFORM=2`), and `*INTEGRATION_BEAM` I-section/box-section Hughes-Liu beams (`3.35%` vs R12); `ELFORM=3` elastoplastic 3D trusses (`0.03%` vs R12); and `ELFORM=6` `*MAT_CABLE_DISCRETE_BEAM` (`*MAT_071`) tension-only prestressed strands (`F0`, `TRAMP`, `LCID`, supporting standard R12 `VOL` in Field 1 and `CA` in Field 4; `0.64%` vs R12 in extension and exact `0.0 N` when slack).
+- **Discrete Springs, Viscous Dampers & Point Masses (`src/common/discrete.hpp`)**: Coaxial (`DRO=0`) and global-axis (`DRO=1..3`, including zero-length coincident isolator nodes) `*ELEMENT_DISCRETE` + `*SECTION_DISCRETE` supporting `*MAT_SPRING_ELASTIC` (`S01`), `*MAT_DAMPER_VISCOUS` (`S02`), `*MAT_SPRING_NONLINEAR_ELASTIC` (`S04`), `*MAT_DAMPER_NONLINEAR_VISCOUS` (`S05`), and `*MAT_SPRING_INELASTIC` (`S08`), plus `*ELEMENT_MASS[_NODE_SET]` (`0.007%–0.026%` vs `DT = 5 µs` LS-DYNA R12 on damped SDOF and `0.115%` peak isolator drift on a base-isolated steel braced portal frame).
+- **Unified Shared-NID 6-DOF Coupling, VTK Shell Topologies & Checkpoint v4 (`src/common/structural_setup.hpp`, `src/io/vtk_writer.hpp`, `src/common/structural_checkpoint.hpp`)**: Automatic `SharedNode` force/mass/inertia coupling across solids, shells, beams, cables, trusses, discrete elements, point masses, and 6-DOF rigid bodies / `CNRB`s; `1×`-scale `VTK_QUAD` (`9`), `VTK_TRIANGLE` (`5`), `VTK_LINE` (`3`), and rigid `VTK_VERTEX` (`1`) export; backward-compatible v4 checkpoints (`test_m7_shells_cables_discrete`, [`examples/m7_mixed.k`](examples/m7_mixed.k), [`examples/m7_sdof.k`](examples/m7_sdof.k)).
+
 ## [0.6.0] - 2026-12-31
 
 ### Added

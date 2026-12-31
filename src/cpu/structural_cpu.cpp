@@ -3,6 +3,7 @@
 #include "thread_pool.hpp"
 #include "common/structural_setup.hpp"
 #include <chrono>
+#include <cstdint>
 
 namespace fhy {
 namespace structural_detail {
@@ -19,14 +20,15 @@ struct Cpu {
     std::vector<double> minima;
 
     Cpu(const View<T>& view, int threads)
-        : v(view), pool(threads), minima(std::min(pool.num_threads(),v.es+v.eb)) {}
+        : v(view), pool(threads), minima(std::min(pool.num_threads(),v.wave_count())) {}
 
     template<Phase P>
     void launch(int count, bool reset=false) {
         // Waking workers for every small nodal or contact phase costs more
         // than the work on the verification column. Constitutive updates
         // are expensive enough to distribute even on a small mesh.
-        constexpr int threshold = P==Phase::Solids || P==Phase::Beams ? 2 : 512;
+        constexpr int threshold = P==Phase::Solids || P==Phase::Beams ||
+                                  P==Phase::Shells || P==Phase::Discrete ? 2 : 512;
         if (count < threshold) {
             for (int i=0; i<count; ++i) v.template run<P>(i,reset);
         } else {
@@ -54,8 +56,10 @@ StructuralResult<T> solve_structural_cpu(const StructuralModel<T>& m,
     Host host;
     const auto v = w.view(host);
     Cpu<T> cpu{v,m.cfg.threads};
-    if (initial) cpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
-    else cycle(cpu,v,true,false);
+    if (initial) {
+        cpu.template launch<Phase::RestoreMass>(v.ns+v.nb);
+        if (v.shared_count) cpu.template launch<Phase::JoinMass>(v.shared_count);
+    } else cycle(cpu,v,true,false);
     const auto start = std::chrono::steady_clock::now();
     while (!w.clock.step.finished(m.cfg)) {
         cycle(cpu,v,false,true);

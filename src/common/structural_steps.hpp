@@ -4,6 +4,7 @@
 #include "structural_atomic.hpp"
 #include "nodal_pressure.hpp"
 #include <algorithm>
+#include <cstdint>
 #include <cmath>
 
 namespace fhy {
@@ -79,7 +80,7 @@ enum class Phase {
     Plan, LoadsFirst, LoadsSecond, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
     Drift, ClearAssembly, Solids, Beams, Assemble, RestoreMass, BinClear, BinBuild, Contact, ContactApply,
     PartialPlate, PlateResult, Record, ClearPressure, ProjectPressure, FinishPressure,
-    RigidFirst, RigidDrift, RigidSecond
+    RigidFirst, RigidDrift, RigidSecond, Shells, Discrete, Join, JoinMass, Sync
 };
 
 template<class T>
@@ -120,6 +121,42 @@ struct View {
     const int* cut_ptr;
     Frame<T>* output;
     SectionForce* sections;
+    int nh, nd, shared_count;
+    const ShellElement<T>* shells;
+    const DiscreteElement<T>* discrete;
+    ShellState<T>* shell_state;
+    DiscreteState<T>* discrete_state;
+    ShellForces<T>* shell_force;
+    unsigned char* shell_alive;
+    double* shell_scale;
+    const T *shell_part, *point_mass;
+    const int *shell_ptr, *shell_idx;
+    const SharedNode* shared;
+    const int *to_solid, *to_beam;
+    double discrete_dt;
+
+    int wave_count() const { return es+eb+nh; }
+
+    // A common NID has exactly one time integrator, on its six-DOF node.
+    // Gather and scatter both finish before this disjoint pair reduction.
+    FHY_HD void join(int i, bool restore) const {
+        const auto n=shared[i];
+        beam.mass[n.beam]+=solid.mass[n.solid];
+        solid.mass[n.solid]=beam.mass[n.beam];
+        if (!restore) {
+            beam.force[n.beam]=beam.force[n.beam]+solid.force[n.solid];
+            solid.force[n.solid]=beam.force[n.beam];
+        }
+    }
+
+    FHY_HD Vec<T> extra_load(int i) const {
+        if (!to_solid || to_solid[i]<0) return {};
+        const int n=to_solid[i];
+        Vec<T> f=solid.load ? solid.load[n] : Vec<T>{};
+        if (external) f=f+external[n];
+        if (applied.loads) f=f+rigid_detail::cast<T>(applied.loads[n].force);
+        return f;
+    }
 
     FHY_HD Kick half(double a, double b) const {
         const double d = damping.integral(curves,a,b,cfg.damping);
@@ -138,7 +175,7 @@ struct View {
         if (!c.active) return;
         c.start = s.time;
         const double prev = s.dt;
-        s.dt = cfg.dt > 0 ? cfg.dt : cfg.tssfac*s.stable_dt;
+        s.dt = cfg.dt > 0 ? cfg.dt : cfg.tssfac*fmin(discrete_dt,s.stable_dt);
         double end = cfg.dt > 0 && s.time == s.step*cfg.dt ? (s.step+1)*cfg.dt : s.time+s.dt;
         if (!cfg.steps && cfg.tend-end <= 8*DBL_EPSILON*cfg.tend) {
             if (end != cfg.tend) s.dt = cfg.tend-s.time;
@@ -174,16 +211,18 @@ struct View {
         const auto& n = is_bar ? beam : solid;
         Vec<T> f = (n.load ? n.load[i] : Vec<T>{}) - n.force[i];
         if (applied.loads) f=f+rigid_detail::cast<T>(applied.loads[is_bar ? ns+i : i].force);
+        if (is_bar && to_solid) f=f+extra_load(i);
         if (!is_bar && external) f = f+external[i];
         f.x += T(k.gravity.x)*n.physical[i];
         f.y += T(k.gravity.y)*n.physical[i];
         f.z += T(k.gravity.z)*n.physical[i];
-        n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
+        // A discrete anchor may have prescribed kinematics but no mass.
+        if (n.mass[i]>0) n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
         n.constrain(i,n.v[i],0,curves,*clock);
         if (is_bar) {
             auto m = (torque ? torque[i] : Vec<T>{})-moment[i];
             if (applied.loads) m=m+rigid_detail::cast<T>(applied.loads[ns+i].torque);
-            omega[i] = omega[i]*T(k.decay) + m*(T(k.impulse)/inertia[i]);
+            if (inertia[i]>0) omega[i] = omega[i]*T(k.decay) + m*(T(k.impulse)/inertia[i]);
             n.constrain(i,omega[i],3,curves,*clock);
         }
     }
@@ -261,7 +300,7 @@ struct View {
         const auto chord = (beam.x[b.b]-beam.x[b.a]) + (beam.u[b.b]-beam.u[b.a]);
         BeamForces<T> f{};
         const double dt = advance_beam(b,chord,omega[b.a],omega[b.b],clock->step.dt,
-                                       bar[e],bar_alive[e],f,curves);
+                                       bar[e],bar_alive[e],f,curves,clock->step.time);
         stable[es+e] = scaled(dt,beam_scale[e]);
         if (end_force) end_force[e] = f;
         if (atomic) {
@@ -270,6 +309,37 @@ struct View {
                 structural_add(beam.force+i,f.force[a]);
                 structural_add(moment+i,f.moment[a]);
             }
+        }
+    }
+
+    FHY_HD void evaluate_discrete(int e) const {
+        const auto& d=discrete[e];
+        BeamForces<T> out{};
+        advance_discrete(d,beam.x[d.b]-beam.x[d.a],beam.u[d.b]-beam.u[d.a],
+                         beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves);
+        if (end_force) end_force[eb+e]=out;
+        if (atomic) {
+            structural_add(beam.force+d.a,out.force[0]);
+            structural_add(beam.force+d.b,out.force[1]);
+        }
+    }
+
+    FHY_HD void evaluate_shell(int e) const {
+        const auto& h=shells[e];
+        const int first=h.node[0];
+        Vec<T> x[4]{}, v[4]{}, w[4]{};
+        for (int a=0; a<4; ++a) {
+            const int i=a<h.count ? h.node[a] : first;
+            x[a]=(beam.x[i]-beam.x[first])+(beam.u[i]-beam.u[first]);
+            v[a]=beam.v[i]; w[a]=omega[i];
+        }
+        ShellForces<T> f{};
+        const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves);
+        stable[es+eb+e]=scaled(dt,shell_scale[e]);
+        if (shell_force) shell_force[e]=f;
+        if (atomic) for (int a=0; a<4; ++a) if (a<h.count) {
+            structural_add(beam.force+h.node[a],f.force[a]);
+            structural_add(moment+h.node[a],f.moment[a]);
         }
     }
 
@@ -285,6 +355,7 @@ struct View {
                     f = f + end_force[e].force[slot%2];
                     m = m + end_force[e].moment[slot%2];
                 }
+                if (e>=eb) continue; // discrete connectors carry no distributed mass
                 const T part = T(.5*beam_part[e]*beam_scale[e]);
                 mass += part;
                 rot += part*beam_gyration2(elements[e].mat);
@@ -292,6 +363,19 @@ struct View {
                 if (!atomic && !restore) f = f+corner_force[slot];
                 const int e=slot%es;
                 mass += T((double(solid_part[e])/solid_corners(form(e)))*solid_scale[e]);
+            }
+        }
+        if (is_bar) {
+            if (point_mass) mass+=point_mass[i];
+            if (nh) for (int j=shell_ptr[i]; j<shell_ptr[i+1]; ++j) {
+                const int slot=shell_idx[j], e=slot/4;
+                if (!atomic && !restore) {
+                    f=f+shell_force[e].force[slot%4];
+                    m=m+shell_force[e].moment[slot%4];
+                }
+                const T part=T(double(shell_part[e])*shell_scale[e]/shells[e].count);
+                mass+=part;
+                rot+=part*shell_gyration2(shells[e],shell_state[e]);
             }
         }
         if (!atomic && !restore) {
@@ -341,6 +425,13 @@ struct View {
                     const auto f=corner_force[a*es+cut.e];
                     sum.concrete_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
                 }
+            } else if (cut.e>=es+eb+nd) {
+                const int e=cut.e-es-eb-nd;
+                for (int a=0; a<shells[e].count; ++a) {
+                    if (!(cut.upper & (1<<a))) continue;
+                    const auto f=shell_force[e].force[a];
+                    sum.rebar_axial_force-=f.x*normal.x+f.y*normal.y+f.z*normal.z;
+                }
             } else {
                 const auto f=end_force[cut.e-es].force[cut.upper==2];
                 sum.rebar_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
@@ -356,11 +447,12 @@ struct View {
         } else {
             if (!clock->active) return;
             if constexpr (P==Phase::LoadsFirst || P==Phase::LoadsSecond) {
-                applied.evaluate(i,solid.x,solid.u,solid.v,alive,curves,
+                applied.evaluate(i,solid.x,solid.u,solid.v,alive,beam.x,beam.u,shell_alive,curves,
                                  P==Phase::LoadsFirst ? clock->start : clock->step.time);
             } else if constexpr (P==Phase::KickFirst || P==Phase::KickSecond) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
+                if (!is_bar && to_beam && to_beam[n]>=0) return;
                 if (!rigid.member(i)) kick(n,is_bar,P==Phase::KickFirst ? clock->first : clock->second);
             } else if constexpr (P==Phase::RigidFirst || P==Phase::RigidSecond) {
                 rigid.kick(*this,i,P==Phase::RigidFirst);
@@ -380,16 +472,20 @@ struct View {
             } else if constexpr (P==Phase::Predict) {
                 coupling.predict(i,alive,bar_alive,beam.v,atomic);
             } else if constexpr (P==Phase::ProjectSolid) {
+                if (rigid.member(to_beam && to_beam[i]>=0 ? ns+to_beam[i] : i)) return;
                 coupling.project_solid(i,solid.mass,solid.v,atomic);
                 solid.constrain(i,solid.v[i],0,curves,*clock);
             } else if constexpr (P==Phase::Impulse) {
                 coupling.impulse(i,solid.v,atomic);
             } else if constexpr (P==Phase::ProjectBeam) {
+                if (rigid.member(ns+i)) return;
+                if (to_solid && to_solid[i]>=0) beam.v[i]=solid.v[to_solid[i]];
                 coupling.project_beam(i,beam.mass,beam.v,atomic);
                 beam.constrain(i,beam.v[i],0,curves,*clock);
             } else if constexpr (P==Phase::Drift) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
+                if (!is_bar && to_beam && to_beam[n]>=0) return;
                 if (!rigid.member(i)) (is_bar ? beam : solid).drift(n,curves,*clock);
             } else if constexpr (P==Phase::ClearAssembly) {
                 const bool is_bar = i>=ns;
@@ -400,6 +496,16 @@ struct View {
                 evaluate_solid(i);
             } else if constexpr (P==Phase::Beams) {
                 evaluate_beam(i);
+            } else if constexpr (P==Phase::Shells) {
+                evaluate_shell(i);
+            } else if constexpr (P==Phase::Discrete) {
+                evaluate_discrete(i);
+            } else if constexpr (P==Phase::Join || P==Phase::JoinMass) {
+                join(i,P==Phase::JoinMass);
+            } else if constexpr (P==Phase::Sync) {
+                const auto pair=shared[i];
+                solid.v[pair.solid]=beam.v[pair.beam];
+                solid.u[pair.solid]=beam.u[pair.beam];
             } else if constexpr (P==Phase::Assemble || P==Phase::RestoreMass) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
@@ -440,6 +546,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         b.template launch<Phase::KickFirst>(nn);
         if (nr) b.template launch<Phase::RigidFirst>(nr);
         if (nq) {
+            if (v.shared_count) b.template launch<Phase::Sync>(v.shared_count);
             if (v.atomic) b.template launch<Phase::ClearProjection>(nn);
             b.template launch<Phase::Predict>(nq);
             b.template launch<Phase::ProjectSolid>(v.ns);
@@ -448,6 +555,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         }
         b.template launch<Phase::Drift>(nn);
         if (nr) b.template launch<Phase::RigidDrift>(nr);
+        if (v.shared_count) b.template launch<Phase::Sync>(v.shared_count);
     }
     if (v.pressure.ntet) {
         if (v.atomic) b.template launch<Phase::ClearPressure>(v.pressure.ndof);
@@ -457,8 +565,11 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
     if (v.atomic) b.template launch<Phase::ClearAssembly>(nn);
     if (v.es) b.template launch<Phase::Solids>(v.es);
     if (v.eb) b.template launch<Phase::Beams>(v.eb);
-    if (v.es || v.eb) b.minimum(v.es+v.eb);
+    if (v.nd) b.template launch<Phase::Discrete>(v.nd);
+    if (v.nh) b.template launch<Phase::Shells>(v.nh);
+    if (v.wave_count()) b.minimum(v.wave_count());
     b.template launch<Phase::Assemble>(nn);
+    if (v.shared_count) b.template launch<Phase::Join>(v.shared_count);
     const auto& c = v.contact;
     if (c.plate) {
         b.template launch<Phase::BinClear>(c.nbucket);
@@ -472,6 +583,7 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         if (v.applied.count) b.template launch<Phase::LoadsSecond>(v.applied.count);
         b.template launch<Phase::KickSecond>(nn);
         if (nr) b.template launch<Phase::RigidSecond>(nr);
+        if (v.shared_count) b.template launch<Phase::Sync>(v.shared_count);
         b.template launch<Phase::Record>(std::max(1,std::max(nr,v.nplanes)));
     }
 }

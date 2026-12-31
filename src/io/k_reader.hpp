@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,9 @@ struct DeckInfo {
     std::size_t raw_node_count = 0, deformable_solid_count = 0, rigid_solid_count = 0;
     std::size_t beam_count = 0, imported_solid_stress_count = 0, imported_beam_stress_count = 0;
     std::size_t rigid_beam_count = 0;
+    std::size_t shell_count = 0, rigid_shell_count = 0, discrete_count = 0, mass_count = 0;
+    double wrpang = 20;
+    int esort = 0, intgrd = 0;
 };
 
 namespace k_detail {
@@ -154,8 +158,24 @@ struct Solid {
     int material = 0;
 };
 struct Beam { int eid, pid, a, b, guide; DeckLocation source{}; };
+struct Shell {
+    int eid, pid, n[4], count;
+    DeckLocation source;
+    std::array<double,4> thickness{};
+};
+struct Discrete {
+    int eid, pid, a, b, vid;
+    double factor, preload, offset;
+    DeckLocation source;
+};
+struct Mass { int eid, id, pid; double value; bool set; DeckLocation source; };
+struct Section { Card header, data; };
+struct BeamRule {
+    Card header, dims{};
+    std::vector<Card> fibers;
+};
 struct Part { int section, mid, hg; DeckLocation source{}; };
-enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap };
+enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S04, S05, S08 };
 struct Mat { Kind kind; Card a, b, c, d{}; };
 struct BoundaryCard { bool set, motion, rigid; Card data; };
 struct SolidHistory { int eid; bool alive; double data[15]; DeckLocation source{}; };
@@ -180,13 +200,13 @@ inline void concrete(KCParams& k, const Mat& mat) {
 }
 
 template<class T>
-BeamMaterial<T> beam_material(const Mat& mat, double diameter, const SolverConfig& law) {
+BeamMaterial<T> beam_material(const Mat& mat, const SolverConfig& law) {
     if (mat.kind!=Kind::Elastic && mat.kind!=Kind::Plastic && mat.kind!=Kind::Piecewise)
-        throw std::runtime_error("Expected elastic or plastic kinematic beam");
+        throw std::runtime_error("Expected MAT_001, MAT_003 or MAT_024 for beam or shell");
     const auto& a = mat.a;
     const bool plastic = mat.kind!=Kind::Elastic;
     BeamMaterial<T> b;
-    b.rho = T(a[1]); b.E = T(a[2]); b.nu = T(a[3]); b.D = T(diameter);
+    b.rho = T(a[1]); b.E = T(a[2]); b.nu = T(a[3]);
     b.sigy = plastic ? T(law.sigy) : T(1e30);
     b.etan = plastic ? T(law.etan) : T(0);
     b.beta = plastic ? T(law.beta) : T(0);
@@ -208,9 +228,14 @@ class Reader {
     std::vector<Node> nodes;
     std::vector<Solid> solids;
     std::vector<Beam> beams;
+    std::vector<Shell> shells, rigid_shells;
+    std::vector<Discrete> discretes;
+    std::vector<Mass> masses;
+    std::unordered_set<int> shell_eids, discrete_eids, mass_eids;
     Table<Part> parts;
     Table<Mat> materials;
-    Table<double> diameters;
+    Table<Section> beam_sections, shell_sections, discrete_sections;
+    Table<BeamRule> rules;
     Table<Card> hourglass;
     Table<Erosion> erosion;
     std::set<int> compact_erosion;
@@ -342,6 +367,69 @@ class Reader {
                 !beam_ids.emplace(v[0],int(beams.size())).second)
                 throw std::runtime_error("Invalid beam connectivity or duplicate EID");
             beams.push_back({v[0],v[1],v[2],v[3],v[4],where});
+        }
+    }
+
+    void read_shells(bool thickness) {
+        for (; data(); next()) {
+            int v[6]{};
+            if (fields(line,v,6,8)<5 || v[0]<=0 || v[1]<=0 || shells.size()>=INT_MAX/4 ||
+                !shell_eids.insert(v[0]).second)
+                throw std::runtime_error("Invalid shell connectivity or duplicate EID");
+            if (!v[5]) v[5]=v[4];
+            Shell e{v[0],v[1],{v[2],v[3],v[4],v[5]},v[4]==v[5] ? 3 : 4,where};
+            if (thickness) {
+                next();
+                require_data();
+                const auto s=rtrim(line);
+                if (!fields(s,e.thickness.data(),4,s.size()%16==0 ? 16 : 10))
+                    throw std::runtime_error("Missing shell corner thickness");
+            }
+            shells.push_back(e);
+        }
+    }
+
+    // Mixed-width element records cannot be parsed with a uniform I8/F10
+    // stride. Keep the exact column boundaries, including empty VID and PF.
+    template<std::size_t N>
+    void element_record(const int (&width)[N], double (&v)[N], int minimum) const {
+        Text rest=rtrim(line);
+        if (rest.find(',')==Text::npos) {
+            int i=0;
+            while (i<int(N) && !rest.empty()) {
+                const auto n=std::min(rest.size(),std::size_t(width[i]));
+                if (!number(rest.substr(0,n),v[i])) break;
+                rest.remove_prefix(n);
+                ++i;
+            }
+            if (rest.empty() && i>=minimum) return;
+            std::fill_n(v,N,0.);
+        }
+        if (fields(line,v,int(N),0)<minimum) throw std::runtime_error("Incomplete element record");
+    }
+
+    void read_discrete() {
+        const int widths[]={8,8,8,8,8,16,8,16};
+        for (; data(); next()) {
+            double v[8]{};
+            element_record(widths,v,4);
+            if (v[0]<=0 || v[1]<=0 || v[2]==v[3] || discretes.size()>=INT_MAX/2 ||
+                !discrete_eids.insert(integer(v[0])).second)
+                throw std::runtime_error("Invalid discrete element");
+            discretes.push_back({integer(v[0]),integer(v[1]),integer(v[2]),integer(v[3]),
+                                 integer(v[4]),scale(v[5]),v[6],v[7],where});
+        }
+    }
+
+    void read_masses(bool set) {
+        const int widths[]={8,8,16,8};
+        for (; data(); next()) {
+            double v[4]{};
+            element_record(widths,v,3);
+            if (v[0]<=0 || v[1]<=0 || !(v[2]>0 && std::isfinite(T(v[2]))) ||
+                !mass_eids.insert(integer(v[0])).second)
+                throw std::runtime_error("Invalid concentrated mass");
+            masses.push_back({integer(v[0]),integer(v[1]),integer(v[3]),v[2],set,where});
         }
     }
 
@@ -488,8 +576,9 @@ class Reader {
 
     void read_material(Kind kind) {
         const auto a = card(kind==Kind::KC ? 3 : kind==Kind::Elastic || kind==Kind::Rigid ? 4 : 8,2);
-        const auto b = kind!=Kind::Elastic && data() ? card() : Card{};
         const bool piece = kind==Kind::Piecewise;
+        const bool extra=kind==Kind::KC || kind==Kind::Rigid || kind==Kind::Plastic || piece;
+        const auto b = extra && data() ? card() : Card{};
         const auto c = (kind==Kind::KC || piece) && data() ? card() : Card{};
         const auto d = piece && data() ? card() : Card{};
         const auto id=integer(a[0]);
@@ -679,12 +768,30 @@ class Reader {
                 for (const auto& e : rigid_solids) solid(e);
                 for (const auto& e : beams) beam(e);
                 for (const auto& e : rigid_beams) beam(e);
+                auto shell=[&](const Shell& e) {
+                    if (pids.count(e.pid)) for (int j=0; j<e.count; ++j) set(e.n[j]);
+                };
+                for (const auto& e : shells) shell(e);
+                for (const auto& e : rigid_shells) shell(e);
+                for (const auto& e : discretes) if (pids.count(e.pid)) { set(e.a); set(e.b); }
+                for (const auto& e : masses) if (pids.count(e.pid)) {
+                    if (e.set) {
+                        for (int nid : lookup(node_sets,e.id,"mass node set")) set(node(nid));
+                    } else set(node(e.id));
+                }
             }
         }
     }
 
     void make_loads() {
         auto& out=model.applied;
+        Table<std::vector<int>> shell_at;
+        if (!face_cards.empty()) {
+            for (int e=0; e<int(model.shells.size()); ++e) {
+                const auto& sh=model.shells[e];
+                for (int j=0; j<sh.count; ++j) shell_at[sh.node[j]].push_back(e);
+            }
+        }
         for (std::size_t i=0; i<blast_origins.size(); ++i)
             if (blast_origins[i]) out.blasts[i].origin=nodes[lookup(node_ids,blast_origins[i],"burst node")].x;
         Table<int> indices;
@@ -713,17 +820,32 @@ class Reader {
             auto segment=[&](const Card& row,int k) {
                 where=row.source;
                 const Node* corner[4];
-                bool deformable=true;
+                bool solid=true;
                 for (int j=0; j<4; ++j) {
                     const int id=integer(row[k+j]);
                     corner[j]=(j==3 && !id) ? corner[2] : &nodes[lookup(node_ids,id,"segment node")];
-                    if (corner[j]->solid<0) deformable=false;
+                    if (corner[j]->solid<0) solid=false;
                 }
-                f.body=deformable ? -1 : corner[0]->rigid;
+                // Prefer the actual pressure skin on a shared solid face.
+                // A triangle can cover half a quad. NRB remains solid-only.
+                bool shell=false;
+                const auto it=shell_at.find(corner[0]->beam);
+                if (it!=shell_at.end() && f.kind!=SurfaceLoad::Kind::Impedance) {
+                    for (int i : it->second) {
+                        const auto& sh=model.shells[i];
+                        const auto* end=sh.node+sh.count;
+                        shell=true;
+                        for (const auto* n : corner)
+                            if (std::find(sh.node,end,n->beam)==end) shell=false;
+                        if (shell) break;
+                    }
+                }
+                f.body=(solid || shell) ? -1 : corner[0]->rigid;
                 for (int j=0; j<4; ++j) {
-                    if (!deformable && (f.body<0 || f.body!=corner[j]->rigid))
-                        throw std::runtime_error("Segment requires solid nodes or a single rigid body");
-                    f.node[j]=deformable ? corner[j]->solid : corner[j]->point;
+                    if (!solid && !shell && (f.body<0 || f.body!=corner[j]->rigid))
+                        throw std::runtime_error("Segment requires a shell, solid nodes or one rigid body");
+                    f.node[j]=shell ? model.solid.node_count()+corner[j]->beam :
+                              solid ? corner[j]->solid : corner[j]->point;
                 }
                 out.faces.push_back(f);
             };
@@ -748,8 +870,8 @@ class Reader {
                     auto& spec=model.rigid_bodies[rb[index]];
                     spec.loads.push_back({axis,curve(a[2],scale(a[3])),n.x,true});
                 } else {
-                    const int i=n.solid>=0 && axis<3 ? n.solid :
-                                n.beam>=0 ? model.solid.node_count()+n.beam : -1;
+                    const int i=n.beam>=0 ? model.solid.node_count()+n.beam :
+                                axis<3 ? n.solid : -1;
                     if (i<0) throw std::runtime_error("LOAD_NODE requires an active degree of freedom");
                     out.nodes.push_back({i,axis,history(a[2]),scale(a[3])});
                 }
@@ -796,20 +918,45 @@ class Reader {
 
     void read_section(const std::string& key, DeckLocation header) {
         require_data();
-        double v[2]{};
-        fields(line,v,2,10);
-        const int id = integer(v[0]), form = v[1]==0 ? 1 : integer(v[1]);
-        if (id<=0) throw std::runtime_error("Invalid section ID");
         const bool beam = key=="*SECTION_BEAM";
-        where = header;
-        if (form!=1 && (beam || (form!=2 && form!=10 && form!=13 && form!=15))) {
+        const bool shell = key=="*SECTION_SHELL";
+        auto a=card(beam || shell ? 8 : 2);
+        const int id=integer(a[0]), form=a[1]==0 ? (shell ? 2 : 1) : integer(a[1]);
+        a.values[1]=form;
+        const auto next_line=where;
+        where=header;
+        if (id<=0) throw std::runtime_error("Invalid section ID");
+        const bool supported=shell ? (form==2 || form==4) :
+            beam ? (form==1 || form==2 || form==3 || form==6) :
+                   (form==1 || form==2 || form==10 || form==13 || form==15);
+        if (!supported) {
             classify(key,KeywordSupport::UnsupportedBlocker,"ELFORM="+std::to_string(form));
+            where=next_line;
             return;
         }
         classify(key,KeywordSupport::Supported);
-        next();
-        if (beam) diameters[id] = card(1)[0];
-        else solid_sections[id] = form;
+        where=next_line;
+        if (beam || shell) {
+            const auto b=data() ? card() : Card{};
+            if (beam && !b.count && !(form==1 && a[3]<0))
+                throw std::runtime_error("Missing beam section dimensions");
+            if (!(beam ? beam_sections : shell_sections).emplace(id,Section{a,b}).second)
+                throw std::runtime_error("Duplicate section ID");
+        } else solid_sections[id] = form;
+    }
+
+    void read_integration() {
+        BeamRule r{};
+        r.header=card(5);
+        const int id=integer(r.header[0]), nip=integer(r.header[1]), type=integer(r.header[3]);
+        if (id<=0 || nip<0 || nip>32 || (type!=0 && type!=1 && type!=5))
+            throw std::runtime_error("Expected up to 32 beam fibers or ICST=1 or 5");
+        if (type) r.dims=card(8,4);
+        else {
+            if (!nip) throw std::runtime_error("Missing beam fibers");
+            for (int j=0; j<nip; ++j) r.fibers.push_back(card(4,3));
+        }
+        if (!rules.emplace(id,std::move(r)).second) throw std::runtime_error("Duplicate beam IRID");
     }
 
     void block(const std::string& key, DeckLocation header) {
@@ -818,6 +965,11 @@ class Reader {
         else if (key=="*NODE") read_nodes();
         else if (key=="*ELEMENT_SOLID" || key=="*ELEMENT_SOLID_TET4") read_solids(key=="*ELEMENT_SOLID_TET4");
         else if (key=="*ELEMENT_BEAM") read_beams();
+        else if (key=="*ELEMENT_SHELL" || key=="*ELEMENT_SHELL_THICKNESS")
+            read_shells(key=="*ELEMENT_SHELL_THICKNESS");
+        else if (key=="*ELEMENT_DISCRETE") read_discrete();
+        else if (key=="*ELEMENT_MASS" || key=="*ELEMENT_MASS_NODE_SET")
+            read_masses(key=="*ELEMENT_MASS_NODE_SET");
         else if (key=="*INITIAL_STRESS_SOLID") read_solid_stress();
         else if (key=="*INITIAL_STRESS_BEAM") read_beam_stress();
         else if (key=="*PART") {
@@ -826,8 +978,22 @@ class Reader {
                 where=a.source;
                 throw std::runtime_error("Duplicate part ID");
             }
-        } else if (key=="*SECTION_SOLID" || key=="*SECTION_BEAM") {
+        } else if (key=="*SECTION_SOLID" || key=="*SECTION_BEAM" || key=="*SECTION_SHELL") {
             read_section(key,header);
+        } else if (key=="*INTEGRATION_BEAM") read_integration();
+        else if (key=="*SECTION_DISCRETE") {
+            const auto a=card(6), b=data() ? card(2) : Card{};
+            if (a[0]<=0 || !discrete_sections.emplace(integer(a[0]),Section{a,b}).second)
+                throw std::runtime_error("Invalid or duplicate discrete section");
+        } else if (key=="*CONTROL_SHELL") {
+            const auto a=card(2);
+            info.wrpang=a[0] ? a[0] : 20.;
+            info.esort=integer(a[1]);
+            if (info.esort!=0 && info.esort!=1)
+                throw std::runtime_error("Only C0 triangle sorting (ESORT=0/1) is supported");
+            if (data()) info.intgrd=integer(card(2)[1]);
+            if (info.intgrd!=0 && info.intgrd!=1)
+                throw std::runtime_error("Expected Gauss or Lobatto quadrature (INTGRD=0/1)");
         } else if (key=="*HOURGLASS") {
             auto a = card(6);
             // Some compact decks omit HGID and start with IHQ, QM.
@@ -840,6 +1006,12 @@ class Reader {
         else if (key=="*MAT_CSCM_CONCRETE" || key=="*MAT_159_CONCRETE") read_cap(true);
         else if (key=="*MAT_CONCRETE_DAMAGE_REL3" || key=="*MAT_072R3") read_material(Kind::KC);
         else if (key=="*MAT_RIGID" || key=="*MAT_020") read_material(Kind::Rigid);
+        else if (key=="*MAT_CABLE_DISCRETE_BEAM" || key=="*MAT_071") read_material(Kind::Cable);
+        else if (key=="*MAT_SPRING_ELASTIC" || key=="*MAT_S01") read_material(Kind::S01);
+        else if (key=="*MAT_DAMPER_VISCOUS" || key=="*MAT_S02") read_material(Kind::S02);
+        else if (key=="*MAT_SPRING_NONLINEAR_ELASTIC" || key=="*MAT_S04") read_material(Kind::S04);
+        else if (key=="*MAT_DAMPER_NONLINEAR_VISCOUS" || key=="*MAT_S05") read_material(Kind::S05);
+        else if (key=="*MAT_SPRING_INELASTIC" || key=="*MAT_S08") read_material(Kind::S08);
         else if (key=="*MAT_ADD_EROSION") read_erosion();
         else if (key=="*DEFINE_CURVE") read_curve();
         else if (key=="*DEFINE_BOX") {
@@ -949,7 +1121,8 @@ class Reader {
             const auto support = key.support();
             const auto& name = key.name;
             // Sections are classified after reading their ELFORM field.
-            if (name!="*SECTION_SOLID" && name!="*SECTION_BEAM" && name!="*LOAD_BLAST_ENHANCED")
+            if (name!="*SECTION_SOLID" && name!="*SECTION_BEAM" && name!="*SECTION_SHELL" &&
+                name!="*LOAD_BLAST_ENHANCED")
                 classify(name,support);
             if (name=="*END") {
                 if (!source.close()) break;
@@ -1143,6 +1316,61 @@ class Reader {
         return rigid_locks(integer(b[1]),integer(b[2]));
     }
 
+    // Resolve these connectivities before compacting either node space.
+    // A discrete support needs its DOFs even if it has no tributary mass.
+    void partition_surfaces_and_links(std::set<int>& rigid_pids) {
+        std::size_t kept=0;
+        for (auto e : shells) {
+            if (deleted_parts.count(e.pid)) continue;
+            where=e.source;
+            const auto& p=lookup(parts,e.pid,"shell part");
+            const auto& sec=lookup(shell_sections,p.section,"shell section");
+            const bool rigid=lookup(materials,p.mid,"shell material").kind==Kind::Rigid;
+            // ESORT=1 and the default both promote a repeated fourth corner
+            // to the C0 triangle. ELFORM=4 also accepts three explicit NIDs.
+            if (sec.header[1]==4) e.count=3;
+            for (int j=0; j<e.count; ++j) {
+                const int n=lookup(node_ids,e.n[j],"shell node");
+                if (std::find(e.n,e.n+j,n)!=e.n+j)
+                    throw std::runtime_error("Repeated shell corner");
+                e.n[j]=n;
+                if (!rigid) nodes[n].beam=0;
+            }
+            if (e.count==3) e.n[3]=e.n[2];
+            if (rigid) {
+                rigid_pids.insert(e.pid);
+                rigid_shells.push_back(e);
+            } else shells[kept++]=e;
+        }
+        shells.resize(kept);
+        kept=0;
+        for (auto e : discretes) {
+            if (deleted_parts.count(e.pid)) continue;
+            where=e.source;
+            e.a=lookup(node_ids,e.a,"discrete node");
+            e.b=lookup(node_ids,e.b,"discrete node");
+            nodes[e.a].beam=nodes[e.b].beam=0;
+            discretes[kept++]=e;
+        }
+        discretes.resize(kept);
+        for (const auto& m : masses) {
+            if (deleted_parts.count(m.pid)) continue;
+            where=m.source;
+            auto add=[&](int nid) {
+                const int n=lookup(node_ids,nid,"mass node");
+                nodes[n].beam=0;
+                model.point_masses.push_back({n,T(m.value),m.pid});
+            };
+            if (m.set) {
+                for (int nid : lookup(node_sets,m.id,"mass node set")) add(nid);
+            } else add(m.id);
+        }
+        info.shell_count=shells.size();
+        info.rigid_shell_count=rigid_shells.size();
+        info.discrete_count=discretes.size();
+        info.mass_count=model.point_masses.size();
+    }
+
     int partition() {
         for (const auto& h : early_beam_stress) {
             where=h.source;
@@ -1228,6 +1456,7 @@ class Reader {
             beams[kept++]=b;
         }
         beams.resize(kept);
+        partition_surfaces_and_links(rigid_pids);
         if (info.imported_beam_stress_count) history.resize(kept);
         else history.clear();
         info.raw_node_count=nodes.size();
@@ -1235,7 +1464,8 @@ class Reader {
         info.rigid_solid_count=rigid_solids.size();
         info.beam_count=beams.size();
         info.rigid_beam_count=rigid_beams.size();
-        if (solids.empty() && beams.empty() && rigid_solids.empty() && rigid_beams.empty())
+        if (solids.empty() && beams.empty() && rigid_solids.empty() && rigid_beams.empty() &&
+            shells.empty() && rigid_shells.empty() && discretes.empty() && model.point_masses.empty())
             throw std::runtime_error("No active elements");
 
         int plate_pid=0;
@@ -1288,6 +1518,10 @@ class Reader {
             const int pid=integer(c.first[0]);
             if (pid<=0 || pid==plate_pid || !rigid_pids.insert(pid).second)
                 throw std::runtime_error("Invalid or duplicate CNRB PID");
+            for (int nid : lookup(node_sets,integer(c.first[2]),"CNRB node set")) {
+                auto& n=nodes[lookup(node_ids,nid,"rigid node")];
+                if (n.solid<0) n.beam=0;
+            }
         }
         for (const auto& pair : rigid_merges) {
             where=pair.source;
@@ -1301,7 +1535,8 @@ class Reader {
             body_index.emplace(pid,int(model.rigid_bodies.size()));
             auto& spec=model.rigid_bodies.emplace_back();
             spec.pid=pid;
-            if (parts.count(pid)) spec.locks=constraints(materials.at(parts.at(pid).mid).b);
+            if (parts.count(pid) && materials.at(parts.at(pid).mid).kind==Kind::Rigid)
+                spec.locks=constraints(materials.at(parts.at(pid).mid).b);
         }
         if (coupled) model.contact_body=body(plate_pid);
         return plate_pid;
@@ -1319,8 +1554,10 @@ class Reader {
             if (n.beam>=0) {
                 n.beam = int(model.beam_x.size());
                 model.beam_x.push_back(x);
+                if (n.solid>=0) model.shared_nodes.push_back({n.solid,n.beam});
             }
         }
+        for (auto& p : model.point_masses) p.node=nodes[p.node].beam;
         if (!es) return;
         const int ns = m.node_count();
         m.bc.resize(ns);
@@ -1342,6 +1579,99 @@ class Reader {
         m.validate();
     }
 
+    BeamMaterial<T> steel_material(int mid) {
+        const auto& mat=lookup(materials,mid,"material");
+        where=mat.a.source;
+        SolverConfig law;
+        law.young=mat.a[2];
+        steel(mat,law);
+        law.validate();
+        auto b=beam_material<T>(mat,law);
+        if (!beam_strength.count(mid))
+            beam_strength[mid]={law.src,law.srp,
+                structural_detail::append(model.beam_tables,law.hardening),
+                structural_detail::append(model.beam_tables,law.rate)};
+        b.dynamic=beam_strength.at(mid);
+        return b;
+    }
+
+    template<class U>
+    void integrate_section(BeamMaterial<U>& b, const BeamRule& rule) {
+        where=rule.header.source;
+        const auto& d=rule.dims;
+        const int type=integer(rule.header[3]);
+        if (!type) {
+            // The manual rule is normalized to the TS1 x TT1 bounding box.
+            // RA is the material fraction, WF is relative to the net area.
+            b.A=b.b*b.h*U(scale(rule.header[2]));
+            for (const auto& p : rule.fibers) {
+                where=p.source;
+                if (p[3] || std::abs(p[0])>1. || std::abs(p[1])>1. || p[2]<=0)
+                    throw std::runtime_error("Expected normalized single-material beam fibers");
+                b.fibers[b.nfiber++]={b.A*U(p[2]),b.b*U(.5*p[0]),b.h*U(.5*p[1])};
+            }
+            return;
+        }
+        // Integrate each non-overlapping flange and web with a 2x2 Gauss
+        // rule. This preserves both bending inertias even for thin walls.
+        const double width=d[0], tf=d[1], depth=d[2], tw=d[3], web=depth-2*tf;
+        if (!(width>(type==1 ? tw : 2*tw) && tf>0 && tw>0 && web>0))
+            throw std::runtime_error("Invalid I/box beam dimensions");
+        b.b=U(width);
+        b.h=U(depth);
+        auto rect=[&](double w,double h,double y,double z) {
+            const double g=.5/std::sqrt(3.);
+            for (int j=0; j<4; ++j) {
+                const U a=U(.25*w*h);
+                b.fibers[b.nfiber++]={a,U(y+(j&2 ? g : -g)*w),U(z+(j&1 ? g : -g)*h)};
+                b.A+=a;
+            }
+        };
+        rect(width,tf,0,.5*(depth-tf));
+        rect(width,tf,0,-.5*(depth-tf));
+        if (type==1) {
+            rect(tw,web,0,0);
+            b.J=U((2*width*tf*tf*tf+web*tw*tw*tw)/3.);
+        } else {
+            rect(tw,web,.5*(width-tw),0);
+            rect(tw,web,-.5*(width-tw),0);
+            const double a=(width-tw)*(depth-tf);
+            b.J=U(2*a*a/((width-tw)/tf+(depth-tf)/tw));
+        }
+    }
+
+    template<class U>
+    void section_properties(BeamMaterial<U>& b, const Section& sec) {
+        const auto& a=sec.header;
+        const auto& d=sec.data;
+        where=a.source;
+        b.elform=integer(a[1]);
+        if (b.elform==1 || b.elform==2) b.shrf=U(scale(a[2]));
+        if (b.elform==1) {
+            // Older compact rebar decks supplied only a diameter. A full
+            // card uses CST=0 for a rectangle and CST=1 for a tube.
+            b.cst=(a.count<5 && !d[2] && a[3]>=0) ? 1 : integer(a[4]);
+            if (a[3]<0 || b.cst==0) {
+                b.b=U(d[0]);
+                b.h=U(d[2]);
+                if (a[3]<0) integrate_section(b,lookup(rules,integer(-a[3]),"beam integration"));
+                else set_rectangular_quadrature(b,integer(a[3]));
+            } else {
+                b.D=U(d[0]);
+                b.inner=U(d[2]);
+            }
+        } else if (b.elform==2) {
+            b.A=U(d[0]); b.Iss=U(d[1]); b.Itt=U(d[2]); b.J=U(d[3]);
+        } else if (b.elform==3) b.A=U(d[0]);
+        else {
+            // R12 discrete beam: VOL, INER, CID, CA, OFFSET. Keep VOL
+            // separate from CA, including the compact one-field variant.
+            b.A=U(d[3]>0 ? d[3] : d[0]);
+            b.volume=U(d[0]>0 ? d[0] : 0);
+        }
+        b.validate();
+    }
+
     void make_beams() {
         model.beams.reserve(beams.size());
         model.beam_ids.reserve(beams.size());
@@ -1353,20 +1683,21 @@ class Reader {
             where=part.source;
             if (!by_part.count(raw.pid)) {
                 const auto& mat=lookup(materials,part.mid,"material");
-                SolverConfig law;
-                law.young=mat.a[2];
-                steel(mat,law);
-                law.validate();
-                auto b=beam_material<T>(mat,lookup(diameters,part.section,"beam section"),law);
-                if (!beam_strength.count(part.mid))
-                    beam_strength[part.mid]={law.src,law.srp,
-                        structural_detail::append(model.beam_tables,law.hardening),
-                        structural_detail::append(model.beam_tables,law.rate)};
-                b.dynamic=beam_strength.at(part.mid);
+                const auto& sec=lookup(beam_sections,part.section,"beam section");
+                BeamMaterial<T> b;
+                if (sec.header[1]==6) {
+                    if (mat.kind!=Kind::Cable) throw std::runtime_error("ELFORM=6 requires MAT_071");
+                    const auto& a=mat.a;
+                    where=a.source;
+                    b.rho=T(a[1]); b.E=T(a[2]);
+                    if (a[3]>0) b.cable=structural_detail::append(model.beam_tables,curve(a[3]));
+                    b.f0=T(a[4]); b.tmax=T(a[5]); b.tramp=T(a[6]); b.lread=T(a[7]);
+                } else b=steel_material(part.mid);
+                section_properties(b,sec);
                 by_part.emplace(raw.pid,b);
             }
             BeamElement<T> b{nodes[raw.a].beam,nodes[raw.b].beam,by_part.at(raw.pid)};
-            if (raw.guide>0) {
+            if (raw.guide>0 && !b.mat.axial()) {
                 where=raw.source;
                 const auto x = nodes[raw.a].x;
                 const auto guide = nodes[lookup(node_ids,raw.guide,"beam director")].x-x;
@@ -1384,8 +1715,106 @@ class Reader {
         states.resize(beams.size());
         for (std::size_t e=0; e<beams.size(); ++e) {
             const auto& b = model.beams[e];
+            if (states[e].length && b.mat.fiber_count()!=4)
+                throw std::runtime_error("*INITIAL_STRESS_BEAM requires four section points");
             if (!states[e].length)
                 states[e] = make_beam_state(b,model.beam_x[b.b]-model.beam_x[b.a]);
+            else if (b.mat.fiber_count()!=4)
+                throw std::runtime_error("Initial beam stress requires four section fibers");
+        }
+    }
+
+    double thickness(const Shell& e, const Section& sec) const {
+        double sum=0;
+        for (int j=0; j<e.count; ++j) {
+            // At the one in-plane station h is the corner average.
+            const double t=e.thickness[j] ? e.thickness[j] : e.thickness[0] ? e.thickness[0] :
+                           sec.data[j] ? sec.data[j] : sec.data[0];
+            if (!(t>0)) throw std::runtime_error("Missing or invalid shell thickness");
+            sum+=t;
+        }
+        return sum/e.count;
+    }
+
+    void make_shells() {
+        Table<ShellElement<T>> by_part;
+        model.shells.reserve(shells.size());
+        for (const auto& raw : shells) {
+            const auto& p=parts.at(raw.pid);
+            const auto& sec=shell_sections.at(p.section);
+            const auto it=by_part.try_emplace(raw.pid);
+            if (it.second) {
+                auto& e=it.first->second;
+                e.mat=steel_material(p.mid);
+                e.lobatto=info.intgrd==1;
+                where=sec.header.source;
+                if (sec.header[2]) e.shrf=T(sec.header[2]);
+                if (sec.header[3]) e.nip=integer(sec.header[3]);
+                if (!(e.shrf>0 && e.nip>=2 && e.nip<=9))
+                    throw std::runtime_error("Expected SHRF>0 and 2..9 shell integration points");
+                if (p.hg || hourglass.size()==1) {
+                    const auto& a=hourglass.size()==1 && (!p.hg || hourglass.count(0)) ?
+                        hourglass.begin()->second : lookup(hourglass,p.hg,"shell hourglass");
+                    if (a[1]) e.ihq=integer(a[1]);
+                    if (a[2]) e.qh=T(a[2]);
+                }
+            }
+            where=raw.source;
+            auto e=it.first->second;
+            e.h=T(thickness(raw,sec));
+            e.count=raw.count;
+            for (int a=0; a<4; ++a) e.node[a]=nodes[raw.n[a]].beam;
+            model.shells.push_back(e);
+            model.shell_ids.push_back(raw.eid);
+            model.shell_part_id.push_back(raw.pid);
+        }
+    }
+
+    void make_discrete() {
+        Table<DiscreteElement<T>> by_part;
+        model.discrete.reserve(discretes.size());
+        auto pack=[&](double id) { return structural_detail::append(model.beam_tables,curve(id)); };
+        for (const auto& raw : discretes) {
+            where=raw.source;
+            const auto it=by_part.try_emplace(raw.pid);
+            if (it.second) {
+                auto& e=it.first->second;
+                const auto& p=lookup(parts,raw.pid,"discrete part");
+                const auto& sec=lookup(discrete_sections,p.section,"discrete section");
+                where=sec.header.source;
+                e.dro=integer(sec.header[1]);
+                if (e.dro<0 || e.dro>3) throw std::runtime_error("Expected DRO=0..3");
+                const auto& mat=lookup(materials,p.mid,"discrete material");
+                const auto& a=mat.a;
+                where=a.source;
+                if (mat.kind==Kind::S01 || mat.kind==Kind::S02) {
+                    e.kind=mat.kind==Kind::S01 ? 1 : 2;
+                    e.k=T(a[1]);
+                } else if (mat.kind==Kind::S04) {
+                    e.kind=4;
+                    e.curve=pack(a[1]);
+                    if (a[2]) e.rate_scale=pack(a[2]);
+                } else if (mat.kind==Kind::S05) {
+                    e.kind=5;
+                    e.curve=pack(a[1]);
+                } else if (mat.kind==Kind::S08) {
+                    e.kind=8;
+                    e.curve=pack(a[1]);
+                    e.k=T(a[2]);
+                    e.ctf=integer(scale(a[3]));
+                } else throw std::runtime_error("Expected spring or damper material");
+            }
+            where=raw.source;
+            if (raw.vid) throw std::runtime_error("Only VID=0 is supported for discrete elements");
+            auto e=it.first->second;
+            e.a=nodes[raw.a].beam;
+            e.b=nodes[raw.b].beam;
+            e.scale=T(raw.factor);
+            e.pf=T(raw.preload);
+            e.offset=T(raw.offset);
+            model.discrete.push_back(e);
+            model.discrete_ids.push_back(raw.eid);
+            model.discrete_part_id.push_back(raw.pid);
         }
     }
 
@@ -1442,18 +1871,31 @@ class Reader {
             const auto& part=parts.at(e.pid);
             where=part.source;
             BeamMaterial<double> section;
-            section.D=lookup(diameters,part.section,"beam section");
+            section_properties(section,lookup(beam_sections,part.section,"beam section"));
             const double rho=materials.at(part.mid).a[1];
             where=e.source;
             const int i=body(e.pid);
             const auto chord=nodes[e.b].x-nodes[e.a].x;
             const double mass=rho*section.area()*std::sqrt(dot(chord,chord));
-            if (!(section.D>0 && mass>0 && std::isfinite(mass)))
+            if (!(mass>0 && std::isfinite(mass)))
                 throw std::runtime_error("Invalid rigid beam section or mass");
             const double rotary=.5*mass*beam_gyration2(section);
             add_point(i,e.pid,e.a,.5*mass,rotary);
             add_point(i,e.pid,e.b,.5*mass,rotary);
             model.rigid_bodies[i].rotary_inertia+=mass*beam_gyration2(section);
+        }
+        for (const auto& e : rigid_shells) {
+            where=e.source;
+            const auto& p=parts.at(e.pid);
+            const double h=thickness(e,shell_sections.at(p.section));
+            const auto n=cross(nodes[e.n[2]].x-nodes[e.n[0]].x,nodes[e.n[3]].x-nodes[e.n[1]].x);
+            const double area=.5*std::sqrt(dot(n,n));
+            const double mass=area*h*materials.at(p.mid).a[1];
+            if (!(mass>0 && std::isfinite(mass))) throw std::runtime_error("Invalid rigid shell mass");
+            const double spin=mass*h*h/12;
+            const int i=body(e.pid);
+            for (int j=0; j<e.count; ++j) add_point(i,e.pid,e.n[j],mass/e.count,spin/e.count);
+            model.rigid_bodies[i].rotary_inertia+=spin;
         }
         auto attach=[&](int i,int nid) {
             const int n=lookup(node_ids,nid,"rigid node");
@@ -1485,8 +1927,8 @@ class Reader {
             if (indices.empty()) throw std::runtime_error("Empty rigid body");
             for (int n : indices) {
                 if (assigned[n]++) throw std::runtime_error("Node belongs to multiple unmerged rigid bodies");
-                if (nodes[n].solid>=0) spec.solid_nodes.push_back(nodes[n].solid);
                 if (nodes[n].beam>=0) spec.beam_nodes.push_back(nodes[n].beam);
+                else if (nodes[n].solid>=0) spec.solid_nodes.push_back(nodes[n].solid);
             }
         }
         for (const auto& a : rigid_loads) {
@@ -1568,6 +2010,7 @@ class Reader {
         model.part_sets=std::move(part_sets);
         model.solid_bc.resize(model.solid.node_count());
         model.beam_bc.resize(model.beam_x.size());
+        std::vector<unsigned char> rigid_masks(members.empty() ? 0 : nodes.size());
         for (const auto& bc : boundaries) {
             const auto& v = bc.data;
             where=v.source;
@@ -1601,18 +2044,27 @@ class Reader {
                     if (v[i+2]!=0) mask |= static_cast<unsigned char>(1<<i);
             }
             const auto apply = [&](int nid) {
-                const auto& n = nodes[lookup(node_ids,nid,"boundary node")];
+                const int i=lookup(node_ids,nid,"boundary node");
+                const auto& n=nodes[i];
                 if (bc.motion) {
                     if (n.solid>=0 && axis<3) model.solid_motion.push_back({n.solid,axis,c,v[2]==0});
                     if (n.beam>=0) model.beam_motion.push_back({n.beam,axis,c,v[2]==0});
                 } else {
                     if (n.solid>=0) model.solid_bc[n.solid] |= static_cast<unsigned char>(mask&7);
                     if (n.beam>=0) model.beam_bc[n.beam] |= mask;
+                    if (!rigid_masks.empty()) rigid_masks[i] |= mask;
                 }
             };
             if (bc.set) {
                 for (int n : lookup(node_sets,id,"node set")) apply(n);
             } else apply(id);
+        }
+        // A rigid kick bypasses nodal kicks. Preserve DOFs fixed uniformly
+        // on the whole cluster, without promoting a single pin to a clamp.
+        for (std::size_t i=0; i<members.size(); ++i) {
+            unsigned char common=63;
+            for (int n : members[i]) common &= rigid_masks[n];
+            model.rigid_bodies[i].locks |= common;
         }
     }
 
@@ -1634,7 +2086,10 @@ public:
         result.raw_node_count = nodes.size();
         result.raw_solid_count = solids.size();
         result.raw_beam_count = beams.size();
-        result.raw_element_count = solids.size()+beams.size();
+        result.raw_shell_count = shells.size();
+        result.raw_discrete_count = discretes.size();
+        result.raw_mass_count = masses.size();
+        result.raw_element_count = solids.size()+beams.size()+shells.size()+discretes.size()+masses.size();
         result.part_count = parts.size();
         result.curve_count = curves.size();
         result.files = std::move(source.files);
@@ -1647,6 +2102,8 @@ public:
             const int rigid_pid = partition();
             mesh();
             make_beams();
+            make_shells();
+            make_discrete();
             controls(rigid_pid);
             model.cfg.validate();
             if (summary) *summary = std::move(info);

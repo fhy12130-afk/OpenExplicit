@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.6.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.7.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -33,7 +33,9 @@
 
 ---
 
-## 核心架构与已落地特性（v0.6.0）
+## 核心架构与已落地特性（v0.7.0）
+
+M7 增加四边形壳、三角壳、通用截面梁、桁架、预应力索、离散弹簧和阻尼器。可直接运行[混合结构算例](examples/m7_mixed.k)和[单自由度振子](examples/m7_sdof.k)。[验证记录](STRUCTURAL.md#m7-verification)列出了加载曲线采样对反力的影响，以及 25 ms 位移与给定 R12 数据的差异。
 
 M6 支持 MAT_024 钢材、MAT_159 混凝土、应变率效应、ConWep 爆炸荷载、面压力、初速度、多准则侵蚀和无反射边界。可从[钢筋混凝土板算例](examples/m6_rc_panel.k)开始，参阅[单位约定、R12 对照结果与验证范围](STRUCTURAL.md#m6-dynamic-materials-and-loads)。
 

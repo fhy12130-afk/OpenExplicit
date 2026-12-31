@@ -50,8 +50,12 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
 - [x] ConWep 地爆（`BLAST=1`）与空爆（`BLAST=2`）斜入射冲击波（`*LOAD_BLAST_ENHANCED` + `*LOAD_BLAST_SEGMENT[_SET]`，压力与冲量对 R12 偏差 `0.015%–0.40%`）、瞬态跟随面压力（`*LOAD_SEGMENT[_SET]`）、曲线节点力/力矩、初速度场（`*INITIAL_VELOCITY[_GENERATION]`）与 Lysmer-Kuhlemeyer 无反射透射边界（`*BOUNDARY_NON_REFLECTING`）。参阅[算例与验证范围](STRUCTURAL.md#m6-dynamic-materials-and-loads)。
 - [x] 全平台 CPU 多线程（macOS / Linux GCC 13 / Windows MSVC）与 NVIDIA RTX 4080 CUDA GPU 对照及中场重启逐比特/机器精度验证。
 
-## v0.7 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式全子集演进计划
-- [ ] **M7 (`v0.7.0`) · 工程结构单元层**：4 节点 Belytschko-Tsay 壳（`ELFORM=2`）与 `C0` 三角壳（`ELFORM=4`）、通用矩形/箱形/工字钢截面 Hughes-Liu 梁与桁架（`ELFORM=3`）、只拉预应力钢束索（`ELFORM=6` + `*MAT_071`）及离散弹簧/粘滞阻尼器（`*ELEMENT_DISCRETE`）。
+## M7 · 工程结构单元层：板壳、多截面梁与桁架、只拉预应力钢束索与离散弹簧阻尼器（已完成 · `v0.7.0`）
+- [x] 4 节点 Belytschko-Tsay 壳（`ELFORM=2`，含扭曲翘曲修正、钻孔刚度与正交沙漏控制）与 3 节点 `C0` 三角壳（`ELFORM=4`）、`NIP=2..9` 厚度分层平面应力弹塑性（`*MAT_001` / `*MAT_003` / 率敏感 `*MAT_024`）、壳面跟随压力与 ConWep 爆炸冲击波加载。
+- [x] 矩形/圆管/工字形/箱形与截面合力梁（`ELFORM=1,2` + `*INTEGRATION_BEAM`）、三维轴力桁架（`ELFORM=3`）、只拉预应力钢束索（`ELFORM=6` + `*MAT_071`）、离散弹簧/粘滞与非线性滞回阻尼器（`*ELEMENT_DISCRETE` `S01/S02/S04/S05/S08`）及集中节点质量（`*ELEMENT_MASS[_NODE_SET]`）。
+- [x] 跨实体-板壳-梁索-离散-刚体共用物理节点 6-DOF 统一耦合装配、`1×` 真实变形尺度原生壳/线单元 VTK 导出、向后兼容 v1–v3 的 v4 无损断点续算，以及全平台多线程 CPU 与 NVIDIA RTX 4080 CUDA GPU 对照验证（参阅[混合结构算例](examples/m7_mixed.k)与[验证记录](STRUCTURAL.md#m7-verification)）。
+
+## v0.8 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式子集演进计划
 - [ ] **M8 (`v0.8.0`) · GPU `LBVH` 通用三维多体接触层**：可变形体-可变形体 / 刚体-可变形体 `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE`、`NODES_TO_SURFACE`、`AUTOMATIC_SINGLE_SURFACE` 自接触、`ERODING_SURFACE_TO_SURFACE` 侵蚀实时外表面重构与 `TIED` 异构网格绑定接触。
 - [ ] **M9 (`v0.9.0`) · 现代二进制场与双向重启动生态**：零依赖二进制 XML `.vtu` + `.pvd` 严格 `1×` 真实变形尺度时间序列动画、LS-DYNA 兼容 `glstat/matsum/spcforc/rcforc/rbdout/nodout/secforc/elout` 时程 CSV 与完整双向 `dynain` 导出接棒。
 - [ ] **M10 (`v1.0.0`) · 12 工况跨领域工程盲测验证矩阵与 `v1.0.0` 正式版发布**。
