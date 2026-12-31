@@ -401,6 +401,7 @@ FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
     const double max_inc=p.incre>0 ? p.incre : (p.alpha-p.lambda)/(4*p.G);
     const int n=int(fmin(256.,fmax(1.,ceil(dt*sqrt(kc_detail::norm2(d))/max_inc))));
     const double step=dt/n;
+    const T initial_dt=h.dt, initial_dc=h.dc;
     for (int k=0; k<n; ++k) {
         double dev[6];
         for (int j=0; j<6; ++j) {
@@ -459,6 +460,14 @@ FHY_HD inline void advance_cscm(const CSCMParams& p, CSCMState<T>& h, T* stress,
             // Compaction alone cannot initiate fracture.
             if (r.I<0 || (de<=0 && r.q>0)) soften(p,h,strain,ep,r,p.young()*rate*eta);
         }
+    }
+    // FHWA-HRT-05-062 ch. 2, following Fig. 46: the 10% maximum
+    // increment is per physical time step. The return-map subincrements
+    // can each reach that cap. Bound the two irreversible histories before
+    // crack closure, which can legitimately switch the active damage by more.
+    if (n>1) {
+        h.dt=T(fmin(double(h.dt),double(initial_dt)+.1));
+        h.dc=T(fmin(double(h.dc),double(initial_dc)+.1));
     }
     const bool closed=trace(vp)<0 && (p.recov<10 || trace(strain)<0);
     const double recover=p.recov>=10 ? p.recov-10 : p.recov;

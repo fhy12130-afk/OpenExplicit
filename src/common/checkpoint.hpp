@@ -254,7 +254,7 @@ struct Checkpoint {
             topology_hash != checkpoint_detail::topology(m) ||
             setup_hash != checkpoint_detail::setup(m,c))
             throw std::runtime_error("Checkpoint mesh, material or integration settings mismatch");
-        validate(m.node_count(),m.element_count());
+        validate(m.node_count(),m.element_count(),true);
     }
 
     // Only the first kick consumes this field. A nodal sum has no unique
@@ -280,6 +280,8 @@ struct Checkpoint {
 template<class T>
 struct BarOutput {
     OutputSchedule schedule{};
+    RuntimeControl* control=nullptr; // host only, polled at completed step/batch boundaries
+    bool plot_energy=false;
     virtual bool needs_full_state() const { return true; }
     virtual ~BarOutput() = default;
     virtual void append(const Checkpoint<T>& state,unsigned mask,double external_work)=0;
@@ -309,7 +311,8 @@ void payload(State& s, IO transfer) {
 template<class T>
 void save_checkpoint(const std::string& path, const Checkpoint<T>& s) {
     using namespace checkpoint_detail;
-    s.validate(s.u.size()/3,s.ie.size());
+    // sw1 may run after initialization and before the first kick.
+    s.validate(s.u.size()/3,s.ie.size(),true);
     const Header h{{'F','H','Y','C','K','P','T','1'},1,sizeof(T),
                    std::uint32_t(s.material),std::uint32_t(s.assembly),
                    std::uint32_t(s.u.size()/3),std::uint32_t(s.ie.size()),

@@ -19,6 +19,13 @@ namespace fhy {
 
 struct SharedNode { int solid, beam; };
 
+// Directional contact pass, slave node and ordered host NIDs. The local
+// face index can change when an updated mesh exposes interior segments.
+struct RestartSpring {
+    int group, domain, nid, host[4], side;
+    Vec<double> slip;
+};
+
 template<class T>
 struct PointMass { int node; T mass; int pid=0; };
 
@@ -83,6 +90,7 @@ struct StructuralModel {
     std::vector<Vec<T>> solid_v, beam_v, beam_omega, beam_load, beam_torque;
     std::string initial_stress_solid, initial_stress_beam;
     std::vector<int> beam_ids; // optional external EIDs for dynain
+    std::vector<int> beam_guide_ids; // external orientation nodes, 0 if absent
     bool cbis = false;
     int ncoup = 2;
     bool contact = false;
@@ -100,6 +108,12 @@ struct StructuralModel {
     std::vector<BeamState<T>> initial_beam_data;
     std::vector<ShellState<T>> initial_shell_data;
     std::vector<unsigned char> initial_beam_alive, initial_shell_alive;
+    // An updated-geometry dynamic restart retains the original lumped
+    // inertia, including contributions from subsequently eroded elements.
+    std::vector<T> restart_solid_mass, restart_beam_mass, restart_shell_mass;
+    std::vector<double> restart_solid_scale, restart_beam_scale, restart_shell_scale;
+    std::vector<RestartSpring> restart_springs;
+    std::map<int,Vec<double>> restart_contact_reference;
     std::vector<T> initial_discrete_plastic;
     // Empty tables use cfg for all elements. Otherwise IDs index the table.
     std::vector<SolverConfig> solid_materials;
@@ -124,6 +138,7 @@ struct StructuralModel {
     DatabaseConfig database;
     double plot_dt = 0;
     bool springback = false;
+    std::string title;
 
     const SolverConfig& material(int e) const {
         if (solid_materials.empty()) return cfg;
@@ -163,6 +178,36 @@ struct StructuralState {
 
 struct PointMotion { Vec<double> u, v; };
 
+// Physical element masses used for output and stage transfer. The scale
+// applied by DT2MS is a separate, evolving field in StructuralState.
+template<class T>
+T reference_solid_mass(const StructuralModel<T>& m,std::size_t e) {
+    if (!m.restart_solid_mass.empty()) return m.restart_solid_mass.at(e);
+    const auto& a=m.solid;
+    const auto reference=[&](int i) { return Vec<T>{a.X0[i],a.Y0[i],a.Z0[i]}; };
+    Vec<T> x[8]{};
+    const auto origin=reference(a.nodes[e]);
+    for (int j=1; j<a.corners(int(e)); ++j) x[j]=reference(a.nodes[j*a.element_count()+e])-origin;
+    const auto& cfg=m.material(int(e));
+    const T rho=T(cfg.material==MaterialModel::KCConcrete ? cfg.kc.rho : cfg.rho);
+    return solid_geometry(a.form(int(e)),x).volume*rho;
+}
+
+template<class T>
+T reference_beam_mass(const StructuralModel<T>& m,std::size_t e) {
+    if (!m.restart_beam_mass.empty()) return m.restart_beam_mass.at(e);
+    const auto& b=m.beams[e];
+    const auto chord=m.beam_x[b.b]-m.beam_x[b.a];
+    return beam_mass(b,root(dot(chord,chord)));
+}
+
+template<class T>
+T reference_shell_mass(const StructuralModel<T>& m,const StructuralState<T>& s,std::size_t e) {
+    if (!m.restart_shell_mass.empty()) return m.restart_shell_mass.at(e);
+    const auto& h=m.shells[e];
+    return h.mat.rho*h.h*s.shell_state[e].area;
+}
+
 template<class T>
 PointMotion rigid_point_motion(const StructuralModel<T>& m, const StructuralState<T>& s,
                                std::size_t i, Vec<double> reference) {
@@ -194,13 +239,15 @@ PointMotion plate_point_motion(const StructuralModel<T>& m, const StructuralStat
 
 struct SectionForce {
     double concrete_axial_force, rebar_axial_force; // positive in compression
-    Vec<double> force{};
+    Vec<double> force{}, moment{}, centroid{}; // positive-side cut nodes, translated frame
 };
 
 // Synchronous host observer. References expire on return from append.
 template<class T>
 struct StructuralOutput {
     OutputSchedule schedule{};
+    RuntimeControl* control=nullptr; // host only, polled at completed step/batch boundaries
+    bool plot_energy=false;
     // General observers may inspect any field. The standard file writers
     // opt in to transferring only the arrays used by the selected tables.
     virtual bool needs_full_state() const { return true; }

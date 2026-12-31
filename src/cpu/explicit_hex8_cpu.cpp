@@ -1,3 +1,4 @@
+#include "io/runtime_control.hpp"
 #include "explicit_hex8_cpu.hpp"
 #include <algorithm>
 #include <cmath>
@@ -53,7 +54,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
 
     Result result;
     const auto schedule=output ? output->schedule : OutputSchedule{};
-    const unsigned first=schedule.enabled & (start_step ? OutputSchedule::plot : ~0u);
+    const unsigned first=schedule.enabled & (start_step ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u);
     const auto top=checkpoint_detail::actuator_nodes(m,schedule);
     std::vector<double> free_work(checkpoint_detail::free_work_needed(m,cfg,schedule) ? nn : 0);
     auto* const work_data=free_work.empty() ? nullptr : free_work.data();
@@ -69,12 +70,29 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         return work.total(kinetic);
     };
     if (!top.empty()) record_work(true);
-    if (schedule.enabled) state.stamp(m,cfg);
+    auto* const control=output ? output->control : nullptr;
+    if (schedule.enabled || control) state.stamp(m,cfg);
     if (first) output->append(state,first,work.external);
     auto interval = Clock::now();
     int& until_cfl = state.until_cfl;
     int until_sample = cfg.sample_every;
+    const auto sample=[&]() {
+        // Preserve summation order independently of the CPU thread count.
+        std::conditional_t<Plastic,PlasticTotals,Totals> sum{};
+        for (int n = 0; n < nn; ++n) sum.node(a,n,gather);
+        for (int e = 0; e < ne; ++e) sum.element(a,e);
+        result.samples.push_back(sum.sample(step,a,m.probes));
+    };
+    unsigned written=first;
+    double actuator=work.external;
     while (!step.finished(cfg)) {
+        if (control && control->poll([&](bool stop) {
+            const unsigned mask=OutputSchedule::sense | (stop ? schedule.enabled & ~written : 0u);
+            output->append(state,mask,std::accumulate(free_work.begin(),free_work.end(),actuator));
+        })) {
+            if (result.samples.empty() || result.samples.back().step!=step.step) sample();
+            break;
+        }
         const double previous=step.time;
         if (!checkpoint_detail::advance_bar(step,cfg,schedule))
             throw std::runtime_error("Time step cannot advance");
@@ -104,8 +122,9 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             if (min_length < DBL_MAX) step.stable_dt = min_length/double(mat.cp);
             until_cfl = cfg.cfl_every;
         }
-        const double actuator=top.empty() ? 0. : record_work(false);
+        actuator=top.empty() ? 0. : record_work(false);
         const auto mask=schedule.due(previous,step,step.finished(cfg));
+        written=mask;
         if (mask) {
             result.loop_seconds += std::chrono::duration<double>(Clock::now()-interval).count();
             output->append(state,mask,std::accumulate(free_work.begin(),free_work.end(),actuator));
@@ -113,11 +132,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         }
         if ((cfg.sample_every && --until_sample == 0) || step.finished(cfg)) {
             result.loop_seconds += std::chrono::duration<double>(Clock::now()-interval).count();
-            // Preserve summation order independently of the CPU thread count.
-            std::conditional_t<Plastic,PlasticTotals,Totals> sum{};
-            for (int n = 0; n < nn; ++n) sum.node(a,n,gather);
-            for (int e = 0; e < ne; ++e) sum.element(a,e);
-            result.samples.push_back(sum.sample(step,a,m.probes));
+            sample();
             until_sample = cfg.sample_every;
             interval = Clock::now();
         }

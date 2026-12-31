@@ -27,13 +27,17 @@ using structural_detail::rigid_detail::fp64;
 inline double norm(V a) { return std::sqrt(dot(a,a)); }
 
 struct Part {
-    double ke=0, ie=0, hg=0;
+    double ke=0, ie=0, hg=0, mass=0;
+    double eroded_ie=0, eroded_hg=0;
     V momentum{};
     int eroded=0;
 
-    void lump(double mass,V v,double inertia=0,V omega={}) {
-        ke+=.5*(mass*dot(v,v)+inertia*dot(omega,omega));
-        momentum=momentum+v*mass;
+    V velocity() const { return mass>0 ? momentum*(1./mass) : V{}; }
+
+    void lump(double amount,V v,double inertia=0,V omega={}) {
+        mass+=amount;
+        ke+=.5*(amount*dot(v,v)+inertia*dot(omega,omega));
+        momentum=momentum+v*amount;
     }
 };
 
@@ -62,18 +66,19 @@ inline int id(const std::vector<int>& ids,std::size_t i,int base=1) {
     return ids.empty() ? base+int(i) : ids.at(i);
 }
 
-} // namespace database_detail
+struct Energy {
+    std::map<int,Part> parts;
+    Part all;
+    double added=0, spring=0, slide=0, work=0, total=0;
+};
 
-// CSV selection uses external IDs. Every frame refers to one assembled
-// solver state. The mask independently schedules the eight databases in
-// DatabaseConfig::dt order. No integration takes place in this writer.
+// IDs, selections and energy accounting are common to CSV, LSDA, ASCII
+// and d3plot. Keep them independent of file format and output cadence.
 template<class T>
-class DatabaseWriter {
-    using V=database_detail::V;
-    using Probe=database_detail::Probe;
+class Samples {
+protected:
     using StateType=StructuralState<T>;
     const StructuralModel<T>& m;
-    std::array<database_detail::Csv,8> csv;
     std::vector<double> solid_mass, beam_mass;
     std::vector<Probe> probes;
     std::vector<std::size_t> solids, beams, shells;
@@ -86,20 +91,10 @@ class DatabaseWriter {
         using namespace database_detail;
         const auto& a=m.solid;
         const int ns=a.node_count(), es=a.element_count();
-        const auto reference=[&](int i) { return Vec<T>{a.X0[i],a.Y0[i],a.Z0[i]}; };
         solid_mass.reserve(es);
-        for (int e=0; e<es; ++e) {
-            Vec<T> x[8]{};
-            const auto origin=reference(a.nodes[e]);
-            for (int j=0; j<a.corners(e); ++j) x[j]=reference(a.nodes[j*es+e])-origin;
-            const auto& cfg=m.material(e);
-            const T rho=T(cfg.material==MaterialModel::KCConcrete ? cfg.kc.rho : cfg.rho);
-            solid_mass.push_back(solid_geometry(a.form(e),x).volume*rho);
-        }
-        for (const auto& b : m.beams) {
-            const auto dx=m.beam_x[b.b]-m.beam_x[b.a];
-            beam_mass.push_back(fhy::beam_mass(b,root(dot(dx,dx))));
-        }
+        for (int e=0; e<es; ++e) solid_mass.push_back(reference_solid_mass(m,e));
+        beam_mass.reserve(m.beams.size());
+        for (std::size_t e=0; e<m.beams.size(); ++e) beam_mass.push_back(reference_beam_mass(m,e));
 
         std::unordered_map<int,Probe> nodes;
         std::vector<int> indices(ns);
@@ -170,20 +165,48 @@ class DatabaseWriter {
         select(db.shells,m.shell_ids,m.shells.size(),shells);
     }
 
-    void energy(const StateType& s,unsigned mask) {
-        using namespace database_detail;
-        std::map<int,Part> parts;
+    double energy_ratio(const Energy& en) {
+        if (!started) { e0=en.total-en.work; started=true; }
+        return e0+en.work!=0 ? en.total/(e0+en.work) : (en.total==0 ? 1. : 0.);
+    }
+
+public:
+    explicit Samples(const StructuralModel<T>& model) : m(model) { prepare(); }
+
+    // Section forces on the positive end, expressed in the local frame.
+    // The half-chord force couple cancels from the end moment difference.
+    std::array<double,6> beam_resultants(const StateType& s,std::size_t i) const {
+        auto alive=s.beam_alive.at(i);
+        if (!alive) return {};
+        const auto& b=m.beams.at(i);
+        const auto& h=s.beam_state.at(i);
+        if (b.mat.axial()) return {double(h.point(0).stress.x*b.mat.area()),0,0,0,0,0};
+        BeamForces<T> out{};
+        auto copy=h;
+        advance_beam(b,h.frame.x*h.length,{},{},0,copy,alive,out);
+        const auto f=h.frame.local(out.force[1]);
+        const auto r=h.frame.local((out.moment[1]-out.moment[0])*T(.5));
+        return {f.x,f.y,f.z,r.x,r.y,r.z};
+    }
+
+    Energy energy(const StateType& s) const {
+        Energy en;
+        auto& parts=en.parts;
         const auto& db=s.dynamics;
-        double added=0;
+        auto& added=en.added;
+        const auto value=[&](const auto& v,std::size_t i,double fallback=0.) {
+            return v.empty() ? fallback : double(v.at(i));
+        };
         const int es=m.solid.element_count();
         // Allocate inertia to contributing elements before summation. This
         // automatically apportions shared nodes and retains eroded mass.
         for (int e=0; e<es; ++e) {
             auto& p=parts[m.solid_part_id.empty() ? 1 : m.solid_part_id[e]];
             const auto& h=s.solid_state[e];
-            p.ie+=h.ie; p.hg+=h.hg; p.eroded+=!s.solid_alive[e];
+            p.ie+=h.ie; p.hg+=h.hg;
+            if (!s.solid_alive[e]) { ++p.eroded; p.eroded_ie+=h.ie; p.eroded_hg+=h.hg; }
             const int count=m.solid.corners(e);
-            const double scale=s.solid_scale[e];
+            const double scale=value(s.solid_scale,e,1.);
             added+=solid_mass[e]*(scale-1);
             const double lump=T(solid_mass[e]/count*scale);
             for (int j=0; j<count; ++j) p.lump(lump,fp64(s.solid_v[m.solid.nodes[j*es+e]]));
@@ -191,25 +214,29 @@ class DatabaseWriter {
         for (std::size_t e=0; e<m.beams.size(); ++e) {
             const auto& b=m.beams[e];
             auto& p=parts[m.beam_part_id.empty() ? 2 : m.beam_part_id[e]];
-            const T lump=T(.5*beam_mass[e]*s.beam_scale[e]);
+            const T lump=T(.5*beam_mass[e]*value(s.beam_scale,e,1.));
             const T spin=lump*beam_gyration2(b.mat);
-            added+=beam_mass[e]*(s.beam_scale[e]-1);
+            added+=beam_mass[e]*(value(s.beam_scale,e,1.)-1);
             p.lump(lump,fp64(s.beam_v[b.a]),spin,fp64(s.beam_omega[b.a]));
             p.lump(lump,fp64(s.beam_v[b.b]),spin,fp64(s.beam_omega[b.b]));
-            p.ie+=db.lines.at(e); p.eroded+=!s.beam_alive[e];
+            const double ie=value(db.lines,e);
+            p.ie+=ie;
+            if (!s.beam_alive[e]) { ++p.eroded; p.eroded_ie+=ie; }
         }
         for (std::size_t e=0; e<m.shells.size(); ++e) {
             const auto& h=m.shells[e];
             auto& p=parts[m.shell_part_id.empty() ? 3 : m.shell_part_id[e]];
-            const double mass=h.mat.rho*h.h*s.shell_state[e].area;
-            const T lump=T(mass*s.shell_scale[e]/h.count);
+            const double mass=reference_shell_mass(m,s,e);
+            const T lump=T(mass*value(s.shell_scale,e,1.)/h.count);
             const T spin=lump*shell_gyration2(h,s.shell_state[e]);
-            added+=mass*(s.shell_scale[e]-1);
+            added+=mass*(value(s.shell_scale,e,1.)-1);
             for (int j=0; j<h.count; ++j) {
                 const auto n=h.node[j];
                 p.lump(lump,fp64(s.beam_v[n]),spin,fp64(s.beam_omega[n]));
             }
-            p.ie+=db.shells.at(e)-db.hg.at(e); p.hg+=db.hg[e]; p.eroded+=!s.shell_alive[e];
+            const double hg=value(db.hg,e), ie=value(db.shells,e)-hg;
+            p.ie+=ie; p.hg+=hg;
+            if (!s.shell_alive[e]) { ++p.eroded; p.eroded_ie+=ie; p.eroded_hg+=hg; }
         }
         for (const auto& point : m.point_masses)
             parts[point.pid].lump(point.mass,fp64(s.beam_v[point.node]));
@@ -223,36 +250,64 @@ class DatabaseWriter {
             const auto& a=s.contact.plate;
             parts[m.plate_mesh.pid].lump(m.plate.mass,{0,a.vy,0},m.plate.Izz,{0,0,a.omega_z});
         }
-        double spring=0;
         for (std::size_t e=0; e<m.discrete.size(); ++e) {
             parts.try_emplace(m.discrete_part_id.empty() ? 4 : m.discrete_part_id[e]);
-            spring+=db.lines.at(m.beams.size()+e);
+            en.spring+=value(db.lines,m.beams.size()+e);
         }
-        Part all;
+        auto& all=en.all;
         for (const auto& item : parts) {
             const auto& p=item.second;
             all.ke+=p.ke; all.ie+=p.ie; all.hg+=p.hg;
-            if (mask&OutputSchedule::matsum) {
+            all.momentum=all.momentum+p.momentum; all.mass+=p.mass;
+            all.eroded_ie+=p.eroded_ie; all.eroded_hg+=p.eroded_hg; all.eroded+=p.eroded;
+        }
+        en.slide=std::accumulate(db.contact.begin(),db.contact.end(),0.);
+        en.work=std::accumulate(db.rigid.begin(),db.rigid.end(),0.);
+        for (const auto& n : db.nodes) en.work+=n.work;
+        if (!db.plate.empty()) {
+            const auto end=db.plate.begin()+m.solid.node_count()+1;
+            en.slide=std::accumulate(db.plate.begin(),end,en.slide);
+            en.work+=*end;
+        }
+        en.total=all.ke+all.ie+all.hg+en.spring+en.slide;
+        return en;
+    }
+};
+
+} // namespace database_detail
+
+// CSV selection uses external IDs. Every frame refers to one assembled
+// solver state. The mask independently schedules the eight databases in
+// DatabaseConfig::dt order. No integration takes place in this writer.
+template<class T>
+class DatabaseWriter : private database_detail::Samples<T> {
+    using Base=database_detail::Samples<T>;
+    using Base::m;
+    using Base::locks;
+    using Base::probes;
+    using Base::solids;
+    using Base::beams;
+    using Base::shells;
+    using V=database_detail::V;
+    using Probe=database_detail::Probe;
+    using StateType=StructuralState<T>;
+    std::array<database_detail::Csv,8> csv;
+
+    void energy(const StateType& s,unsigned mask) {
+        const auto en=Base::energy(s);
+        if (mask&OutputSchedule::matsum) {
+            for (const auto& item : en.parts) {
+                const auto& p=item.second;
                 auto& out=csv[1].row(s.step);
                 out << item.first << ',' << p.ke << ',' << p.ie << ',' << p.hg;
-                fields(out,p.momentum);
+                database_detail::fields(out,p.momentum);
                 out << ',' << p.eroded << '\n';
             }
         }
         if (!(mask&OutputSchedule::glstat)) return;
-        double slide=std::accumulate(db.contact.begin(),db.contact.end(),0.);
-        double work=std::accumulate(db.rigid.begin(),db.rigid.end(),0.);
-        for (const auto& n : db.nodes) work+=n.work;
-        if (!db.plate.empty()) {
-            const auto end=db.plate.begin()+m.solid.node_count()+1;
-            slide=std::accumulate(db.plate.begin(),end,slide);
-            work+=*end;
-        }
-        const double total=all.ke+all.ie+all.hg+spring+slide;
-        if (!started) { e0=total-work; started=true; }
-        const double ratio=e0+work!=0 ? total/(e0+work) : (total==0 ? 1. : 0.);
-        csv[0].row(s.step) << s.step.dt << ',' << all.ke << ',' << all.ie << ',' << all.hg << ','
-            << spring << ',' << slide << ',' << work << ',' << total << ',' << ratio << ',' << added << '\n';
+        csv[0].row(s.step) << s.step.dt << ',' << en.all.ke << ',' << en.all.ie << ',' << en.all.hg << ','
+            << en.spring << ',' << en.slide << ',' << en.work << ',' << en.total << ','
+            << this->energy_ratio(en) << ',' << en.added << '\n';
     }
 
     void reactions(const StateType& s) {
@@ -397,8 +452,7 @@ class DatabaseWriter {
     }
 
 public:
-    DatabaseWriter(const std::filesystem::path& dir,const StructuralModel<T>& model) : m(model) {
-        prepare();
+    DatabaseWriter(const std::filesystem::path& dir,const StructuralModel<T>& model) : Base(model) {
         std::filesystem::create_directories(dir);
         csv[0].open(dir/"glstat.csv","dt_s,kinetic_energy_j,internal_energy_j,hourglass_energy_j,"
             "spring_damper_energy_j,contact_sliding_energy_j,external_work_j,total_energy_j,energy_ratio,added_mass_kg");

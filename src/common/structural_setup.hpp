@@ -180,6 +180,18 @@ struct Workspace {
             restore_flags(s.shell_alive,m.initial_shell_alive);
             if (!m.initial_beam_data.empty()) s.beam_state = m.initial_beam_data;
         }
+        auto restore_inertia=[&](const auto& mass,const auto& scale,auto& dest) {
+            if (mass.empty() && scale.empty()) return;
+            if (mass.size()!=dest.size() || scale.size()!=dest.size())
+                throw std::invalid_argument("Invalid restart inertia count");
+            for (std::size_t i=0; i<mass.size(); ++i)
+                if (!(mass[i]>0 && scale[i]>=1 && std::isfinite(mass[i]*scale[i])))
+                    throw std::invalid_argument("Invalid restart inertia");
+            if (!initial) dest=scale;
+        };
+        restore_inertia(m.restart_solid_mass,m.restart_solid_scale,s.solid_scale);
+        restore_inertia(m.restart_beam_mass,m.restart_beam_scale,s.beam_scale);
+        restore_inertia(m.restart_shell_mass,m.restart_shell_scale,s.shell_scale);
         auto check = [](const std::vector<Vec<T>>& v, int size) {
             if (!v.empty() && int(v.size())!=size)
                 throw std::invalid_argument("Inconsistent nodal field size");
@@ -280,11 +292,14 @@ struct Workspace {
             Vec<T> ref[8];
             for (int j=0; j<mesh.corners(e); ++j) ref[j] = x[mesh.nodes[j*es+e]]-x[mesh.nodes[e]];
             const auto g = solid_geometry(mesh.form(e),ref);
-            solid_part[e] = g.volume*mat.rho;
-            if (!(g.length>0 && solid_part[e]>0 && std::isfinite(solid_part[e]) &&
+            solid_part[e] = m.restart_solid_mass.empty() ? g.volume*mat.rho : m.restart_solid_mass[e];
+            // A previously eroded cell may be inverted. It retains inertia
+            // but contributes neither a deformation gradient nor a CFL bound.
+            const bool inactive=!m.restart_solid_mass.empty() && !s.solid_alive[e];
+            if (!((inactive || g.length>0) && solid_part[e]>0 && std::isfinite(solid_part[e]) &&
                   mat.cp>0 && std::isfinite(mat.cp)))
                 throw std::invalid_argument("Invalid solid element or material");
-            if (!initial) {
+            if (!initial && !inactive) {
                 auto& v0 = s.solid_state[e].kc.V0;
                 if ((mat.kc || mesh.form(e)==SolidForm::Tet4_NodalPressure ||
                      !m.initial_solid_data.empty())
@@ -300,7 +315,7 @@ struct Workspace {
             ++bptr[b.a+1]; ++bptr[b.b+1];
             b.mat.validate_tables(m.beam_tables.size());
             const auto ref = make_beam_state(b,m.beam_x[b.b]-m.beam_x[b.a]);
-            beam_part[e] = beam_mass(b,ref.length);
+            beam_part[e] = m.restart_beam_mass.empty() ? beam_mass(b,ref.length) : m.restart_beam_mass[e];
             if (!(beam_part[e]>0 && std::isfinite(beam_part[e])))
                 throw std::invalid_argument("Invalid beam mass");
             if (!initial) {
@@ -354,9 +369,10 @@ struct Workspace {
                 const auto ref=make_shell_state(h,pos);
                 if (!initial) {
                     if (!m.initial_shell_data.empty()) s.shell_state[e]=m.initial_shell_data[e];
-                    s.shell_state[e].area=ref.area;
+                    s.shell_state[e].area=m.restart_shell_mass.empty() ? ref.area :
+                        m.restart_shell_mass[e]/(h.mat.rho*h.h);
                 }
-                shell_part[e]=h.mat.rho*h.h*ref.area;
+                shell_part[e]=m.restart_shell_mass.empty() ? h.mat.rho*h.h*ref.area : m.restart_shell_mass[e];
                 if (!(shell_part[e]>0 && std::isfinite(shell_part[e])))
                     throw std::invalid_argument("Invalid shell mass");
             }
@@ -463,6 +479,7 @@ struct Workspace {
         if (m.database.enabled) {
             db.nodes.resize(ns+nb);
             db.rigid.resize(m.rigid_bodies.size());
+            db.previous.resize(m.rigid_bodies.size()+std::size_t(m.contact && m.contact_body<0));
             db.lines.resize(eb+nd);
             db.shells.resize(nh);
             db.hg.resize(nh);
@@ -595,6 +612,17 @@ struct Workspace {
                                       convert(f.force),convert(f.moment),f.plate,{begin,begin+n},f.applied_force,
                                       {rb,rb+nr},{force,force+nc}});
         }
+    }
+
+    // The caller has recorded the current state into slot zero. On a
+    // sense-switch stop this can be outside every configured sample grid.
+    void stopped_sample() {
+        if (!result.samples.empty() && result.samples.back().step==clock.step.step) return;
+        const auto& f=frames.front();
+        const auto vec=[](Vec<T> x){ return Vec<double>{x.x,x.y,x.z}; };
+        result.samples.push_back({f.step.step,f.step.time,f.step.dt,vec(f.u),vec(f.force),vec(f.moment),
+            f.plate,{sections.begin(),sections.begin()+normals.size()},f.applied_force,
+            result.state.rigid_bodies,result.state.contact_resultants});
     }
 
     StructuralResult<T> finish() {

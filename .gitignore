@@ -14,3 +14,7 @@ vs_BuildTools.exe
 __pycache__/
 *.pyc
 .DS_Store
+
+# Native LS-DYNA implementations are source files.
+!src/io/d3plot_*.hpp
+!src/io/binout_*.hpp

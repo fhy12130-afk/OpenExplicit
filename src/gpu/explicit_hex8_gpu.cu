@@ -1,3 +1,4 @@
+#include "io/runtime_control.hpp"
 #include "explicit_hex8_gpu.hpp"
 #include "common/fields.hpp"
 #include <cuda_runtime.h>
@@ -365,6 +366,8 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     // as checkpoint export. Normal diagnostic samples still reduce on GPU.
     Checkpoint<T> saved;
     const auto capture=[&](const Step& clock,unsigned selected) {
+        if ((selected&OutputSchedule::progress) || ((selected&OutputSchedule::plot) && stream->plot_energy))
+            selected|=OutputSchedule::glstat;
         const bool full=!selected || stream->needs_full_state() || (final_state && clock.finished(cfg));
         if (saved.u.empty()) {
             saved.material = cfg.material;
@@ -412,7 +415,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     // geometry, including the reference volumes computed on the device.
     Step first=initial ? initial->step : Step{};
     first.stable_dt=host.step.stable_dt;
-    const unsigned initial_mask=host.schedule.enabled & (start_step ? OutputSchedule::plot : ~0u);
+    const unsigned initial_mask=host.schedule.enabled & (start_step ? (OutputSchedule::plot|OutputSchedule::progress) : ~0u);
     if (initial_mask) {
         capture(first,initial_mask);
         stream->append(saved,initial_mask,host.external);
@@ -420,7 +423,30 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     double queued = 0, next_output = cfg.sample_every;
     int until_cfl = first_cfl;
     bool reduce = false;
+    auto* const mailbox=stream ? stream->control : nullptr;
+    bool stopped=false;
     do {
+        if (mailbox && mailbox->poll([&](bool stop) {
+            // The initial plan has advanced the device clock, but the
+            // fields still correspond to 'first' until the first move.
+            const auto& boundary=queued ? host.step : first;
+            capture(boundary,0);
+            const unsigned written=queued ? host.pending : initial_mask;
+            const unsigned mask=OutputSchedule::sense | (stop ? host.schedule.enabled & ~written : 0u);
+            stream->append(saved,mask,host.external);
+        })) {
+            stopped=true;
+            if (!queued) {
+                host.step=first;
+                FHY_CUDA(cudaMemcpy(control,&host,sizeof(host),cudaMemcpyHostToDevice));
+            }
+            if (result.samples.empty() || result.samples.back().step!=host.step.step) {
+                sample(0);
+                FHY_CUDA(cudaMemcpy(batch.data(),output,sizeof(Sample),cudaMemcpyDeviceToHost));
+                result.samples.push_back(batch.front());
+            }
+            break;
+        }
         // A batch contains many cycles, even for sample_every=1. Estimation
         // affects only how many launches to submit before checking progress.
         const double time = queued ? host.step.time : (initial ? initial->step.time : 0.0);
@@ -428,6 +454,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         const double remaining = (cfg.tend - time) / estimate;
         double target = cfg.steps > 0 ? cfg.steps - start_step :
             queued + std::min(8192.0, std::max(1.0, std::ceil(remaining)));
+        if (mailbox) target=std::min(target,queued+128.);
         const double batch_start=queued;
         if (host.schedule.enabled)
             target=queued+host.schedule.batch(queued ? host.step : first,estimate,int(target-queued));
@@ -490,7 +517,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     } while (!host.step.finished(cfg));
     result.executed_steps = host.step.step - start_step;
     if (final_state) {
-        if (!host.pending) capture(host.step,0);
+        if (!stopped && !host.pending) capture(host.step,0);
         *final_state=std::move(saved);
     }
     return result;

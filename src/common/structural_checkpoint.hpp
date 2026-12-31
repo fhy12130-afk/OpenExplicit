@@ -163,6 +163,22 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     if (!m.initial_shell_data.empty()) { add('s'); field(m.initial_shell_data); }
     if (!m.initial_beam_alive.empty()) { add('b'); field(m.initial_beam_alive); }
     if (!m.initial_shell_alive.empty()) { add('h'); field(m.initial_shell_alive); }
+    if (!m.restart_solid_mass.empty() || !m.restart_beam_mass.empty() || !m.restart_shell_mass.empty()) {
+        add('R');
+        field(m.restart_solid_mass); field(m.restart_beam_mass); field(m.restart_shell_mass);
+        field(m.restart_solid_scale); field(m.restart_beam_scale); field(m.restart_shell_scale);
+    }
+    if (!m.restart_springs.empty()) {
+        add('r'); add(std::uint64_t(m.restart_springs.size()));
+        for (const auto& spring : m.restart_springs) {
+            add(spring.group); add(spring.domain); add(spring.nid); add(spring.side); add(spring.slip);
+            for (int id : spring.host) add(id);
+        }
+    }
+    if (!m.restart_contact_reference.empty()) {
+        add('p'); add(std::uint64_t(m.restart_contact_reference.size()));
+        for (const auto& pos : m.restart_contact_reference) { add(pos.first); add(pos.second); }
+    }
     if (!m.initial_discrete_plastic.empty()) { add('d'); field(m.initial_discrete_plastic); }
     if (!m.initial_beam_data.empty()) {
         add('B'); add(std::uint64_t(m.initial_beam_data.size()));
@@ -229,7 +245,10 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
     for (int e : s.contact.reverse_host)
         if (e < -1 || e >= int(es)) throw std::runtime_error("Invalid reverse contact host");
     const auto& c = s.step;
-    if (!(c.step >= 1 && c.step <= 2147483647. && std::floor(c.step)==c.step &&
+    // A pause can precede step one. Forces and the stable step are already assembled.
+    const bool fresh=c.step==0 && c.time==0 && c.dt==0 && c.kick==0 &&
+                     c.stable_dt>0 && std::isfinite(c.stable_dt);
+    if (!fresh && !(c.step >= 1 && c.step <= 2147483647. && std::floor(c.step)==c.step &&
           c.time > 0 && c.dt > 0 && c.stable_dt > 0 && c.kick > 0 &&
           std::isfinite(c.time) && std::isfinite(c.dt) && std::isfinite(c.stable_dt)))
         throw std::runtime_error("Invalid structural restart clock");

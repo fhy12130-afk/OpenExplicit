@@ -57,6 +57,14 @@ constexpr char usage_body[] = R"( [options]
   --save-ckpt PATH             Save final state including the next kick's resistance
   --load-dynain PATH           Import K&C stress/history at t=0 or overlay on --load-ckpt
   --save-dynain PATH           Export 1x deformed nodes and material histories for next stage
+  --save-restart-deck DIR      Export deformed topology, velocities and history (requires --deck)
+  --d3plot PATH                Native LS-DYNA plot family, uses the PVD clock
+  --d3plot-prec sp|dp          Four- or eight-byte words (default sp)
+  --d3plot-max-mb N            Maximum volume in MiB (default 1024, states never split)
+  --binout PATH                Native binary LSDA histories (e.g. out/binout0000)
+  --lsdyna-ascii-dir DIR       Eight LS-DYNA ASCII histories and d3hsp
+  --ipc-jsonl PATH             Live status stream, use - for stderr
+  --control-file PATH          Command mailbox (pause, resume, sw1, sw2, sw3, stop)
   --vtu PATH.vtu               Final binary XML unstructured grid at true 1x deformation
   --pvd PATH.pvd               ParaView time series, includes initial and final states
   --plot-dt S | --plot-every N Plot interval (default D3PLOT DT, sample cadence or 100 steps)
@@ -131,6 +139,18 @@ Options parse(int argc, char** argv) {
         else if (key == "--vtk") o.vtk = value;
         else if (key == "--vtu") o.vtu=value;
         else if (key == "--pvd") o.output.pvd=value;
+        else if (key == "--save-restart-deck") o.output.restart_dir=value;
+        else if (key == "--d3plot") o.output.d3plot=value;
+        else if (key == "--d3plot-prec" && (value=="sp" || value=="dp")) o.output.d3plot_dp=value=="dp";
+        else if (key == "--d3plot-max-mb") {
+            const double bytes=real()*1048576;
+            if (!(bytes>=1 && bytes<double(std::numeric_limits<std::uint64_t>::max()))) throw invalid();
+            o.output.d3plot_max_bytes=std::uint64_t(bytes);
+        }
+        else if (key == "--binout") o.output.binout=value;
+        else if (key == "--lsdyna-ascii-dir") o.output.lsdyna_ascii_dir=value;
+        else if (key == "--ipc-jsonl") o.output.ipc_jsonl=value;
+        else if (key == "--control-file") o.output.control_file=value;
         else if (key == "--plot-every") o.output.plot_every=integer(1);
         else if (key == "--plot-dt" || key == "--db-dt") {
             const double dt=real();
@@ -205,10 +225,18 @@ Options parse(int argc, char** argv) {
     }
     if (o.output.plot_dt && o.output.plot_every)
         throw std::invalid_argument("Choose --plot-dt or --plot-every");
-    if ((o.output.plot_dt || o.output.plot_every) && o.output.pvd.empty())
-        throw std::invalid_argument("Plot intervals require --pvd");
-    if (o.output.db_dt && o.output.db_dir.empty())
-        throw std::invalid_argument("--db-dt requires --db-dir");
+    if ((o.output.plot_dt || o.output.plot_every) && o.output.pvd.empty() && o.output.d3plot.empty())
+        throw std::invalid_argument("Plot intervals require --pvd or --d3plot");
+    if ((o.has("--d3plot-prec") || o.has("--d3plot-max-mb")) && o.output.d3plot.empty())
+        throw std::invalid_argument("d3plot precision and volume size require --d3plot");
+    if (o.output.db_dt && !o.output.databases())
+        throw std::invalid_argument("--db-dt requires --db-dir, --binout or --lsdyna-ascii-dir");
+    if (!o.output.restart_dir.empty() && o.deck.empty())
+        throw std::invalid_argument("--save-restart-deck requires --deck");
+    o.output.checkpoint=o.save_ckpt;
+    o.output.dynain=o.save_dynain;
+    o.output.deck_path=o.deck;
+    o.output.vtu=o.vtu;
     if (o.has("--sample-every")) o.output.sample_every=c.sample_every;
     if (same_path(o.csv, o.json))
         throw std::invalid_argument("--csv and --json require different paths");
@@ -240,22 +268,49 @@ Options parse(int argc, char** argv) {
 // never be truncated by the default "dynain" name during a subsequent run.
 void check_outputs(const Options& o,const std::string& dynain,const std::vector<std::string>& input={}) {
     namespace fs=std::filesystem;
-    std::vector<std::string> paths{o.csv,o.json,o.vtk,o.vtu,o.output.pvd,o.save_ckpt,dynain};
-    if (!o.output.db_dir.empty()) {
-        const char* const names[]={"glstat","matsum","spcforc","rcforc","rbdout","nodout","secforc","elout"};
-        for (const auto* name : names)
-            paths.push_back((fs::path(o.output.db_dir)/(std::string(name)+".csv")).string());
+    const auto& out=o.output;
+    std::vector<std::string> paths{o.csv,o.json,o.vtk,o.vtu,out.pvd,o.save_ckpt,dynain,out.d3plot,
+                                  out.binout,out.control_file};
+    if (out.ipc_jsonl!="-") paths.push_back(out.ipc_jsonl);
+    const char* const tables[]={"glstat","matsum","spcforc","rcforc","rbdout","nodout","secforc","elout"};
+    for (const auto* name : tables) {
+        if (!out.db_dir.empty()) paths.push_back((fs::path(out.db_dir)/(std::string(name)+".csv")).string());
+        if (!out.lsdyna_ascii_dir.empty()) paths.push_back((fs::path(out.lsdyna_ascii_dir)/name).string());
+    }
+    if (!out.lsdyna_ascii_dir.empty()) paths.push_back((fs::path(out.lsdyna_ascii_dir)/"d3hsp").string());
+    fs::path restart=out.restart_dir;
+    if (!out.control_file.empty()) {
+        if (o.save_ckpt.empty()) paths.emplace_back("openexplicit_sw1.bin");
+        if (o.vtu.empty() && out.pvd.empty() && out.d3plot.empty()) paths.emplace_back("openexplicit_sw2.vtu");
+        if (!o.deck.empty() && restart.empty()) restart="openexplicit_sw3";
+        if (o.deck.empty() && o.save_dynain.empty()) paths.emplace_back("openexplicit_sw3.dynain");
+    }
+    if (!restart.empty()) {
+        const char* const files[]={"dynain","base_model.k","continue_in_lsdyna.k","velocities.k"};
+        for (const auto* name : files) paths.push_back((restart/name).string());
     }
     const auto file=fs::path(o.output.pvd);
     const auto frames=file.parent_path()/(file.stem().string()+"_frames");
     const auto reserved=[&](const std::string& p) {
-        if (p.empty() || o.output.pvd.empty()) return false;
-        const fs::path target(p);
-        return target.filename().string().find("frame_")==0 && target.extension()==".vtu" &&
+        if (p.empty()) return false;
+        const auto target=fs::absolute(p);
+        const auto name=target.filename().string();
+        if (!out.d3plot.empty()) {
+            const auto base=fs::absolute(out.d3plot);
+            const auto stem=base.filename().string();
+            if (name.size()>=stem.size()+2 && name.compare(0,stem.size(),stem)==0 &&
+                name.find_first_not_of("0123456789",stem.size())==std::string::npos &&
+                same_path(target.parent_path().string(),base.parent_path().string())) return true;
+        }
+        if (!restart.empty() && name.find("base_model_")==0 && target.extension()==".k" &&
+            same_path(target.parent_path().string(),restart.string())) return true;
+        return !out.pvd.empty() && name.find("frame_")==0 && target.extension()==".vtu" &&
                same_path(fs::absolute(target).parent_path().string(),frames.string());
     };
+    if (reserved(o.load_ckpt) || reserved(o.load_dynain))
+        throw std::invalid_argument("Restart input overlaps generated output");
     for (const auto& src : input)
-        if (reserved(src)) throw std::invalid_argument("Deck overlaps PVD frames: "+src);
+        if (reserved(src)) throw std::invalid_argument("Deck overlaps generated output: "+src);
     for (std::size_t i=0; i<paths.size(); ++i) {
         const auto& p=paths[i];
         if (p.empty()) continue;
@@ -293,8 +348,7 @@ Result run(const Options& o) {
     const bool load = !o.load_ckpt.empty() || !o.load_dynain.empty();
     const bool save = !o.save_ckpt.empty() || !o.save_dynain.empty() || !o.vtk.empty() || !o.vtu.empty();
     auto result = solve(mesh, o.config, load ? &initial : nullptr, save ? &final : nullptr,
-                        writer.schedule.enabled ? &writer : nullptr);
-    writer.close();
+                        (writer.schedule.enabled || writer.control) ? &writer : nullptr);
     if (!o.vtu.empty()) write_vtu(o.vtu,mesh,o.config,final);
     if (!o.save_ckpt.empty()) save_checkpoint(o.save_ckpt, final);
     if (!o.save_dynain.empty()) {
@@ -303,6 +357,7 @@ Result run(const Options& o) {
         else write_structural_dynain(o.save_dynain,bar,bar_snapshot(mesh,final,0));
     }
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,mesh,o.config,final);
+    writer.close();
     result.wall_seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return result;
 }
@@ -359,7 +414,7 @@ void write_csv(const std::string& path, const Result& r) {
 }
 
 void report(const Options& o, const Result& r) {
-    if (r.samples.empty() || !(r.executed_steps > 0))
+    if (r.samples.empty())
         throw std::runtime_error("No completed steps to report");
     for (const auto& sample : r.samples) {
         sample_fields(sample, [](const char* name, std::optional<double> value) {
@@ -375,7 +430,7 @@ void report(const Options& o, const Result& r) {
                           c.material == MaterialModel::J2Plastic ? "j2" : "kc";
     const auto profile = c.profile == LoadProfile::Monotonic ? "monotonic" : "cyclic";
     const auto zones = static_cast<long long>(g.nx) * g.ny * g.nz;
-    const double ns = r.loop_seconds * 1e9 / (static_cast<double>(zones) * r.executed_steps);
+    const double ns = r.executed_steps>0 ? r.loop_seconds*1e9 / (double(zones)*r.executed_steps) : 0;
     std::cout << std::setprecision(10) << o.backend << ' ' << o.precision << ' ' << assembly
               << ' ' << material << ' ' << profile
               << " | " << g.nx << 'x' << g.ny << 'x' << g.nz << " (x,y,z), " << zones
@@ -536,7 +591,7 @@ void structural_fields(const StructuralSample<T>& s, Emit emit) {
 template<class T>
 void report_structural(const Options& o, const StructuralModel<T>& m, const StructuralResult<T>& r,
                        const DeckInfo& info, double parse_s, double wall_s, double executed) {
-    if (r.samples.empty() || !(executed>0)) throw std::runtime_error("No completed steps to report");
+    if (r.samples.empty()) throw std::runtime_error("No completed steps to report");
     const auto& c = m.cfg;
     const auto& s = r.samples.back();
     const auto& p = s.plate;
@@ -553,7 +608,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
     const auto count = std::size_t(es)+m.beams.size()+m.shells.size()+m.discrete.size();
-    const double ns = count ? r.loop_seconds*1e9 / (double(count)*executed) : 0;
+    const double ns = count && executed>0 ? r.loop_seconds*1e9 / (double(count)*executed) : 0;
     for (const auto& sample : r.samples)
         structural_fields(sample,[](const char* name, double value) {
             if (!std::isfinite(value)) throw std::runtime_error(std::string("Non-finite result for ")+name);
@@ -775,13 +830,15 @@ void run_structural(const Options& o) {
 #ifdef FHY_HAS_CUDA
     if (o.backend=="gpu") solve = solve_structural_gpu_stream<T>;
 #endif
-    auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,writer.schedule.enabled ? &writer : nullptr);
-    writer.close();
+    auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,(writer.schedule.enabled || writer.control) ? &writer : nullptr);
     if (!dynain.empty()) write_structural_dynain(dynain,m,result.state);
     if (!o.vtu.empty()) write_vtu(o.vtu,m,result.state);
     if (!o.save_ckpt.empty()) save_structural_checkpoint(o.save_ckpt,result.state);
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,m,result.state);
+    if (!o.output.restart_dir.empty())
+        write_structural_restart_package(o.output.restart_dir,o.deck,m,result.state);
     report_structural(o,m,result,info,parse_s,elapsed(),result.state.step.step-initial.step.step);
+    writer.close();
 }
 } // namespace
 

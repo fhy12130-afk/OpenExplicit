@@ -2,6 +2,10 @@
 
 #include "structural_model.hpp"
 #include "mixed_solid.hpp"
+#include "contact_setup.hpp"
+#include "io/k_preprocessor.hpp"
+#include <filesystem>
+#include <fstream>
 #include <cstdint>
 #include <cmath>
 #include <initializer_list>
@@ -349,7 +353,7 @@ void write_beam(std::ostream& out,int eid,const BeamMaterial<T>& mat,const BeamS
 
 template<class T>
 void write_shell(std::ostream& out,int eid,const ShellElement<T>& e,const ShellState<T>& h,
-                 const Vec<T>* pos) {
+                 const Vec<T>* pos,bool package) {
     const shell_detail::Geometry<T> g(pos,e.count);
     if (!(g.area>0)) throw std::invalid_argument("Degenerate dynain shell");
     out << "$ OpenExplicit shell " << h.hg.x << ' ' << h.hg.y << ' ' << h.hg.z << ' '
@@ -366,7 +370,11 @@ void write_shell(std::ostream& out,int eid,const ShellElement<T>& e,const ShellS
         const auto* b=ip.back;
         const double v[]={shell_detail::layer(e.nip,j,e.lobatto).z,p[0],p[1],p[2],p[3],p[4],p[5],
                           ip.epsp,b[0],b[1],b[3],b[4],b[5]};
-        history_values(out,v,13);
+        if (package) {
+            // R12 LARGE=1 starts HISV on a separate card after EPS.
+            history_values(out,v,8);
+            history_values(out,v+8,5);
+        } else history_values(out,v,13);
     }
 }
 
@@ -394,7 +402,8 @@ inline void write_position(std::ostream& out,int id,Vec<double> x) {
 // in the receiving deck. Its new displacement and time origins are zero.
 template<class T>
 void write_structural_dynain(const std::string& path,const StructuralModel<T>& m,
-                             const StructuralState<T>& s) {
+                             const StructuralState<T>& s,int deletion_sid=0) {
+    const bool package=deletion_sid>0;
     const auto& x=m.solid;
     const auto ns=x.X0.size(), nb=m.beam_x.size(), es=x.nodes.size()/8;
     if (ns!=s.solid_u.size() || nb!=s.beam_u.size() || es!=s.solid_state.size() ||
@@ -405,7 +414,7 @@ void write_structural_dynain(const std::string& path,const StructuralModel<T>& m
     if (!out) throw std::runtime_error("Cannot create dynain: "+path);
     out.imbue(std::locale::classic());
     out << std::setprecision(std::numeric_limits<double>::max_digits10)
-        << "*KEYWORD\n$ OpenExplicit dynain v1\n*NODE\n";
+        << "*KEYWORD\n$ OpenExplicit dynain " << (package ? "v2" : "v1") << "\n*NODE\n";
     const auto external=[](const std::vector<int>& ids,std::size_t i,std::size_t base=0) {
         if (!ids.empty()) return ids.at(i);
         if (base+i>=std::size_t(INT_MAX)) throw std::length_error("dynain ID overflow");
@@ -450,12 +459,14 @@ void write_structural_dynain(const std::string& path,const StructuralModel<T>& m
     }
     auto deletion=[&](const char* kind,const auto& alive,const auto& ids,std::size_t count) {
         if (count!=alive.size()) throw std::invalid_argument("Missing dynain deletion flags");
-        bool started=false;
-        for (std::size_t e=0; e<count; ++e) if (!alive[e]) {
-            if (!started) out << "*DELETE_ELEMENT_" << kind << '\n';
-            started=true;
-            out << std::setw(10) << external(ids,e) << '\n';
-        }
+        if (std::find(alive.begin(),alive.end(),0)==alive.end()) return;
+        // R12 *DELETE_ELEMENT_* Card 1b is ESID. Legacy standalone
+        // springback includes (v1) used a list of EIDs directly.
+        if (package) out << "*SET_" << kind << '\n' << std::setw(10) << deletion_sid << '\n';
+        else out << "*DELETE_ELEMENT_" << kind << '\n';
+        for (std::size_t e=0; e<count; ++e)
+            if (!alive[e]) out << std::setw(10) << external(ids,e) << '\n';
+        if (package) out << "*DELETE_ELEMENT_" << kind << '\n' << std::setw(10) << deletion_sid++ << '\n';
     };
     deletion("SOLID",s.solid_alive,m.solid_ids,es);
     deletion("BEAM",s.beam_alive,m.beam_ids,m.beams.size());
@@ -495,11 +506,237 @@ void write_structural_dynain(const std::string& path,const StructuralModel<T>& m
             const int b=h.node[j];
             pos[j]=(m.beam_x.at(b)-m.beam_x.at(a))+(s.beam_u[b]-s.beam_u[a]);
         }
-        dynain_detail::write_shell(out,external(m.shell_ids,e),h,s.shell_state[e],pos);
+        dynain_detail::write_shell(out,external(m.shell_ids,e),h,s.shell_state[e],pos,package);
     }
     out << "*END\n";
     out.close();
     if (!out) throw std::runtime_error("dynain write failed: "+path);
+}
+
+namespace dynain_detail {
+
+// Resolve nested include paths with the same search list, parameter scopes
+// and cycle checks as the deck reader. Retain fixed-column text verbatim.
+// Only a file with local definitions needs its own scope on re-emission.
+inline int write_base_model(const std::filesystem::path& dir,const std::string& deck) {
+    using namespace k_detail;
+    struct Fragment {
+        std::string body, key;
+        std::vector<std::pair<std::size_t,std::size_t>> children;
+        bool local=false, parameter_local=false, skip=true, dynain=false, package=false;
+        int sid_row=0;
+    };
+    DeckSource src(deck);
+    DeckLocation loc;
+    std::vector<Fragment> parts(1);
+    std::unordered_set<int> used_sets;
+    std::string line;
+    while (src.read(line,loc)) {
+        auto& part=parts.at(loc.file);
+        const auto dollar=line.find('$');
+        if (dollar!=std::string::npos) {
+            const auto tag=trim(Text(line).substr(dollar+1));
+            if (tag=="OpenExplicit dynain v1") part.dynain=true;
+            if (tag=="OpenExplicit dynain v2") part.dynain=part.package=true;
+            line.resize(dollar);
+        }
+        const auto row=trim(line);
+        if (row.empty()) {
+            // A blank material card can select defaults in LS-DYNA.
+            if (!part.skip && dollar==std::string::npos) part.body+='\n';
+            continue;
+        }
+        if (row.front()=='*') {
+            const Keyword k(row.substr(0,row.find_first_of(" \t,")));
+            const auto& key=k.name;
+            if (key=="*END") { src.close(); continue; }
+            part.key=key;
+            const bool set=key.find("*SET_")==0;
+            part.skip=key=="*KEYWORD" || key=="*NODE" || key=="*INTERFACE_SPRINGBACK_LSDYNA" ||
+                key.find("*INITIAL_VELOCITY")==0 || key.find("*INITIAL_STRESS_")==0 ||
+                (part.package && set) ||
+                (part.dynain && key.find("*DELETE_ELEMENT_")==0) || key.find("*INCLUDE")==0;
+            part.sid_row=set && !part.skip ? 1+int(k.heading) : 0;
+            part.parameter_local=k.local;
+            if (k.local && (key=="*PARAMETER" || key=="*PARAMETER_EXPRESSION")) part.local=true;
+        } else {
+            if (part.sid_row && --part.sid_row==0) {
+                const auto comma=line.find(',');
+                auto value=trim(Text(line).substr(0,comma==std::string::npos ? 10 : comma));
+                value=value.substr(0,value.find_first_of(" \t"));
+                if (!value.empty()) {
+                    const auto id=Expression(value,src.variables).evaluate();
+                    if (id>0 && id<=INT_MAX) used_sets.insert(int(id));
+                }
+            }
+            if (part.key=="*INCLUDE") {
+                src.include(line,loc);
+                part.children.emplace_back(part.body.size(),parts.size());
+                parts.emplace_back();
+                continue;
+            }
+            if (part.key=="*INCLUDE_PATH" || part.key=="*INCLUDE_PATH_RELATIVE")
+                src.add_path(line,loc,part.key=="*INCLUDE_PATH_RELATIVE");
+            if (part.key=="*PARAMETER" || part.key=="*PARAMETER_EXPRESSION")
+                src.variables.define(line,part.key=="*PARAMETER_EXPRESSION",part.parameter_local);
+        }
+        if (!part.skip) { part.body+=line; part.body+='\n'; }
+    }
+    const auto name=[](std::size_t i) {
+        return i ? "base_model_"+std::to_string(i)+".k" : std::string("base_model.k");
+    };
+    std::vector<std::filesystem::path> files={dir/"dynain",dir/"velocities.k",dir/"continue_in_lsdyna.k"};
+    for (std::size_t i=0; i<parts.size(); ++i)
+        if (!i || parts[i].local) files.push_back(dir/name(i));
+    for (std::size_t i=0; i<files.size(); ++i) if (std::filesystem::exists(files[i])) {
+        for (const auto& input : src.files)
+            if (std::filesystem::equivalent(input,files[i]))
+                throw std::invalid_argument("Restart package would overwrite deck input: "+input);
+        for (std::size_t j=0; j<i; ++j)
+            if (std::filesystem::exists(files[j]) && std::filesystem::equivalent(files[i],files[j]))
+                throw std::invalid_argument("Aliased restart package files");
+    }
+    const auto emit=[&](auto& self,std::ostream& out,std::size_t i)->void {
+        const auto& f=parts[i];
+        std::size_t pos=0;
+        for (const auto& child : f.children) {
+            out.write(f.body.data()+pos,std::streamsize(child.first-pos));
+            if (parts[child.second].local) out << "*INCLUDE\n" << name(child.second) << '\n';
+            else self(self,out,child.second);
+            pos=child.first;
+        }
+        out.write(f.body.data()+pos,std::streamsize(f.body.size()-pos));
+    };
+    for (std::size_t i=0; i<parts.size(); ++i) if (!i || parts[i].local) {
+        std::ofstream out(dir/name(i));
+        out.exceptions(std::ios::badbit|std::ios::failbit);
+        out << "*KEYWORD\n";
+        emit(emit,out,i);
+        out << "*END\n";
+        out.close();
+    }
+    // Reserve separate IDs for solid, beam and shell deletion sets.
+    for (int id=1; id<=99999997; ++id)
+        if (!used_sets.count(id) && !used_sets.count(id+1) && !used_sets.count(id+2)) return id;
+    throw std::length_error("No available deletion set IDs");
+}
+
+// Prefer decimals where they retain more significant digits, otherwise
+// use an explicit exponent. Never let a sign spill into the next field.
+inline void write_velocity(std::ostream& out,int id,Vec<double> v,Vec<double> w) {
+    const double values[]={v.x,v.y,v.z,w.x,w.y,w.z};
+    char cards[6][32]{};
+    double residual[6]{};
+    bool extra=false;
+    for (int j=0; j<6; ++j) {
+        if (!std::isfinite(values[j])) throw std::invalid_argument("Nonfinite restart velocity");
+        int digits=10;
+        while (digits && std::snprintf(cards[j],sizeof cards[j],"%10.*G",digits,values[j])!=10) --digits;
+        if (!digits) throw std::runtime_error("Cannot encode restart velocity");
+        const double rounded=std::strtod(cards[j],nullptr);
+        if (!std::isfinite(rounded)) throw std::invalid_argument("Velocity exceeds card range");
+        residual[j]=values[j]-rounded;
+        extra=extra || residual[j]!=0;
+    }
+    // Preserve sub-card precision for a return to OpenExplicit.
+    if (extra) {
+        out << "$ OpenExplicit dv";
+        for (double d : residual) out << ' ' << d;
+        out << '\n';
+    }
+    out << std::setw(10) << id;
+    for (const auto& field : cards) out.write(field,10);
+    out << '\n';
+}
+
+template<class T>
+void write_velocities(const std::filesystem::path& path,const StructuralModel<T>& m,const StructuralState<T>& s) {
+    using structural_detail::rigid_detail::fp64;
+    std::ofstream out(path);
+    out.exceptions(std::ios::badbit|std::ios::failbit);
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "*KEYWORD\n$ OpenExplicit velocities v1\n";
+    // Recomputing rho times the *deformed* volume changes the momentum,
+    // especially for crushed or deleted cells. Keep inertia by external EID.
+    const auto inertia=[&](int kind,int eid,T mass,double scale) {
+        if (!(mass>0 && scale>=1 && std::isfinite(mass*scale)))
+            throw std::invalid_argument("Invalid restart mass or scale");
+        out << "$ OpenExplicit inertia " << kind << ' ' << eid << ' ' << mass << ' ' << scale << '\n';
+    };
+    for (std::size_t i=0; i<s.solid_alive.size(); ++i)
+        inertia(1,m.solid_ids.at(i),reference_solid_mass(m,i),s.solid_scale.at(i));
+    for (std::size_t i=0; i<s.beam_alive.size(); ++i)
+        inertia(2,m.beam_ids.at(i),reference_beam_mass(m,i),s.beam_scale.at(i));
+    for (std::size_t i=0; i<s.shell_alive.size(); ++i)
+        inertia(3,m.shell_ids.at(i),reference_shell_mass(m,s,i),s.shell_scale.at(i));
+    if (!m.contacts.empty()) {
+        contact3d::Workspace<T> contacts;
+        contacts.build(m);
+        for (std::size_t i=0; i<contacts.nodes.size(); ++i) {
+            const auto& n=contacts.nodes[i];
+            if (n.point.body>=0) continue;
+            const int id=contacts.external_node(m,int(i));
+            const auto original=m.restart_contact_reference.find(id);
+            const auto x=original==m.restart_contact_reference.end() ? n.ref : original->second;
+            out << "$ OpenExplicit penalty " << id << ' ' << x.x << ' ' << x.y << ' ' << x.z << '\n';
+        }
+        for (std::size_t i=0; i<s.contact_springs.size(); ++i) {
+            const auto& h=s.contact_springs[i];
+            if (h.face<0) continue;
+            const auto& q=contacts.queries.at(i);
+            out << "$ OpenExplicit spring " << q.group << ' ' << contacts.nodes.at(q.node).point.body
+                << ' ' << contacts.external_node(m,q.node);
+            for (int n : contacts.faces.at(h.face).node) out << ' ' << contacts.external_node(m,n);
+            out << ' ' << h.side << ' ' << h.slip.x << ' ' << h.slip.y << ' ' << h.slip.z << '\n';
+        }
+    }
+    out << "*INITIAL_VELOCITY_NODE\n";
+    std::unordered_set<int> done;
+    const auto emit=[&](int id,Vec<double> v,Vec<double> w) {
+        if (done.insert(id).second) write_velocity(out,id,v,w);
+    };
+    // Prefer the rigid field at attached points, then six-DOF nodes over
+    // their translational mirrors. Emit a shared NID just once.
+    for (std::size_t i=0; i<m.rigid_bodies.size(); ++i) {
+        const auto& spec=m.rigid_bodies[i];
+        const auto w=s.rigid_bodies.at(i).omega;
+        for (std::size_t j=0; j<spec.points.size(); ++j)
+            emit(m.rigid_meshes.at(i).node_ids.at(j),rigid_point_motion(m,s,i,spec.points[j].x).v,w);
+        for (int n : spec.solid_nodes) emit(m.solid_node_ids.at(n),fp64(s.solid_v.at(n)),w);
+        for (int n : spec.beam_nodes) emit(m.beam_node_ids.at(n),fp64(s.beam_v.at(n)),w);
+    }
+    for (std::size_t j=0; j<m.plate_mesh.points.size(); ++j)
+        emit(m.plate_mesh.node_ids.at(j),plate_point_motion(m,s,m.plate_mesh.points[j]).v,
+             {0,0,double(s.contact.plate.omega_z)});
+    for (std::size_t i=0; i<m.beam_x.size(); ++i)
+        emit(m.beam_node_ids.at(i),fp64(s.beam_v.at(i)),fp64(s.beam_omega.at(i)));
+    for (std::size_t i=0; i<m.solid.X0.size(); ++i)
+        emit(m.solid_node_ids.at(i),fp64(s.solid_v.at(i)),{});
+    out << "*END\n";
+    out.close();
+}
+
+} // namespace dynain_detail
+
+// An updated-reference dynamic stage. Curves and termination belong to the
+// new stage, whose time origin is zero. The original deck is never modified.
+template<class T>
+void write_structural_restart_package(const std::filesystem::path& dir,const std::string& deck_path,
+                                      const StructuralModel<T>& m,const StructuralState<T>& s) {
+    if (dir.empty() || deck_path.empty()) throw std::invalid_argument("Missing restart directory or source deck");
+    std::filesystem::create_directories(dir);
+    const int sid=dynain_detail::write_base_model(dir,deck_path);
+    write_structural_dynain((dir/"dynain").string(),m,s,sid);
+    dynain_detail::write_velocities(dir/"velocities.k",m,s);
+    std::ofstream out(dir/"continue_in_lsdyna.k");
+    out.exceptions(std::ios::badbit|std::ios::failbit);
+    out.imbue(std::locale::classic());
+    out << "*KEYWORD\n$ OpenExplicit dynamic stage from t = "
+        << std::setprecision(std::numeric_limits<double>::max_digits10) << s.step.time
+        << "\n$ Stage clock resets to zero. Original curves and termination retained.\n"
+        << "*INCLUDE\nbase_model.k\n*INCLUDE\ndynain\n*INCLUDE\nvelocities.k\n*END\n";
+    out.close();
 }
 
 } // namespace fhy

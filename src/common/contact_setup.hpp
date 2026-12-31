@@ -100,12 +100,23 @@ struct Workspace {
             return bulk(mat.young,mat.poisson);
         };
         auto volume=[&](int e) {
+            if (!m.restart_solid_mass.empty()) {
+                const auto& cfg=m.material(e);
+                return double(m.restart_solid_mass[e])/T(cfg.material==MaterialModel::KCConcrete ? cfg.kc.rho : cfg.rho);
+            }
             Vec<double> x[8]{};
             for (int a=0; a<mesh.corners(e); ++a) {
                 const int n=mesh.nodes[a*es+e];
                 x[a]={mesh.X0[n],mesh.Y0[n],mesh.Z0[n]};
             }
             return solid_geometry(mesh.form(e),x).volume;
+        };
+        // Bulk penalties use original area squared divided by original
+        // volume, even after a dynamic stage resets nodal displacements.
+        const auto penalty_reference=[&](int i) {
+            if (m.restart_contact_reference.empty() || nodes[i].point.body>=0) return nodes[i].ref;
+            const auto p=m.restart_contact_reference.find(external_node(m,i));
+            return p==m.restart_contact_reference.end() ? nodes[i].ref : p->second;
         };
         // A node-set slave can also be a shared corner or line end.
         std::map<int,std::vector<Owner>> six;
@@ -151,8 +162,8 @@ struct Workspace {
                 const int j=int(faces.size());
                 f.group=group;
                 if (f.count==3) f.node[3]=f.node[2];
-                const auto a=nodes[f.node[2]].ref-nodes[f.node[0]].ref;
-                const auto b=nodes[f.node[3]].ref-nodes[f.node[1]].ref;
+                const auto a=penalty_reference(f.node[2])-penalty_reference(f.node[0]);
+                const auto b=penalty_reference(f.node[3])-penalty_reference(f.node[1]);
                 const auto normal=cross(a,b);
                 const double area=.5*std::sqrt(dot(normal,normal));
                 if (!(area>0 && std::isfinite(area))) throw std::invalid_argument("Degenerate contact segment");
@@ -379,12 +390,42 @@ struct Workspace {
         }
     }
 
+    int external_node(const StructuralModel<T>& m,int i) const {
+        const auto p=nodes.at(i).point;
+        if (p.body==-1) return m.solid_node_ids.at(p.node);
+        if (p.body==-2) return m.beam_node_ids.at(p.node);
+        return m.rigid_meshes.at(p.body).node_ids.at(p.node);
+    }
+
+    void restore_springs(const StructuralModel<T>& m,StructuralState<T>& s) const {
+        std::map<std::array<int,3>,std::size_t> slave;
+        std::map<std::array<int,5>,int> host;
+        for (std::size_t i=0; i<queries.size(); ++i) {
+            const auto& q=queries[i];
+            slave[{q.group,nodes[q.node].point.body,external_node(m,q.node)}]=i;
+        }
+        for (std::size_t i=0; i<faces.size(); ++i) {
+            const auto& f=faces[i];
+            std::array<int,5> key{f.group};
+            for (int a=0; a<4; ++a) key[1+a]=external_node(m,f.node[a]);
+            host[key]=int(i);
+        }
+        for (const auto& a : m.restart_springs) {
+            const auto q=slave.find({a.group,a.domain,a.nid});
+            const auto f=host.find({a.group,a.host[0],a.host[1],a.host[2],a.host[3]});
+            if (q==slave.end() || f==host.end() || s.contact_springs[q->second].face>=0)
+                throw std::invalid_argument("Invalid restart contact point or host");
+            s.contact_springs[q->second]={cast<T>(a.slip),f->second,a.side};
+        }
+    }
+
     void setup(const StructuralModel<T>& m, StructuralResult<T>& r, int capacity, bool restart) {
         if (m.contacts.empty()) return;
         build(m);
         auto& s=r.state;
         if (!restart) {
             s.contact_springs.resize(queries.size());
+            if (!m.restart_springs.empty()) restore_springs(m,s);
             s.contact_resultants.resize(laws.size());
             s.rigid_contact.resize(m.rigid_bodies.size());
         }

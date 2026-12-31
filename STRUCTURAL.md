@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.0.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v1.1.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -43,9 +43,9 @@ Use commas to preserve empty columns or supply fixed-width fields. Most numeric 
 | `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
 | `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
 | `*PART` | Optional heading followed by `PID,SECID,MID,,HGID`. Supply section and material definitions for active parts. |
-| `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
+| `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
 | `*SET_SEGMENT`, `*SET_SEGMENT_LIST` | SID, then one ordered face per line. Use three or four NIDs, repeating N3 or omitting N4 for a triangle. Two NIDs can select a tied slave edge. |
-| `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, `*DELETE_ELEMENT_BEAM`, `*DELETE_ELEMENT_SHELL` | Direct PID or EID lists. Normal input removes matching records before assembly. OpenExplicit springback element deletions preserve inactive topology. |
+| `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, `*DELETE_ELEMENT_BEAM`, `*DELETE_ELEMENT_SHELL` | Direct PID or EID lists. Normal input removes matching records before assembly. Springback element deletions preserve inactive topology. M11 dynamic packages use set IDs in version 2 dynain. Older direct EID histories remain readable. |
 | `*DEFINE_CURVE` | `LCID,,SFA,SFO,OFFA,OFFO` / pairs `x,y` (fixed 2E20). Apply `SFA × (x + OFFA)` and `SFO × (y + OFFO)`. Abscissae must increase strictly. Time histories use linear interpolation and hold the endpoints. |
 | `*DEFINE_BOX` | `BOXID,xmin,xmax,ymin,ymax,zmin,zmax` for initial-velocity filtering. |
 
@@ -155,8 +155,8 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 
 | Supported keyword | Input and effect |
 |---|---|
-| `*DATABASE_BINARY_D3PLOT` | Nonnegative DT drives the requested `--pvd` series of VTU grids. OpenExplicit writes VTK XML. |
-| `*DATABASE_GLSTAT`, `*DATABASE_MATSUM`, `*DATABASE_SPCFORC`, `*DATABASE_RCFORC`, `*DATABASE_RBDOUT`, `*DATABASE_NODOUT`, `*DATABASE_SECFORC`, `*DATABASE_ELOUT` | First field is the nonnegative DT for the corresponding `--db-dir` table. See [sampling priority](#sampling) and [CSV contents](#split-history-databases). |
+| `*DATABASE_BINARY_D3PLOT` | Nonnegative DT drives requested `--pvd` and `--d3plot` series. |
+| `*DATABASE_GLSTAT`, `*DATABASE_MATSUM`, `*DATABASE_SPCFORC`, `*DATABASE_RCFORC`, `*DATABASE_RBDOUT`, `*DATABASE_NODOUT`, `*DATABASE_SECFORC`, `*DATABASE_ELOUT` | First field is the nonnegative DT for the corresponding CSV, LSDA or ASCII history. See [sampling priority](#sampling) and [CSV contents](#split-history-databases). |
 | `*DATABASE_HISTORY_NODE`, `*DATABASE_HISTORY_NODE_SET` | Lists of NIDs or node set IDs for nodout. |
 | `*DATABASE_HISTORY_SOLID`, `*DATABASE_HISTORY_SOLID_SET`, `*DATABASE_HISTORY_BEAM`, `*DATABASE_HISTORY_BEAM_SET`, `*DATABASE_HISTORY_SHELL`, `*DATABASE_HISTORY_SHELL_SET` | Lists of EIDs or corresponding set IDs for elout. Direct and expanded selections are combined and deduplicated. |
 | `*DATABASE_CROSS_SECTION_PLANE` | `PSID,X1,Y1,Z1,X2,Y2,Z2`. Normal points from the first point to the second. PSID=0 includes the whole model. Coincident legacy Y cuts may merge. |
@@ -166,6 +166,142 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 | `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0 or 5, NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
 
 For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
+
+## M11 native output and dynamic restart
+
+Use a fresh working directory for each run. Plot and history outputs can share a directory. Existing files at the requested destinations are replaced.
+
+```sh
+./build/openexplicit --deck examples/m9_impact.k --steps 150 \
+  --d3plot out/d3plot --d3plot-prec sp --d3plot-max-mb 1024 \
+  --binout out/binout0000 --lsdyna-ascii-dir out --db-dir out/csv \
+  --pvd out/impact.pvd --vtu out/final.vtu --save-restart-deck out/stage \
+  --ipc-jsonl out/status.jsonl --control-file out/control
+./build/openexplicit --deck out/stage/continue_in_lsdyna.k --steps 5
+```
+
+### Plot family and histories
+
+The [plot writer](src/io/d3plot_writer.hpp) writes geometry to the base file, then whole states to `01`, `02`, … in time order. Each file ends with −999999 and padding to 512 words. Geometry and one state are indivisible, so either can exceed a small volume threshold. Surplus members of a previous recognized family are moved aside on close. Use `--d3plot-prec sp` (default, I4R4) or `dp` (I8R8) independently of solver precision. The volume cap is `--d3plot-max-mb N` in MiB (default 1024). The [sampling rules](#sampling) apply to PVD and d3plot together. The CUDA writer requests the fields for a due frame or history plus a full state for restart, switch handling or return to the caller.
+
+- The 64-word little-endian structural header uses NDIM=4, ICODE=6, IU=IV=IA=1 and MDLOPT=2. NARBS carries the external node, element and part IDs. Indexed connectivity uses the cell-bearing parts. Isolated point masses still contribute to global energy.
+- Coordinates include the Y origin and are physical `X0 + u` at **1×**. Display them directly. Rigid points follow body translation and rotation. Structural nodal acceleration uses the last completed velocity increment divided by its time step. The benchmark bar uses differences between samples.
+- Global output contains KE, IE, total energy and mean velocity followed by part IE, KE, mean velocity, mass and hourglass energy. A solid has six stress components and plastic strain or concrete damage. Beams carry axial force, two shear forces and moments in local r, s, t order. Shells carry seven values per layer plus twelve resultant and thickness/energy slots. Deletion flags follow solid, shell, beam order. The reader accepts both live value 1 and positive R12 material numbers.
+- Interpret named components carefully. The [database manual](https://ftp.lstc.com/anonymous/outgoing/lsprepost/d3plot_database_manual/ls-dyna_database_Jan2023.pdf#page=49) and [VTK beam labels](https://github.com/Kitware/VTK/blob/master/IO/LSDyna/vtkLSDynaReader.cxx#L1938-L1944) put the two bending moments before torsion. This writer uses the requested torsion-first order. Some VTK versions also label shell resultants differently and may show the repeated-node wedge as a degenerate brick.
+
+The [LSDA implementation](src/io/binout_writer.hpp) uses the R12 eight-byte profile `08 08 08 01 01 01 00 00`, 64-bit lengths and offsets, directory and data records, and linked symbol tables. Each populated group has metadata and numbered states. ELOUT separates solid, beam and shell groups. The [ASCII writer](src/io/lsdyna_ascii_writer.hpp) produces `glstat`, `matsum`, `spcforc`, `rcforc`, `rbdout`, `nodout`, `secforc`, `elout` and a short `d3hsp` with the normal termination banner. These histories follow the same clocks and selections as the [CSV tables](#split-history-databases).
+
+**Field limits.** RCFORC gives side forces. Contact moments, contact mass, tie diagnostics, optional ELOUT strains and other detailed R12 branches are outside this export. SECFORC moments use the positive-side mass centre. The area field is zero because the cut area is unavailable. Beam and shell angular displacement in NODOUT integrates sampled angular velocity by the trapezoidal rule. Do not interpret placeholders as measured zeroes.
+
+```cpp
+#include "io/d3plot_reader.hpp"
+#include "io/binout_writer.hpp"
+
+void inspect_output() {
+    fhy::D3plotReader family("out/d3plot");
+    auto first = family.read(0);  // zero-based, flat element blocks at file strides
+    fhy::BinoutReader archive("out/binout0000");
+    auto ke = archive.scalar("/glstat/d000001/kinetic_energy");
+    auto ids = archive.read<int>("/matsum/metadata/ids");
+    (void)first; (void)ke; (void)ids;
+}
+```
+
+The [plot reader](src/io/d3plot_reader.hpp) indexes the structural I4R4 and I8R8 layouts with MDLOPT 0 or 2. It retains the source NV3D/NV1D/NV2D strides, including additional R12 fields. The LSDA reader exposes `symbols()`, `contains()`, `text()`, `scalar()` and typed `read<T>()`. Both readers seek to requested records. Unsupported layouts and incomplete records raise exceptions.
+
+### Dynamic transfer
+
+With `--deck`, `--save-restart-deck DIR` calls [write_structural_restart_package](src/common/dynain_io.hpp). The stage contains the following files.
+
+| File | Contents |
+|---|---|
+| `base_model.k` | Topology, materials, boundary conditions, loading and controls. Relative `base_model_N.k` includes preserve nested local parameters. Superseded nodes, initial velocities, stress blocks and springback requests are removed. |
+| `dynain` | Current external nodal coordinates (I8 + 3E16.8), erosion and solid, beam and shell stress histories. Axial beams use RULE=1, NPTS=1. Shell stations are sorted by ζ. |
+| `velocities.k` | Fixed-width `*INITIAL_VELOCITY_NODE` rows with translation and rotation. Each rigid point uses **v** = **v**₍cm₎ + **ω** × **r** with the current arm. |
+| `continue_in_lsdyna.k` | Main keyword deck with relative includes for the three inputs. In the stage directory the intended R12 invocation is `lsdyna i=continue_in_lsdyna.k`. |
+
+**Time and portability.** This is a new stage at time zero. The original curves, prescribed motions, time-dependent loads and termination remain in effect. Review their time origins to avoid replaying a load. Use `--save-ckpt` and `--load-ckpt` for continuity of the OpenExplicit clock and integration phase. OpenExplicit comments preserve original inertia and mass scaling, contact reference geometry and sliding history, and rounding residuals. Other solvers can ignore those comments. The [R12 restart chapter](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=3316) describes deletion via element sets. Acceptance of deletion in a fresh input run, retained eroded mass and material-specific history variables, particularly CSCM, require a direct R12 continuation test.
+
+Short CPU transfers for all twelve M10 inputs preserved the deletion counts. These checks used six steps before export for Cases 01–11 and 130 steps for Case 12, followed by two steps on re-import.
+
+The [dynamic regression](tests/m11_restart.hpp) exports a spinning rigid impactor in sliding contact at 15 µs with plasticity, concrete damage and a deleted solid. Across an OpenExplicit CPU FP64 export and re-import, relative changes in KE, linear momentum and angular momentum were 2.92×10⁻¹⁴, 2.65×10⁻¹⁶ and 6.55×10⁻¹⁵. The largest relative L2 jump among solid force, beam force, beam moment and interface force was 0.0515%. A new assembly can change staggered damping forces. This measurement covers that fixture and receiving solver only.
+
+**Energy accounting across stages.** New-stage cumulative work channels, including sliding work and the integrated beam and shell work, start over. To illustrate, the supplied `m11_ref.k` in OpenExplicit reached 10 µs with KE 149.787729 J and reported total energy 157.005596 J. On re-import the KE was still 149.787729 J and the new total was 149.810663 J. Compare instantaneous velocities, momentum and forces across stages. Concatenating total-energy columns without carrying the work offset would introduce an artificial jump.
+
+### Live status and sense switches
+
+`--ipc-jsonl PATH` creates a new stream and flushes each complete line. `-` directs JSONL to stderr, leaving stdout available for reports. Each record includes `event` (`init`, `progress`, `sense_switch`, `done`), `step`, `time_s`, `tend_s`, `dt_s`, `pct`, `ke_j`, `ie_j`, `te_j`, `eroded_solids`, `ns_per_elem_cycle`, `sense_switch` and `stopped`. Progress uses the sample cadence or 100 cycles and the final state. A step target takes priority over the time target for percentage. The elapsed rate includes pauses and output. Enabling status alone introduces no additional physical time ticks.
+
+Publish a single lowercase token to `--control-file PATH` by writing a sibling and renaming it in the same directory. For example, run `printf 'pause\n' > out/control.new && mv out/control.new out/control` from another terminal. Wait for the switch event before publishing the next command. The solver claims the file by rename and removes that claimed file after processing. It polls at CPU step or CUDA batch boundaries and every 50 ms while paused. No polling occurs without this option.
+
+| Command | Effect |
+|---|---|
+| `pause`, `resume` | Suspend or continue at the current completed state. Snapshots and stop remain available while paused. |
+| `sw1` | Save to `--save-ckpt` or `openexplicit_sw1.bin` in the working directory. |
+| `sw2` | Write the current d3plot/PVD frame once per time and the configured VTU. Without a plot or VTU destination, write `openexplicit_sw2.vtu`. |
+| `sw3` | Export the deck stage to `--save-restart-deck` or `openexplicit_sw3`, plus any requested `--save-dynain`. For a generated model use `--save-dynain` or `openexplicit_sw3.dynain`. |
+| `stop` | Finish at the current state, flush requested outputs and exit 0. The final event retains the actual percentage and `stopped=true`. |
+
+Configured final destinations are written again at termination. Copy an intermediate snapshot before resuming if it must be kept. An unrecognized command yields `sense_switch="unknown"` when streaming is enabled.
+
+### M11 verification
+
+`test_m11_lsdyna_io_restart` runs with generated inputs only when reference files are absent. Set CMake `-DM11_REF_DIR=/path/to/fixtures` to override `/tmp/oe_m11_r12_ref`. The local R12.1-190 mixed reference yielded four frames across two state volumes and 694 LSDA symbols. The same-input regression compares initial geometry, motion, global quantities and ASCII KE (157 J). Of 304 R12 metadata and first-state symbols and 264 generated symbols, 257 matched by name, type and length. The 47 reference-only entries comprise 21 ELOUTDET metadata items, 18 ELOUT strain components, two beam diagnostics and six RCFORC moment, mass and tie fields. The seven additional output entries cover mass scaling, hourglass energy and support moments. Symbol agreement does not imply equal values or trajectories. R12 used a different initial step and step controller. OpenExplicit reports zero elapsed step length at initialization.
+
+**External tool & real LS-DYNA R12 verification (`dell-4080`, RTX 4080 CUDA + MSVC 14.38 `/W4` + NVCC 12.1, 0 warnings across 40/40 targets):**
+- **ParaView 6.2.0 (`vtkLSDynaReader`)**: Opened OpenExplicit GPU-written SP and DP `d3plot` families on mixed Solid/Shell/Beam/Cable/Rigid (`examples/m9_impact.k`, 5 states, all 7 blocks & nodal/cell fields) and eroding concrete slab (`case12`, `RC=0`, automatically hiding the 8 eroded solids so 12 alive cells remain).
+- **Independent Python `d3plot` reader**: Decoded the generated `case12` `d3plot` family (`numnp`, `nel8`, timestamps).
+- **Direct LS-DYNA R12 DP continuation (`lsdyna_mpp_dp_msmpi.exe i=continue_in_lsdyna.k`)**: Reached `Normal termination` on both `m11_ref.k` (mixed Solid/Shell/Beam/Cable/Rigid exported mid-flight at 10 µs from RTX 4080 GPU: Stage-1 end KE `149.788 J` → R12 Stage-2 start KE `149.788 J`, `0.00%` difference) and `case12` (exported at 350 µs with CSCM damage and 8 `*DELETE_ELEMENT_SOLID` cells: `Normal termination`, KE `150.664 J` → `158.332 J` reflecting detached eroded-node mass convention).
+
+## M11 impact audit
+
+A standalone per-cycle observer ran the unchanged [M10 generator](tools/gen_v1_validation_matrix.py) decks with four CPU threads, Gather assembly and their original 20 µs history clocks. It observed each completed step by cycle number. Adding a new time interval would clip the CFL steps and could change the fracture trajectory. Values below are AppleClang FP64 observations. A sign change is bracketed by successive observations. No interpolation or parameter fitting was used.
+
+### Case 12 · Projectile rebound precedes erosion
+
+**There was no opportunity for a hit on an exposed interior face.** The mass-weighted axial velocity of the uniform steel projectile changed sign between steps 59 and 60. The interface force vanished more than 59 µs before any interior face became active. The distance between the lowest projectile node and highest exposed target vertex stayed positive for the rest of the run. The comparison uses all exposed interior facets, including those outside the projectile footprint, so it gives a lower bound on separation along Z.
+
+| Event | M10 `ccc1e31` step / time (µs) | M11 step / time (µs) |
+|---|---:|---:|
+| First nonzero interface Fz | 4 / 8.196222126 | 4 / 8.196222126 |
+| Peak magnitude, respectively 686.561 and 693.653 kN | 42 / 84.081107547 | 43 / 86.121519225 |
+| Last downward mean velocity, −0.976343 and −0.444388 m/s | 59 / 118.377607397 | 59 / 118.376091770 |
+| First upward mean velocity, +0.130845 and +0.673413 m/s | 60 / 120.000000000 | 60 / 120.000000000 |
+| Last nonzero Fz, −92.873 and −55.812 N | 96 / 192.289256109 | 93 / 186.144479213 |
+| Zero Fz through termination | 97 / 194.338034438 | 94 / 188.192781244 |
+| First deletion, respectively 2 cells / 12 faces and 1 cell / 6 faces | 127 / 254.338200487 | 124 / 248.194584062 |
+| 4 cells deleted, 16 exposed faces | 128 / 256.385796800 | 125 / 250.242995854 |
+| 8 cells deleted, 20 exposed faces | 146 / 292.289104569 | 146 / 292.289835000 |
+| End, exposed_hit=0 | 500 / 1000 | 500 / 1000 |
+
+At first deletion in M10 the projectile was moving upward at 16.208028 m/s. Its lowest Z was 56.872589 mm and the highest exposed Z was 35.896869 mm. The minimum separation over the entire exposed period was **20.975721 mm**. M11 gave +15.996351 m/s, 56.792800 mm, 35.621351 mm and **21.171448 mm** respectively. FP32 reproduced the event ordering, zero hits and the eight deletions, with minimum separations of 20.974898 and 21.171642 mm. M11 final KE was 145.825 J (FP64) and 145.845 J (FP32). The [R12 reference](tests/data/scnet_r12_12cases.json) gives 819.96 J. The timing explains the zero hit count. It leaves that energy discrepancy unresolved.
+
+**Contact and erosion checks.** The deck specifies ISYM=EROSOP=IADJ=1. [Setup](src/common/contact_setup.hpp) retains shared facets for eroding contact and creates queries in both directions. In [contact_3d.hpp](src/common/contact_3d.hpp) equal owner liveness gives zero orientation. Losing one owner exposes the facet with the surviving owner's outward orientation. The search refreshes the hash and the newly exposed flag bypasses the prior-step negative-gap rejection. The hit counter requires nonzero force on a facet with an interior neighbour. Exposed area alone cannot set it. The M8 regression exercises a positive hit on an exposed surface.
+
+[R12 Volume I, eroding contact](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=1040) describes EROSOP as an interior-node storage option fixed to 1. OpenExplicit stores interior facets for eroding contact independently and also uses EROSOP to keep detached nodes eligible. These conventions differ. Neither disables the new faces here. For ERODE=1.12, [OpenExplicit's erosion test](src/common/erosion.hpp) checks damage ≥0.99 together with maximum principal logarithmic strain ≥0.12. [R12 Volume II, MAT_159](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=1072) describes damage and the ERODE−1 principal strain threshold. The equality convention and strain measure should be checked separately before assuming identical deletion times. No contact or erosion thresholds changed.
+
+### Case 09 · RC beam and rigid hammer
+
+| Event | Step | Time (µs) | Observation |
+|---|---:|---:|---|
+| First nonzero contact | 63 | 84.065175 | Hammer vz −5.999 m/s |
+| First tensile damage | 155 | 206.775273 | Maximum tensile damage 0.000585 |
+| Peak of per-cycle force | 244 | 325.420185 | 526.651 kN, maximum tensile damage 0.334638 |
+| First tensile damage ≥0.99 | 437 | 582.710072 | Two cells |
+| First loss of contact | 542 | 722.710079 | Hammer vz −1.894 m/s |
+| Recontact | 1797 | 2396.260527 | Fz −1.388 kN |
+| Minimum displacement at node 246 | 2509 | 3345.420174 | −6.615134 mm |
+| End | 4500 | 6000 | Hammer vz +1.048383 m/s |
+
+On the original database grid the peak is 526.277 kN against R12's 653.959 kN. Cycle-level sampling adds only 0.374 kN. R12 reports −9.02945 mm at midspan and +1.1886 m/s at termination. Peak force precedes extensive tensile failure. Neither output sampling nor the substep fix below explains the force or deflection gap.
+
+- **Tensile fracture.** [FHWA-HRT-05-062, chapter 2](https://www.fhwa.dot.gov/publications/research/infrastructure/pavements/05062/chapt2b.cfm) gives the tensile driver, softening function, mesh regularization and rate correction. [The CSCM code](src/common/cscm.hpp) uses √E times the maximum principal strain. Its tensile slope uses the shifted threshold times ∛V₀ times (1+D) ln(1+D) / (D Gf), with rate scaling applied to Gf. The audit found no missing length or factor of two in this expression. This comparison does not establish equality of stress return, initiation threshold or unloading histories with R12.
+- **Proved defect.** The paragraph following FHWA Fig. 46 limits the damage increase to 0.1 in one physical time step. The old code applied that bound separately in each plastic return subincrement. In Case 12 step 83 at 166.144563186 µs one cell gained 0.999 in tensile damage. M11 also bounds each irreversible tensile and compressive history against its step-entry value before applying crack closure. A [two-step test](tests/test_m11_lsdyna_io_restart.cpp) checks 0.1 followed by 0.2. Case 09 had no such violation. Its FP32 and FP64 cycle records were each byte-identical before and after the correction.
+- **Contact.** The [automatic surface pair](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R12.pdf#page=1006) uses FS=FD=0.2, VDC=20, SFS=SFM=1 and no explicit SOFT override. OpenExplicit distributes a bulk-modulus penalty across facet nodes, averages passes, reduces stiffness for dissimilar moduli and caps it at 0.45 m_eff / Δt². Damping is also bounded. The reference extrema alone cannot distinguish these choices from concrete softening or embedded-bar coupling. Matching R12 penetration, per-side forces and material-point histories would be needed to separate them. No stiffness, damping, material constants, meshes or acceptance tolerances were adjusted.
+
+### Reproducing the audit
+
+Generate the unmodified Case 09 and Case 12 decks with `python3 tools/gen_v1_validation_matrix.py --out-dir build/v1_matrix` and inspect per-cycle trajectories via `solve_structural_cpu` or `--sample-every 1 --db-dir`. The CSCM step-level 0.1 damage-increment cap is guarded directly by the two-step regression in [tests/test_m11_lsdyna_io_restart.cpp](tests/test_m11_lsdyna_io_restart.cpp).
 
 ## M10 validation matrix
 
@@ -257,8 +393,8 @@ The [writer](src/io/vtu_writer.hpp) uses VTK XML UnstructuredGrid 1.0 with raw a
 | Requested output | Interval selection, highest priority first |
 |---|---|
 | `--vtu FILE` | Final state only |
-| `--pvd FILE` | `--plot-dt S` or `--plot-every N`, then `*DATABASE_BINARY_D3PLOT` DT, then the solver sample cadence or 100 cycles |
-| `--db-dir DIR` | `--db-dt S`, explicit `--sample-every N`, each table's `*DATABASE_...` DT, then the solver sample cadence or 100 cycles |
+| `--pvd FILE`, `--d3plot PATH` | `--plot-dt S` or `--plot-every N`, then `*DATABASE_BINARY_D3PLOT` DT, then the solver sample cadence or 100 cycles |
+| `--db-dir DIR`, `--binout PATH`, `--lsdyna-ascii-dir DIR` | `--db-dt S`, explicit `--sample-every N`, each table's `*DATABASE_...` DT, then the solver sample cadence or 100 cycles |
 
 Intervals use seconds. A cold run includes step zero and always writes the final state once. An explicit `--sample-every 0` disables intermediate database samples unless `--db-dt` is set. Each PVD entry records the actual solver time. Runs controlled by end time can shorten a step at an output boundary, which may change the integration grid. Runs with `--steps` preserve their cycle grid and sample the first step crossing a requested time. Several crossings in one step yield one state. Use a cycle interval if the solver grid must remain unchanged.
 

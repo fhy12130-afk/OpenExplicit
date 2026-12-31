@@ -69,3 +69,19 @@
 - [x] 修正梁固耦合对协调运动的耗散、CSCM 压损起点与损伤后的沙漏力，增加单元测试及钢管压溃 `dynain` 回读。
 - [x] 增补[关键字、卡片与单元公式手册](STRUCTURAL.md)，同步中英文 CLI、架构及性能说明。
 - [x] 完成三平台编译（macOS AppleClang、Linux GCC 13 `-Werror`、Windows MSVC `/W4` + NVCC 12.1 `sm_89`）、RTX 4080 全套 15/15 CTest 及百万单元桥墩 `D1_MirrorFull_W1p5` `v1.0.0` GPU 回归验证。
+
+## M11 · LS-DYNA 原生输出、动态接续与运行控制（`v1.1.0`）
+- [x] 实现四字节和八字节 `d3plot` 分卷读写、LSDA `binout` 读写、八份 ASCII 时程与 `d3hsp`，并用 R12.1-190 原始文件、ParaView 6.2.0 (`vtkLSDynaReader`) 与独立 Python `d3plot` 读取器双向实测通过。
+- [x] 生成变形网格、速度、应力历史与侵蚀状态的[动态接续包](STRUCTURAL.md#m11-native-output-and-dynamic-restart)，并在 `dell-4080` 实测通过双精度 LS-DYNA R12 直接接续（`m11_ref.k` 混合域 GPU→R12 动能 `149.788 J → 149.788 J` 零跳变 `Normal termination`，`case12` CSCM+8单元侵蚀 `Normal termination`）。
+- [x] 增加 `--ipc-jsonl` 实时进度流与 `--control-file` 热控文件（`pause`/`resume`/`sw1`/`sw2`/`sw3`/`stop`）。
+- [x] [逐步复核第 09、12 例](STRUCTURAL.md#m11-impact-audit)，修正 CSCM 子步累积损伤上限（并消除 NVCC `#20011-D` 主机重载告警，达成 MSVC `/W4` + NVCC 12.1 40/40 目标 0 告警）。
+
+## M12–M16 · v2.0 Kernel-First 路线
+
+优先在 CLI 内核逐段打通隐式/模态/状态切换、广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
+
+- [ ] **M12 · `v1.3.0`** 隐式静力/动力（Newmark/HHT-α）、稀疏 $LDL^T$ 与 Block-CSR PCG/AMG（CPU+CUDA）、模态/屈曲特征值（`d3eigv`/`eigout`）与内存隐显式无缝状态切换（`UnifiedState`）。
+- [ ] **M13 · `v1.5.0`** 三层解耦材料内核（偏本构 × EOS × 失效 + SoA `HistoryPool`）、`*MAT_015` Johnson-Cook + `*EOS_{GRUNEISEN,LINEAR_POLYNOMIAL,TABULATED_COMPACTION}` 与岩土族（`*MAT_005/173/193/025`）。
+- [ ] **M14 · `v1.7.0`** 超弹性橡胶（`*MAT_027/077_O`）、吸能泡沫（`*MAT_063/057`）、复合材料层合壳（`*MAT_054/055` + `*PART_COMPOSITE`）与脆性损伤（`*MAT_096`）。
+- [ ] **M15 · `v1.9.0`** 热-力双向耦合（绝热温升 + 隐式向后欧拉热传导 + 热膨胀 + 温度折减 + `thout`）与饱和岩土孔压-有效应力耦合（Biot $u$-$p$）。
+- [ ] **M16 · `v2.0.0`** 动态 CUDA 插件拆分（`openexplicit_cuda.{dll,so}`，无 N 卡零崩溃退回 CPU）与 **OpenExplicit Desktop**（Tauri v2 类 LS-Run 跨平台软件，三端安装包自动发布）。

@@ -260,7 +260,9 @@ class Reader {
     Table<BeamHistory> beam_stress;
     Table<ShellHistory> shell_stress;
     Table<std::pair<T,T>> discrete_history;
-    std::set<std::size_t> springback_files;
+    std::set<std::size_t> springback_files, deletion_set_files;
+    std::set<std::size_t> velocity_files;
+    Table<std::pair<T,double>> inertia[3]; // solid, beam, shell by external EID
     std::set<int> eroded_solids, eroded_beams, eroded_shells, deleted_shells;
     std::string aux_kind;
     double aux[16]{};
@@ -276,6 +278,38 @@ class Reader {
 
     bool data() const { return !line.empty() && line.front()!='*'; }
 
+    // Optional precision and history data in a generated velocities.k.
+    void restart_comment(Text text) {
+        const auto split=text.find(' ');
+        if (split==Text::npos) return;
+        const auto kind=text.substr(0,split);
+        const auto payload=text.substr(split+1);
+        if (kind=="inertia") {
+            double v[4]{};
+            if (fields(payload,v,4,0)!=4 || v[0]<1 || v[0]>3 || v[1]<=0 ||
+                !(T(v[2])>0 && v[3]>=1 && std::isfinite(T(v[2])*v[3])) ||
+                !inertia[integer(v[0])-1].emplace(integer(v[1]),std::make_pair(T(v[2]),v[3])).second)
+                throw std::runtime_error("Invalid restart inertia");
+        } else if (kind=="penalty") {
+            double v[4]{};
+            if (fields(payload,v,4,0)!=4 || v[0]<=0 ||
+                !model.restart_contact_reference.emplace(integer(v[0]),Vec<double>{v[1],v[2],v[3]}).second)
+                throw std::runtime_error("Invalid restart contact reference");
+        } else if (kind=="spring") {
+            double v[11]{};
+            if (fields(payload,v,11,0)!=11 || std::abs(v[7])!=1 ||
+                !std::isfinite(T(v[8])) || !std::isfinite(T(v[9])) || !std::isfinite(T(v[10])))
+                throw std::runtime_error("Invalid restart contact spring");
+            model.restart_springs.push_back({integer(v[0]),integer(v[1]),integer(v[2]),
+                {integer(v[3]),integer(v[4]),integer(v[5]),integer(v[6])},
+                integer(v[7]),{v[8],v[9],v[10]}});
+        } else if (kind=="dv") {
+            aux_kind="dv";
+            if (fields(payload,aux,6,0)!=6)
+                throw std::runtime_error("Invalid restart velocity residual");
+        }
+    }
+
     // Keep one look-ahead card. Retain leading spaces on every data line.
     void next(bool stress=false) {
         aux_kind.clear();
@@ -283,8 +317,13 @@ class Reader {
             const auto comment = line.find('$');
             if (comment!=std::string::npos) {
                 const auto s = trim(Text(line).substr(comment+1));
-                if (s=="OpenExplicit dynain v1") springback_files.insert(where.file);
-                else if (s.substr(0,13)=="OpenExplicit " && springback_files.count(where.file)) {
+                if (s=="OpenExplicit velocities v1") velocity_files.insert(where.file);
+                else if (velocity_files.count(where.file) && s.substr(0,13)=="OpenExplicit ")
+                    restart_comment(s.substr(13));
+                else if (s=="OpenExplicit dynain v1" || s=="OpenExplicit dynain v2") {
+                    springback_files.insert(where.file);
+                    if (s=="OpenExplicit dynain v2") deletion_set_files.insert(where.file);
+                } else if (s.substr(0,13)=="OpenExplicit " && springback_files.count(where.file)) {
                     const auto text=s.substr(13);
                     const auto space=text.find(' ');
                     const auto kind=text.substr(0,space);
@@ -690,11 +729,14 @@ class Reader {
         read_ids([&](int id) { ids.push_back(id); });
     }
 
-    void read_delete(std::set<int>& ids) {
+    void read_delete(std::set<int>& ids,const Table<std::vector<int>>* sets=nullptr) {
         require_data();
         read_ids([&](int id) {
             if (id<0) throw std::runtime_error("Invalid deletion ID");
-            ids.insert(id);
+            if (sets) {
+                const auto& elements=lookup(*sets,id,"deletion set");
+                ids.insert(elements.begin(),elements.end());
+            } else ids.insert(id);
         });
     }
 
@@ -833,7 +875,9 @@ class Reader {
             where=a.source;
             const int id=integer(a[0]);
             if (rec.kind==Velocity::Point) {
-                assign(node(id),triplet(a,1),triplet(a,4));
+                // Generated stage velocities already contain omega cross r.
+                // Keep spin for rotary inertia without adding it twice.
+                assign(node(id),triplet(a,1),triplet(a,4),velocity_files.count(a.source.file)!=0);
                 continue;
             }
             if (rec.kind==Velocity::Set) {
@@ -1213,7 +1257,18 @@ class Reader {
             const auto b=card(7,7);
             if (!boxes.emplace(integer(b[0]),b).second) throw std::runtime_error("Duplicate box ID");
         } else if (key=="*INITIAL_VELOCITY_NODE") {
-            while (data()) velocities.push_back({Velocity::Point,card(7,2)});
+            while (data()) {
+                Card a;
+                a.source=where;
+                a.count=fields(line,a.values.data(),7,10);
+                if (a.count<2) throw std::runtime_error("Incomplete velocity card");
+                if (aux_kind=="dv") {
+                    if (a.count!=7) throw std::runtime_error("Incomplete restart velocity card");
+                    for (int j=0; j<6; ++j) a.values[j+1]+=aux[j];
+                }
+                velocities.push_back({Velocity::Point,a});
+                next();
+            }
         } else if (key=="*INITIAL_VELOCITY") {
             const auto a=card(5), b=card(6);
             if (a[4]) throw std::runtime_error("Only global initial velocity axes supported");
@@ -1243,15 +1298,18 @@ class Reader {
         } else if (key=="*SET_NODE_LIST" || key=="*SET_NODE") read_set(node_sets);
         else if (key=="*SET_PART_LIST" || key=="*SET_PART") read_set(part_sets);
         else if (key=="*SET_SHELL_LIST" || key=="*SET_SHELL") read_set(shell_sets);
-        else if (key=="*SET_BEAM_LIST") read_set(beam_sets);
+        else if (key=="*SET_BEAM" || key=="*SET_BEAM_LIST") read_set(beam_sets);
         else if (key=="*SET_SOLID" || key=="*SET_SOLID_LIST") read_set(solid_sets);
         else if (key=="*DELETE_PART") read_delete(deleted_parts);
         else if (key=="*DELETE_ELEMENT_SOLID")
-            read_delete(springback_files.count(where.file) ? eroded_solids : deleted_solids);
+            read_delete(springback_files.count(where.file) ? eroded_solids : deleted_solids,
+                        deletion_set_files.count(where.file) ? &solid_sets : nullptr);
         else if (key=="*DELETE_ELEMENT_BEAM")
-            read_delete(springback_files.count(where.file) ? eroded_beams : deleted_beams);
+            read_delete(springback_files.count(where.file) ? eroded_beams : deleted_beams,
+                        deletion_set_files.count(where.file) ? &beam_sets : nullptr);
         else if (key=="*DELETE_ELEMENT_SHELL")
-            read_delete(springback_files.count(where.file) ? eroded_shells : deleted_shells);
+            read_delete(springback_files.count(where.file) ? eroded_shells : deleted_shells,
+                        deletion_set_files.count(where.file) ? &shell_sets : nullptr);
         else if (key=="*BOUNDARY_SPC_SET" || key=="*BOUNDARY_SPC_NODE") {
             while (data()) boundaries.push_back({key=="*BOUNDARY_SPC_SET",false,false,card()});
         } else if (key=="*BOUNDARY_PRESCRIBED_MOTION_SET" ||
@@ -1496,6 +1554,9 @@ class Reader {
             if (std::find(n,n+j,n[j])!=n+j) throw std::runtime_error("Repeated solid corner");
             p[j]=nodes[n[j]].x-nodes[n[0]].x;
         }
+        // Inverted, eroded geometry contributes mass only. Do not reorder
+        // its faces when transferring the topology to another stage.
+        if (eroded_solids.count(e.eid) && inertia[0].count(e.eid)) return;
         if (count==6 && !(solid_geometry(e.form,p).volume>0)) {
             std::swap(n[1],n[2]); std::swap(n[4],n[5]);
             std::swap(p[1],p[2]); std::swap(p[4],p[5]);
@@ -1950,6 +2011,7 @@ class Reader {
             }
             model.beams.push_back(b);
             model.beam_ids.push_back(raw.eid);
+            model.beam_guide_ids.push_back(raw.guide);
             model.beam_part_id.push_back(raw.pid);
         }
     }
@@ -1966,6 +2028,19 @@ class Reader {
         flags(model.solid_ids,eroded_solids,model.initial_solid_alive);
         flags(model.beam_ids,eroded_beams,model.initial_beam_alive);
         flags(model.shell_ids,eroded_shells,model.initial_shell_alive);
+        const auto restore_mass=[&](int kind,const auto& ids,auto& mass,auto& factor) {
+            const auto& values=inertia[kind];
+            if (values.empty()) return;
+            if (values.size()!=ids.size()) throw std::runtime_error("Inconsistent restart inertia count");
+            for (int id : ids) {
+                const auto& entry=lookup(values,id,"restart inertia");
+                mass.push_back(entry.first);
+                factor.push_back(entry.second);
+            }
+        };
+        restore_mass(0,model.solid_ids,model.restart_solid_mass,model.restart_solid_scale);
+        restore_mass(1,model.beam_ids,model.restart_beam_mass,model.restart_beam_scale);
+        restore_mass(2,model.shell_ids,model.restart_shell_mass,model.restart_shell_scale);
         if (!solid_points.empty()) {
             auto& ip=model.initial_solid_ip_data;
             for (std::size_t e=0; e<solids.size(); ++e) {
@@ -2691,6 +2766,7 @@ public:
             finish_histories();
             controls(rigid_pid);
             model.cfg.validate();
+            model.title=info.title;
             if (summary) {
                 info.input_files=std::move(source.files);
                 *summary=std::move(info);

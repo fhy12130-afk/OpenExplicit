@@ -16,7 +16,7 @@ jobs:
         include:
           - name: Linux (GCC 13 · C++17 Multi-Thread CPU)
             os: ubuntu-24.04
-            compiler: -DCMAKE_CXX_COMPILER=g++-13
+            compiler: -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CXX_FLAGS=-Werror
           - name: macOS (Apple Silicon · Clang C++17 Multi-Thread CPU)
             os: macos-latest
           - name: Windows (MSVC · C++17 Multi-Thread CPU)
@@ -32,10 +32,10 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M10)
+      - name: Run full CTest suite (M1–M11)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
-      - name: CLI smoke test (12 decks, VTU/PVD, databases, dynain & checkpoint restart)
+      - name: CLI smoke test (12 decks, native databases, live control and restart)
         shell: bash
         run: |
           BIN="./build/openexplicit"
@@ -74,6 +74,42 @@ jobs:
           data = json.loads(Path("ci_m9_stage2.json").read_text())
           assert [data[f"imported_{d}_stress_count"] for d in ("solid", "beam", "shell")] == [2, 2, 1]
           PYTHON
+          # Force one SP state per sector and check the files independently of the C++ readers.
+          "$BIN" --deck examples/m9_impact.k --backend cpu --threads 2 \
+            --d3plot ci_m11/d3plot --d3plot-max-mb 0.003 --binout ci_m11/binout0000 \
+            --lsdyna-ascii-dir ci_m11 --save-restart-deck ci_m11/stage --ipc-jsonl ci_m11/status.jsonl
+          "$BIN" --deck ci_m11/stage/continue_in_lsdyna.k --steps 2 --json ci_m11/stage2.json
+          "$PY" - <<'PYTHON'
+          import json, struct
+          from pathlib import Path
+          root = Path("ci_m11")
+          h = struct.unpack_from("<64i", (root / "d3plot").read_bytes())
+          assert h[15:19] == (4, 21, 6, 55) and h[36] == -10003
+          for i in range(9):
+              state = (root / ("d3plot%02d" % (i + 1))).read_bytes()
+              assert len(state) == 2048 and abs(struct.unpack_from("<f", state)[0] - i * 2.5e-6) < 1e-11
+          archive = (root / "binout0000").read_bytes()
+          assert archive[:8] == bytes([8, 8, 8, 1, 1, 1, 0, 0])
+          assert archive[struct.unpack_from("<Q", archive, 17)[0] + 8] == 5
+          for name in "glstat matsum spcforc rcforc rbdout nodout secforc elout".split():
+              assert (root / name).stat().st_size > 0 and ("/" + name + "/").encode() in archive
+          assert "N o r m a l    t e r m i n a t i o n" in (root / "d3hsp").read_text()
+          assert "*INITIAL_VELOCITY_NODE" in (root / "stage/velocities.k").read_text()
+          assert json.loads((root / "stage2.json").read_text())["imported_solid_stress_count"] == 2
+          events = [json.loads(line) for line in (root / "status.jsonl").read_text().splitlines()]
+          assert events[0]["event"] == "init" and events[-1]["event"] == "done"
+          assert events[-1]["step"] == 200 and events[-1]["pct"] == 100
+          assert any(e["event"] == "progress" and e["ke_j"] > 0 for e in events)
+          PYTHON
+          # A preposted stop must flush the initialized state without taking a kick.
+          printf 'stop\n' > ci_m11/control
+          "$BIN" --deck examples/m9_impact.k --control-file ci_m11/control --ipc-jsonl ci_m11/stop.jsonl \
+            --save-ckpt ci_m11/initial.bin --save-dynain ci_m11/initial.dynain --vtu ci_m11/initial.vtu
+          test ! -e ci_m11/control
+          test -s ci_m11/initial.dynain
+          test -s ci_m11/initial.vtu
+          "$PY" -c 'import json; e=json.loads(open("ci_m11/stop.jsonl").readlines()[-1]); assert e["event"]=="done" and e["step"]==0 and e["stopped"]'
+          "$BIN" --deck examples/m9_impact.k --load-ckpt ci_m11/initial.bin --steps 1 --save-dynain ci_m11/resumed.dynain
           "$BIN" --check-deck examples/m8_oblique_drop.k --json ci_m8_check.json
           "$BIN" --deck examples/m8_oblique_drop.k --steps 72 --save-ckpt ci_m8.bin
           test -s dynain
@@ -115,7 +151,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})

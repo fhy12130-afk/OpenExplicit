@@ -213,6 +213,12 @@ struct View {
             const double speed = uy.begin != uy.end
                 ? (u-uy.value(curves,c.start))/s.dt : (u-old)/s.dt;
             if (dynamics.plate) {
+                auto& p=dynamics.previous[rigid.count];
+                p.velocity.y=contact.plate->vy;
+                p.omega.z=contact.plate->omega_z;
+                p.q[0]=cos(.5*contact.plate->theta_z);
+                p.q[3]=sin(.5*contact.plate->theta_z);
+                p.dt=s.dt;
                 dynamics.plate[ns+2]=u-old;
                 const double v0=contact.plate->vy, v1=vy.value(curves,end,speed);
                 dynamics.plate[ns+1]+=.5*contact.config.mass*(v1-v0)*(v1+v0);
@@ -260,6 +266,14 @@ struct View {
         }
         if (dynamics.nodes) {
             auto& db=dynamics.nodes[is_bar ? ns+i : i];
+            // The two kicks bracket projection/constraints. Reuse the same
+            // slot for v(t) and then the complete last-cycle delta-v / dt.
+            if (initial) {
+                const auto mask=n.bc[i].mask;
+                const double inv=n.mass[i]>0 ? 1./n.mass[i] : 0.;
+                db.acceleration={mask&1 ? 0. : f.x*inv,mask&2 ? 0. : f.y*inv,mask&4 ? 0. : f.z*inv};
+            } else if (first) db.acceleration=rigid_detail::fp64(old);
+            else db.acceleration=(rigid_detail::fp64(n.v[i])-db.acceleration)*(1./clock->step.dt);
             Vec<T> resistance=n.force[i];
             const int j=is_bar ? (to_solid ? to_solid[i] : -1) : i;
             if (external && j>=0) {
@@ -492,12 +506,21 @@ struct View {
         if (i >= nplanes) return;
         const auto normal=normals[i];
         SectionForce sum{};
+        // Moment of the same signed nodal forces about the mass centre
+        // of the positive-side cut, including direct rotational couples.
+        double mass=0;
         for (int j=cut_ptr[i]; j<cut_ptr[i+1]; ++j) {
             const auto cut = cuts[j];
             if (cut.e < es) {
                 for (int a=0; a<solid_corners(form(cut.e)); ++a) {
                     if (!(cut.upper & (1<<a))) continue;
                     const auto f=corner_force[a*es+cut.e];
+                    const int n=corners[a*es+cut.e];
+                    const auto x=rigid_detail::fp64(solid.x[n])+rigid_detail::fp64(solid.u[n]);
+                    const double w=solid_part[cut.e]/double(solid_corners(form(cut.e)));
+                    mass+=w;
+                    sum.centroid=sum.centroid+x*w;
+                    sum.moment=sum.moment-cross(x,rigid_detail::fp64(f));
                     sum.force=sum.force-rigid_detail::fp64(f);
                     sum.concrete_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
                 }
@@ -506,15 +529,31 @@ struct View {
                 for (int a=0; a<shells[e].count; ++a) {
                     if (!(cut.upper & (1<<a))) continue;
                     const auto f=shell_force[e].force[a];
+                    const int n=shells[e].node[a];
+                    const auto x=rigid_detail::fp64(beam.x[n])+rigid_detail::fp64(beam.u[n]);
+                    const double w=shell_part[e]/double(shells[e].count);
+                    mass+=w;
+                    sum.centroid=sum.centroid+x*w;
+                    sum.moment=sum.moment-cross(x,rigid_detail::fp64(f))-rigid_detail::fp64(shell_force[e].moment[a]);
                     sum.force=sum.force-rigid_detail::fp64(f);
                     sum.rebar_axial_force-=f.x*normal.x+f.y*normal.y+f.z*normal.z;
                 }
             } else {
-                const auto f=end_force[cut.e-es].force[cut.upper==2];
+                const int e=cut.e-es, side=cut.upper==2;
+                const auto f=end_force[e].force[side];
+                const int n=e<eb ? (side ? elements[e].b : elements[e].a)
+                                 : (side ? discrete[e-eb].b : discrete[e-eb].a);
+                const auto x=rigid_detail::fp64(beam.x[n])+rigid_detail::fp64(beam.u[n]);
+                const double w=e<eb ? .5*beam_part[e] : 0.;
+                mass+=w;
+                sum.centroid=sum.centroid+x*w;
+                sum.moment=sum.moment-cross(x,rigid_detail::fp64(f))-rigid_detail::fp64(end_force[e].moment[side]);
                 sum.force=sum.force-rigid_detail::fp64(f);
                 sum.rebar_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
             }
         }
+        if (mass>0) sum.centroid=sum.centroid*(1./mass);
+        sum.moment=sum.moment-cross(sum.centroid,sum.force);
         sections[std::size_t(slot)*nplanes+i] = sum;
     }
 
@@ -538,6 +577,16 @@ struct View {
                 }
                 if (!rigid.member(i)) kick(n,is_bar,k,P==Phase::KickFirst,P==Phase::Reactions);
             } else if constexpr (P==Phase::RigidFirst || P==Phase::RigidSecond) {
+                if constexpr (P==Phase::RigidFirst) {
+                    if (dynamics.previous) {
+                        auto& p=dynamics.previous[i];
+                        const auto& body=rigid.state[i];
+                        p.velocity=body.v_cm;
+                        p.omega=body.omega;
+                        for (int a=0; a<4; ++a) p.q[a]=body.q[a];
+                        p.dt=clock->step.dt;
+                    }
+                }
                 rigid.kick(*this,i,P==Phase::RigidFirst);
             } else if constexpr (P==Phase::RigidDrift) {
                 rigid.drift(*this,i);
@@ -589,6 +638,8 @@ struct View {
                 const auto pair=shared[i];
                 solid.v[pair.solid]=beam.v[pair.beam];
                 solid.u[pair.solid]=beam.u[pair.beam];
+                if (dynamics.nodes)
+                    dynamics.nodes[pair.solid].acceleration=dynamics.nodes[ns+pair.beam].acceleration;
             } else if constexpr (P==Phase::Assemble || P==Phase::RestoreMass) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;

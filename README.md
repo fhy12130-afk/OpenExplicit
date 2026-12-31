@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.1.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -22,9 +22,9 @@
 
 OpenExplicit 是一个 C++17 显式有限元求解器。它读取 LS-DYNA `.k` 的[受支持子集](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
-v1.0.0 随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.0.0）
+## 核心架构与已落地特性（v1.1.0）
 
 ```mermaid
 flowchart TD
@@ -33,11 +33,26 @@ flowchart TD
     IO --> Core["实体、壳、梁索、离散与刚体<br/>材料、CBIS、接触、载荷<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
-    CPU --> Output["VTU + PVD · 八张时程表<br/>dynain · 全状态续算"]
+    CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>动态接续 · JSONL 与运行控制"]
     GPU --> Output
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M11 原生输出与运行控制
+
+运行[混合冲击算例](examples/m9_impact.k)，导出动态接续包，再从当前变形、速度和材料历史开始下一阶段。
+
+```sh
+./build/openexplicit --deck examples/m9_impact.k --steps 150 \
+  --d3plot out/d3plot --binout out/binout0000 --lsdyna-ascii-dir out \
+  --save-restart-deck out/stage --ipc-jsonl out/status.jsonl --control-file out/control
+./build/openexplicit --deck out/stage/continue_in_lsdyna.k --steps 5
+```
+
+建议使用新的输出目录。接续包沿用原始曲线，阶段时间从零开始。需保留求解时钟时请使用二进制检查点。[输出与控制手册](STRUCTURAL.md#m11-native-output-and-dynamic-restart)列出了支持的字段、控制命令和 R12 验证范围。[逐步复核](STRUCTURAL.md#m11-impact-audit)解释了第 12 例内层新暴露面没有接触力的原因，并列明第 09 例尚未解释的偏差。
+
+### VTU、PVD 与 CSV
 
 M9 将[混合冲击算例](examples/m9_impact.k)输出为 9 帧动画、8 张时程 CSV、终态网格和下一阶段的 `dynain` 初态。
 
@@ -245,6 +260,11 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2，可加 `--json PATH` |
 | `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联或通过 `*INCLUDE` 读取 `*INITIAL_STRESS_{SOLID,BEAM,SHELL}` 初态） |
 | `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
+| `--d3plot PATH` | 空 | 原始网格与真实变形分卷，和 PVD 共用动画间隔 |
+| `--d3plot-prec sp\|dp`、`--d3plot-max-mb N` | `sp`、1024 | 四或八字节字长，按 MiB 分卷，单帧不拆分 |
+| `--binout PATH`、`--lsdyna-ascii-dir DIR` | 空 | LSDA 二进制库、八份 ASCII 时程与 `d3hsp`，与 CSV 共用各表采样间隔 |
+| `--save-restart-deck DIR` | 空 | 配合 `--deck` 导出中途状态与下一阶段输入卡 |
+| `--ipc-jsonl PATH`、`--control-file PATH` | 空 | 逐行推送状态（`-` 输出到 stderr），接受 `pause`、`resume`、`sw1`、`sw2`、`sw3` 和 `stop` |
 | `--vtu PATH.vtu` | 空 | 终态二进制 VTK XML，保留混合拓扑、刚体、外部单元号与侵蚀标记 |
 | `--pvd PATH.pvd` | 空 | 时间序列索引与同级 `PATH_frames/frame_00000.vtu` 等帧文件 |
 | `--plot-dt S` 或 `--plot-every N` | 卡片或采样间隔 | 按秒或步数指定动画间隔，覆盖 `*DATABASE_BINARY_D3PLOT` |
@@ -295,13 +315,17 @@ OpenExplicit/
 │   ├── io/
 │   │   ├── k_preprocessor.hpp       # 递归 *INCLUDE、参数表达式引擎与 Fail-Closed 兼容性预检
 │   │   ├── k_reader.hpp             # 单遍流式自由/紧贴定宽 LS-DYNA .k + dynain 解析器
-│   │   ├── database_writer.hpp      # 八张时程数据库
+│   │   ├── database_writer.hpp      # 八张 CSV 时程数据库与共享采样
+│   │   ├── d3plot_*.hpp             # 四字节与八字节分卷读写
+│   │   ├── binout_writer.hpp        # LSDA 读写
+│   │   ├── lsdyna_*.hpp             # 原生时程字段与 ASCII 输出
+│   │   ├── runtime_control.hpp      # JSONL 与控制文件
 │   │   ├── output_writer.hpp        # 直杆与耦合结构采样输出
 │   │   ├── vtu_writer.hpp           # 二进制 VTU 与 PVD 动画
 │   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度混合拓扑 VTK 非结构网格导出器
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
 │   └── gpu/                         # 全显存驻留 CUDA 显式求解器（直杆与耦合结构双引擎）
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 14 项 / CUDA 15 项)
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 15 项 / CUDA 16 项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -323,6 +347,7 @@ OpenExplicit/
 - [x] **M6–M8** 支持率相关材料、爆炸冲击、壳与梁索、离散单元和三维接触。
 - [x] **M9** 支持二进制 VTU/PVD、八张时程数据库与实体、梁、壳的双向 `dynain` 初态传递。
 - [x] **M10 / v1.0.0** 增加 12 例跨领域 R12 盲测、关键字手册与 CPU / CUDA 自动对比。
+- [x] **M11 / v1.1.0** 增加 LS-DYNA 原生数据库、动态接续包、运行控制与第 09、12 例复核。
 
 ---
 

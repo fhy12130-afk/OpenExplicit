@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.0.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.1.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -22,9 +22,9 @@
 
 OpenExplicit is a C++17 explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
-Version 1.0.0 includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.0.0)
+## Architecture & Features (v1.1.0)
 
 ```mermaid
 flowchart TD
@@ -33,11 +33,26 @@ flowchart TD
     IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
-    CPU --> Output["VTU + PVD · 8 CSV histories<br/>dynain · Full-state restart"]
+    CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>Dynamic restart · JSONL + controls"]
     GPU --> Output
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M11 native output and live control
+
+Run the [mixed impact](examples/m9_impact.k), then read the exported state into a new stage.
+
+```sh
+./build/openexplicit --deck examples/m9_impact.k --steps 150 \
+  --d3plot out/d3plot --binout out/binout0000 --lsdyna-ascii-dir out \
+  --save-restart-deck out/stage --ipc-jsonl out/status.jsonl --control-file out/control
+./build/openexplicit --deck out/stage/continue_in_lsdyna.k --steps 5
+```
+
+Use a fresh output directory. The stage starts at time zero with the original curves. Use a binary checkpoint to retain the solver clock. The [format and control guide](STRUCTURAL.md#m11-native-output-and-dynamic-restart) lists supported fields, switch defaults and the scope of R12 fixture testing. The [impact audit](STRUCTURAL.md#m11-impact-audit) explains why Case 12 has no force on newly exposed faces and which Case 09 discrepancies remain unresolved.
+
+### VTU, PVD and CSV
 
 M9 exports the [mixed impact example](examples/m9_impact.k) as nine frames, eight history tables, a final grid and a `dynain` file for the next loading stage.
 
@@ -179,6 +194,10 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 | `--backend cpu\|gpu` | Select CPU (default) or a CUDA build with an NVIDIA device. |
 | `--threads auto` or `--threads N` | Use hardware concurrency or set the CPU worker count. The default is one. |
 | `--prec fp64\|fp32`, `--assembly gather\|atomic` | Choose field precision and assembly. Defaults are FP64 and deterministic Gather. |
+| `--d3plot PATH` | Write geometry and numbered volumes at true scale. `--d3plot-prec sp\|dp` defaults to SP. `--d3plot-max-mb N` defaults to 1024 MiB. |
+| `--binout PATH`, `--lsdyna-ascii-dir DIR` | Write LSDA and/or eight ASCII histories plus `d3hsp`. Both use the CSV database intervals. |
+| `--save-restart-deck DIR` | With `--deck`, export the dynamic state and the new stage's input files. |
+| `--ipc-jsonl PATH`, `--control-file PATH` | Stream events (`-` for stderr) and accept `pause`, `resume`, `sw1`, `sw2`, `sw3` and `stop`. |
 | `--vtu FILE.vtu`, `--pvd FILE.pvd` | Write the final grid and/or a time series. Use `--plot-dt S` or `--plot-every N` to override the deck interval. |
 | `--db-dir DIR` | Write eight SI history tables. `--db-dt S` sets a common sampling interval. |
 | `--save-dynain FILE` | Export deformed coordinates and material state for a new stage. Include the file with topology and new loads at time zero. |
@@ -213,6 +232,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M6–M8** add rate-dependent materials, blast loads, shells, beam and cable sections, discrete elements and 3D contact.
 - [x] **M9** adds binary VTU/PVD output, eight CSV databases and two-way `dynain` transfer for solids, beams and shells.
 - [x] **M10 / v1.0.0** adds 12 cross-domain R12 cases, a keyword reference and CPU / CUDA regression checks.
+- [x] **M11 / v1.1.0** adds native LS-DYNA databases, a dynamic stage package, live controls and the Case 09/12 audit.
 
 ---
 

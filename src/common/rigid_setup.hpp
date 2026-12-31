@@ -35,8 +35,9 @@ struct RigidWorkspace {
         for (std::size_t e=0; e<m.beams.size(); ++e) {
             const auto& beam = m.beams[e];
             const auto chord = m.beam_x[beam.b]-m.beam_x[beam.a];
-            const double r = .5*beam.mat.rho*beam.mat.area()*std::sqrt(double(dot(chord,chord)))
-                             *beam_gyration2(beam.mat);
+            const double mass = m.restart_beam_mass.empty() ?
+                double(beam.mat.rho)*beam.mat.area()*std::sqrt(double(dot(chord,chord))) : m.restart_beam_mass[e];
+            const double r = .5*mass*beam_gyration2(beam.mat);
             rotary[beam.a] += r;
             rotary[beam.b] += r;
         }

@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.1.0] - 2026-12-31
+
+### Added
+
+- M11 adds C++17 readers and writers for structural `d3plot` families and LSDA `binout`, eight [ASCII databases](STRUCTURAL.md#m11-native-output-and-dynamic-restart) and a concise `d3hsp`. Plot word size is independent of solver precision. PVD, VTU and CSV can run alongside native output.
+- `--save-restart-deck DIR` packages topology, deformed coordinates, velocities, stress histories and erosion for a new stage. The [impact regression](tests/m11_restart.hpp) measures kinetic energy, both momenta and force continuity during contact. Direct continuation in double-precision LS-DYNA R12 (`lsdyna_mpp_dp_msmpi.exe i=continue_in_lsdyna.k`) reaches `Normal termination` on both the mixed solid/shell/beam/cable/rigid `m11_ref.k` transfer (Stage-1 GPU end KE `149.788 J` → Stage-2 R12 start KE `149.788 J`, `0.00%` difference) and `case12` with CSCM concrete damage and 8 eroded solids (`*DELETE_ELEMENT_SOLID`).
+- Generated SP and DP `d3plot` families (mixed domains and eroding solids) were opened directly in ParaView 6.2.0 (`vtkLSDynaReader`, `RC=0`, automatic eroded-cell hiding) and validated with an independent Python `d3plot` reader.
+- `--ipc-jsonl` streams progress. `--control-file` accepts pause, resume, checkpoint, plot, restart export and graceful stop at completed steps or CUDA batch boundaries.
+- [M11 tests](tests/test_m11_lsdyna_io_restart.cpp) read authentic R12.1-190 fixtures when available. CI exercises the new CLI and links the CUDA test paths.
+
+### Fixed
+
+- The CSCM return map now caps each irreversible damage increment at 0.1 across a physical step, including when the plastic update subdivides that step. The [Case 09 and 12 audit](STRUCTURAL.md#m11-impact-audit) records the original and corrected trajectories. Case 09's discrepancy remains open. In Case 12 the projectile is already clear when the first interior faces appear. The decks, contact parameters and M10 tolerances are unchanged.
+
 ## [1.0.0] - 2026-12-31
 
 ### Added
