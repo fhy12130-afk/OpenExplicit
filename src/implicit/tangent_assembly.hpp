@@ -3,6 +3,7 @@
 #include "geometry_error.hpp"
 #include "mixed_assembly.hpp"
 #include <cmath>
+#include <cstdint>
 #include <map>
 
 namespace fhy {
@@ -115,26 +116,37 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
                      const StructuralState<T>& s,const Vector& dx,double dt,bool nonlinear,bool tangent) {
     const auto& mesh=w.model.solid;
     const int ne=mesh.element_count();
-    struct Patch { double weight=0,ref=0,bulk=0; std::map<int,double> b; };
+    struct Patch { double weight=0,ref=0,bulk=0,current=0; std::map<int,double> b; };
     std::vector<Patch> patches(w.pressure.nodal.size());
     for (std::size_t u=0;u<w.pressure.tet.size();++u) {
         const int e=w.pressure.tet[u];
         if (!s.solid_alive[e]) continue;
-        V x[4]{};
+        V x[4]{},current[4]{};
         for (int i=0;i<4;++i) {
             const int id=mesh.nodes[i*ne+e];
             x[i]=rigid::fp64(w.x[id]);
+            current[i]=x[i]+rigid::fp64(s.solid_u[id]);
             if (nonlinear) x[i]=x[i]+rigid::fp64(s.solid_u[id])-d.get(dx,id)*.5;
         }
         const auto g=solid_detail::tet(x);
-        const Material<double> mat(w.model.material(e));
+        const auto& law=w.model.material(e);
+        const Material<double> mat(law);
+        const double volume=law.history_size() ? solid_detail::tet(current).volume : g.volume;
+        if (!(volume>0)) throw InvalidGeometry();
+        double k=mat.lambda+2*mat.shear/3;
+        if (law.eos_model()!=EosModel::None) {
+            const auto h=s.point(e,law.history_size());
+            const int base=strength_slots(law.material);
+            k=law.extended().eos.branch(mat.rho,h[base+2],h[base+1]).bulk(h[base]);
+        }
         for (int i=0;i<4;++i) {
             auto& p=patches[w.pressure.dof[i*ne+e]];
             p.weight+=g.volume/4;
             p.ref+=w.pressure.reference[u]/4;
-            p.bulk=mat.lambda+2*mat.shear/3;
-            for (int j=0;j<4;++j) for (int k=0;k<3;++k)
-                p.b[d(mesh.nodes[j*ne+e],k)]+=g.volume*.25*axis(g.grad[j],k);
+            p.current+=volume/4;
+            p.bulk+=k*g.volume/4;
+            for (int j=0;j<4;++j) for (int ax=0;ax<3;++ax)
+                p.b[d(mesh.nodes[j*ne+e],ax)]+=g.volume*.25*axis(g.grad[j],ax);
         }
     }
     for (std::size_t i=0;i<patches.size();++i) {
@@ -143,9 +155,9 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
         double tr=0;
         for (auto x:p.b) {
             tr+=x.second*dx[x.first];
-            if (tangent) for (auto y:p.b) a.k.push_back({x.first,y.first,p.bulk*x.second*y.second/p.weight});
+            if (tangent) for (auto y:p.b) a.k.push_back({x.first,y.first,(p.bulk/p.weight)*x.second*y.second/p.weight});
         }
-        w.pressure.nodal[i]={dt>0?tr/(p.weight*dt):0,std::log(p.weight/p.ref),0};
+        w.pressure.nodal[i]={dt>0?tr/(p.weight*dt):0,std::log(p.current/p.ref),0};
     }
 }
 
@@ -170,7 +182,10 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
         }
         int id[24]{};
         Vec<T> x[8]{},mid[8]{},vel[8]{},ref[8]{},scratch[8]{};
-        Material<T> mat(m.material(e));
+        const auto& law=m.material(e);
+        Material<T> mat(law);
+        SolidHistory<T> ext{};
+        if (law.history_size()) ext={&law.extended(),s.history_view().point(e,law.history_size()),0.};
         mat.q1=mat.q2=0;
         const int first=mesh.nodes[e];
         for (int i=0;i<n;++i) {
@@ -194,8 +209,17 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
             if (!(g.volume>0)) throw InvalidGeometry();
             // The midpoint spatial gradient gives the Hughes-Winget
             // incremental strain. Trial histories always start at n.
+            if (ext.law) {
+                // The stress rate uses midpoint gradients, but a total
+                // volume law must see the end of the candidate increment.
+                Vec<T> current[8]{};
+                for (int i=1;i<n;++i)
+                    current[i]=ref[i]+(s.solid_u[mesh.nodes[i*ne+e]]-s.solid_u[first]);
+                ext.volume_ratio=smooth ? std::exp(pr.y) : double(solid_geometry(kind,current).volume)/cell.kc.V0;
+                if (!(ext.volume_ratio>0)) throw InvalidGeometry();
+            }
             const double cp=advance_solid(kind,mid,vel,g,mat,dt,cell,scratch,nip?ip:nullptr,
-                                         pr.x,pr.y,ref,s.step.time);
+                                         pr.x,pr.y,ref,s.step.time,ext);
             if (mat.check_failure() && (cell.failed || (!nip &&
                 erosion_detail::fails(mat,cell,s.step.time,x,solid_geometry(kind,ref),n)))) {
                 erosion_detail::remove(cell); s.solid_alive[e]=0; continue;
@@ -232,6 +256,16 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
             }
             if (!tangent) continue;
             double c[6][6]{};
+            // Positive elastic predictor for pressure-dependent,
+            // non-associated and thermally softening laws. Never assemble
+            // the unsymmetric plastic flow operator into the SPD solver.
+            if (law.eos_model()!=EosModel::None) {
+                const auto h=ext.h.ip(p);
+                const int i=strength_slots(mat.model);
+                const auto branch=law.extended().eos.branch(mat.rho,h[i+2],h[i+1]);
+                const double k=branch.bulk(h[i]);
+                mat.lambda=T(std::max(k,1.e-12*double(mat.shear))-2.*mat.shear/3.);
+            }
             material_tangent(c,mat,ip[p],double(ip[p].epsp-previous[p].epsp),
                              mat.dynamic.rate_sensitive()?effective_rate(l[0],l[1],l[2]):0,modal);
             if (smooth) for (int i=0;i<3;++i) for (int j=0;j<3;++j)

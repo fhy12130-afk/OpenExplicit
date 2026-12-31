@@ -119,6 +119,8 @@ struct StructuralModel {
     std::map<int,Vec<double>> restart_contact_reference;
     std::vector<T> initial_discrete_plastic;
     // Empty tables use cfg for all elements. Otherwise IDs index the table.
+    std::map<int,SectionLaw> beam_jc, shell_jc;
+    std::map<int,std::vector<T>> initial_solid_ext, initial_beam_ext, initial_shell_ext;
     std::vector<SolverConfig> solid_materials;
     std::vector<int> solid_material_id, solid_ids;
     TimeCurve load_body_x, load_body_z;
@@ -156,7 +158,7 @@ struct StructuralModel {
 };
 
 template<class T>
-struct StructuralState {
+struct StructuralState : HistoryPool<T> {
     std::uint64_t setup_hash = 0;
     Step step{};
     UnifiedState unified{};
@@ -180,6 +182,23 @@ struct StructuralState {
     std::vector<RigidBodyState> rigid_bodies;
     std::vector<Vec<double>> rigid_centers; // rebuilt on restart, includes attached nodal masses
 };
+
+// For a fracturing metal the scalar history channel carries the most
+// damaged point (including a deleted point). Otherwise it carries epsp.
+template<class T>
+T jc_peak(const StructuralState<T>& s,int e,int n) {
+    T peak=0;
+    for (int k=0;k<n;++k) peak=std::max(peak,s.ext_value(e,k,1));
+    return peak;
+}
+
+template<class T>
+T solid_scalar(const StructuralModel<T>& m,const StructuralState<T>& s,int e) {
+    const auto& law=m.material(e);
+    if (law.material==MaterialModel::JohnsonCook && law.extended().jc.deletable())
+        return jc_peak(s,e,std::max(1,solid_extra_ips(m.solid.form(e))));
+    return s.solid_state[e].epsp;
+}
 
 struct PointMotion { Vec<double> u, v; };
 

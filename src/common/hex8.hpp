@@ -1,6 +1,7 @@
 #pragma once
 
-#include "j2.hpp"
+#include "material_dispatch.hpp"
+#include <cstdint>
 #include <cmath>
 
 namespace fhy {
@@ -85,7 +86,7 @@ FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double
     const double a = .5*(double(x.y)-y.x), b = .5*(double(y.z)-z.y), c = .5*(double(z.x)-x.z);
     const double xy = double(x.y)+y.x, yz = double(y.z)+z.y, zx = double(z.x)+x.z;
     const double spin2 = a*a+b*b+c*c;
-    double dev[6];
+    double dev[6]{};
     for (int i = 0; i < 6; ++i) dev[i] = s.stress[i];
     if (spin2 > 0) {
         rigid_spin<double>(dev,nullptr,dt,a,b,c,spin2);
@@ -112,10 +113,10 @@ FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double
 // Point constitutive update shared by the reduced and mixed formulations.
 // volume drives the EOS and characteristic damage length; weight is det(J)
 // times the quadrature weight used for the work integral.
-template<bool Plastic, bool Concrete, bool ExactSpin, class T>
+template<bool Plastic, bool Concrete, bool ExactSpin, class T, bool Extended=true>
 FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                                     T volume, T length, T weight, const Material<T>& m,
-                                    double dt, State<T>& s, T& q) {
+                                    double dt, State<T>& s, T& q, SolidHistory<T> ext={}) {
     const T tr = lx.x + ly.y + lz.z;
     const T xy = lx.y + ly.x, yz = ly.z + lz.y, zx = lz.x + lx.z;
     const T xx0 = s.stress[0], yy0 = s.stress[1], zz0 = s.stress[2];
@@ -129,7 +130,7 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
                 ? m.dynamic.dif(m.points,effective_rate(lx,ly,lz),tr>0) : 1.;
             speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz,dif);
         }
-    } else {
+    } else if (m.model<MaterialModel::JohnsonCook) {
         const T h = T(dt), G = m.shear;
         const T a = (lx.y - ly.x) * T(0.5);
         const T b = (ly.z - lz.y) * T(0.5);
@@ -157,6 +158,12 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
             }
         }
     }
+    if constexpr (Extended) {
+        if (ext.law) {
+            const T old[]={xx0,yy0,zz0,xy0,yz0,zx0};
+            speed=dispatch_detail::advance(m,s,ext,old,lx,ly,lz,dt);
+        }
+    }
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
 
@@ -175,10 +182,10 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
 
 // x is always relative to corner zero. The output is the resisting force
 // on the left of M*a + f = f_external. Both paths use the same local law.
-template<bool Plastic, bool Concrete = false, class T>
+template<bool Plastic, bool Concrete = false, class T, bool Extended=true>
 FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
-                                    double dt, State<T>& s, Vec<T>* force) {
+                                    double dt, State<T>& s, Vec<T>* force, SolidHistory<T> ext={}) {
     Vec<T> lx{}, ly{}, lz{};
     T grad2 = 0;
     for (int i = 0; i < 8; ++i) {
@@ -198,8 +205,8 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
         if (m.cscm) previous-=T(fmax(s.cscm.dt,s.cscm.dc));
     }
     T q;
-    const double speed = advance_point<Plastic,Concrete,false>(
-        lx,ly,lz,g.volume,g.length,g.volume,m,dt,s,q);
+    const double speed = advance_point<Plastic,Concrete,false,T,Extended>(
+        lx,ly,lz,g.volume,g.length,g.volume,m,dt,s,q,ext);
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
     const Vec<T> sx{xx1-q, xy1, zx1}, sy{xy1, yy1-q, yz1}, sz{zx1, yz1, zz1-q};
@@ -228,7 +235,7 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
         Vec<T> projection{};
         for (int i = 0; i < 8; ++i)
             projection = projection + x[i] * mode_sign<T>(mode, i);
-        T gamma[8];
+        T gamma[8]{};
         Vec<T> rate{};
         for (int i = 0; i < 8; ++i) {
             gamma[i] = (mode_sign<T>(mode, i) - dot(projection, g.grad[i])) * T(0.125);

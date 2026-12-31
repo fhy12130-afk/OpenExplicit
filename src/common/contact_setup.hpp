@@ -95,6 +95,7 @@ struct Workspace {
         auto bulk=[](double e,double nu) { return e/(3*(1-2*nu)); };
         auto solid_bulk=[&](int e) {
             const auto& mat=m.material(e);
+            if (mat.eos_model()!=EosModel::None) return mat.extended().eos.bulk(mat.rho);
             if (mat.material==MaterialModel::KCConcrete) return mat.kc.eos_Ku[0];
             if (mat.material==MaterialModel::CSCM) return mat.cscm.K;
             return bulk(mat.young,mat.poisson);

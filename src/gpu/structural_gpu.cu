@@ -51,10 +51,10 @@ void read(U* dst, const U* src, std::size_t n=1) {
 template<class U>
 void read(std::vector<U>& dst, const U* src) { read(dst.data(),src,dst.size()); }
 
-template<Phase P, class T>
+template<Phase P, bool Extended, class T>
 __global__ void execute(const View<T>* v, int count, bool reset) {
     const int i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<count) v->template run<P>(i,reset);
+    if (i<count) v->template run<P,Extended>(i,reset);
 }
 
 // Two passes for the current geometry / EOS wave speed minimum. The clock
@@ -88,9 +88,9 @@ struct Gpu {
     const View<T>& v;
     const View<T>* device_view;
     double* partial;
-    template<Phase P>
+    template<Phase P,bool Extended=false>
     void launch(int count, bool reset=false) {
-        if (count>0) execute<P><<<blocks(count),threads>>>(device_view,count,reset);
+        if (count>0) execute<P,Extended><<<blocks(count),threads>>>(device_view,count,reset);
     }
     void minimum(int n) {
         const int count = blocks(n);
@@ -116,6 +116,7 @@ void download_state(StructuralResult<T>& r, const View<T>& v, unsigned selected=
     }
     if (fields&(S::plot|S::nodout|S::rbdout|energy)) read(s.rigid_bodies,v.rigid.state);
     if (fields&(S::plot|S::elout|energy)) {
+        read(s.ext_history,v.history.data);
         read(s.solid_state,v.hex); read(s.shell_state,v.shell_state);
         read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive); read(s.shell_alive,v.shell_alive);
     }

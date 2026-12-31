@@ -5,6 +5,7 @@
 #include "thread_pool.hpp"
 #include "common/fields.hpp"
 #include <chrono>
+#include <cstdint>
 #include <numeric>
 
 namespace fhy {
@@ -17,6 +18,8 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
+    if (cfg.history_size())
+        throw std::invalid_argument("M13 material history requires the structural solver");
     m.require_one_point_hex();
     Material<T> mat(cfg);
     std::vector<TimePoint> curves;

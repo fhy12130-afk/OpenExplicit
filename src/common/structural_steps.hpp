@@ -87,9 +87,28 @@ enum class Phase {
     Prepare3D, Clear3D, Build3D, Detect3D, Order3D, Apply3D, Rigid3D, Subtotal3D, Sum3D
 };
 
+// Only time integration controls belong in the device clock. Dropping
+// unused bar controls pays for the optional history pointers in this view.
+struct ClockInputs {
+    double dt, tend, steps, damping, tssfac;
+    int sample_every;
+    bool phase_boundary;
+    ClockInputs()=default;
+    explicit ClockInputs(const SolverInputs& c):dt(c.dt),tend(c.tend),steps(c.steps),
+        damping(c.damping),tssfac(c.tssfac),sample_every(c.sample_every),phase_boundary(c.phase_boundary) {}
+};
+
 template<class T>
 struct View {
-    SolverInputs cfg;
+    ClockInputs cfg;
+    HistoryView<T> history;
+    const StrengthEos* extensions;
+    const SectionLaw* section_laws;
+    const int* section_ids;
+    FHY_HD jc_detail::Section<T> section(int i) const {
+        if (!section_ids || section_ids[i]<0) return {};
+        return {section_laws+section_ids[i],history.point(es+i,5),clock->step.time};
+    }
     const Material<T>* materials;
     const int* material_id;
     const SolidForm* forms;
@@ -315,8 +334,15 @@ struct View {
         return forms ? forms[e] : SolidForm::Hex8_1Pt;
     }
 
+    template<bool Extended>
     FHY_HD void evaluate_solid(int e) const {
-        const auto& mat=materials[material_id ? material_id[e] : 0];
+        const int id=material_id ? material_id[e] : 0;
+        const auto& mat=materials[id];
+        SolidHistory<T> ext{};
+        if constexpr (Extended) {
+            const int width=extensions[id].slots(mat.model);
+            if (width) ext={extensions+id,history.point(e,width),0.};
+        }
         const auto kind=form(e);
         const int count=solid_corners(kind);
         Vec<T> x[8]{}, v[8]{}, f[8]{};
@@ -346,9 +372,9 @@ struct View {
                 if (g.length > 0) {
                     const Vec<double> projected = kind==SolidForm::Tet4_NodalPressure ?
                         pressure.average(e,es) : Vec<double>{};
-                    const double speed = advance_solid(kind,x,v,g,mat,clock->step.dt,h,f,
+                    const double speed = advance_solid<T,Extended>(kind,x,v,g,mat,clock->step.dt,h,f,
                         ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y,
-                        check ? ref : nullptr,clock->step.time);
+                        check ? ref : nullptr,clock->step.time,ext);
                     if (check && (h.failed || (!solid_extra_ips(kind) &&
                         erosion_detail::fails(mat,h,clock->step.time,x,solid_geometry(kind,ref),count)))) {
                         erosion_detail::remove(h);
@@ -368,12 +394,15 @@ struct View {
         }
     }
 
+    template<bool Extended>
     FHY_HD void evaluate_beam(int e) const {
         const auto& b = elements[e];
         const auto chord = (beam.x[b.b]-beam.x[b.a]) + (beam.u[b.b]-beam.u[b.a]);
         BeamForces<T> f{};
+        jc_detail::Section<T> jc{};
+        if constexpr (Extended) jc=section(e);
         const double dt = advance_beam(b,chord,omega[b.a],omega[b.b],clock->step.dt,
-                                       bar[e],bar_alive[e],f,curves,clock->step.time);
+                                       bar[e],bar_alive[e],f,curves,clock->step.time,jc);
         stable[es+e] = scaled(dt,beam_scale[e]);
         if (dynamics.lines) {
             const auto& old=end_force[e];
@@ -406,6 +435,7 @@ struct View {
         }
     }
 
+    template<bool Extended>
     FHY_HD void evaluate_shell(int e) const {
         const auto& h=shells[e];
         const int first=h.node[0];
@@ -416,9 +446,11 @@ struct View {
             v[a]=beam.v[i]; w[a]=omega[i];
         }
         ShellForces<T> f{};
+        jc_detail::Section<T> jc{};
+        if constexpr (Extended) jc=section(eb+e);
         const bool live=shell_alive[e]!=0;
         const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves,
-                                      dynamics.hg ? dynamics.hg+e : nullptr);
+                                      dynamics.hg ? dynamics.hg+e : nullptr,jc);
         if (dynamics.shells) for (int a=0; a<h.count; ++a) {
             const auto& old=shell_force[e];
             dynamics.shells[e]+=.5*clock->step.dt*(dot(f.force[a]+old.force[a],v[a]-v[0])+
@@ -558,7 +590,7 @@ struct View {
         sections[std::size_t(slot)*nplanes+i] = sum;
     }
 
-    template<Phase P>
+    template<Phase P,bool Extended=false>
     FHY_HD void run(int i, bool reset=false) const {
         if constexpr (P==Phase::Plan) {
             plan(reset);
@@ -629,11 +661,11 @@ struct View {
                 (is_bar ? beam : solid).force[n] = {};
                 if (is_bar) moment[n] = {};
             } else if constexpr (P==Phase::Solids) {
-                evaluate_solid(i);
+                evaluate_solid<Extended>(i);
             } else if constexpr (P==Phase::Beams) {
-                evaluate_beam(i);
+                evaluate_beam<Extended>(i);
             } else if constexpr (P==Phase::Shells) {
-                evaluate_shell(i);
+                evaluate_shell<Extended>(i);
             } else if constexpr (P==Phase::Discrete) {
                 evaluate_discrete(i);
             } else if constexpr (P==Phase::Join || P==Phase::JoinMass) {
@@ -745,10 +777,21 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
         b.template launch<Phase::FinishPressure>(v.pressure.ndof);
     }
     if (v.atomic) b.template launch<Phase::ClearAssembly>(nn);
-    if (v.es) b.template launch<Phase::Solids>(v.es);
-    if (v.eb) b.template launch<Phase::Beams>(v.eb);
+    // Select once on the host. Legacy kernels never load the extension
+    // pointers, offsets or history columns from the device view.
+    if (v.es) {
+        if (v.extensions) b.template launch<Phase::Solids,true>(v.es);
+        else b.template launch<Phase::Solids>(v.es);
+    }
+    if (v.eb) {
+        if (v.section_ids) b.template launch<Phase::Beams,true>(v.eb);
+        else b.template launch<Phase::Beams>(v.eb);
+    }
     if (v.nd) b.template launch<Phase::Discrete>(v.nd);
-    if (v.nh) b.template launch<Phase::Shells>(v.nh);
+    if (v.nh) {
+        if (v.section_ids) b.template launch<Phase::Shells,true>(v.nh);
+        else b.template launch<Phase::Shells>(v.nh);
+    }
     if (v.wave_count()) b.minimum(v.wave_count());
     b.template launch<Phase::Assemble>(nn);
     if (v.shared_count) b.template launch<Phase::Join>(v.shared_count);

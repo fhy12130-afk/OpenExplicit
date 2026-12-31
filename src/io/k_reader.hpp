@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <map>
 #include <set>
@@ -162,8 +163,9 @@ struct BeamRule {
     Card header, dims{};
     std::vector<Card> fibers;
 };
-struct Part { int section, mid, hg; DeckLocation source{}; };
-enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S03, S04, S05, S06, S07, S08 };
+struct Part { int section, mid, eosid, hg; DeckLocation source{}; };
+enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S03, S04, S05, S06, S07, S08,
+                  JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap };
 struct Mat { Kind kind; Card a, b, c, d{}; };
 struct BoundaryCard { bool set, motion, rigid; Card data; };
 inline void concrete(KCParams& k, const Mat& mat) {
@@ -186,16 +188,17 @@ inline void concrete(KCParams& k, const Mat& mat) {
 
 template<class T>
 BeamMaterial<T> beam_material(const Mat& mat, const SolverConfig& law) {
-    if (mat.kind!=Kind::Elastic && mat.kind!=Kind::Plastic && mat.kind!=Kind::Piecewise)
-        throw std::runtime_error("Expected MAT_001, MAT_003 or MAT_024 for beam or shell");
+    const bool jc=mat.kind==Kind::JohnsonCook;
+    if (mat.kind!=Kind::Elastic && mat.kind!=Kind::Plastic && mat.kind!=Kind::Piecewise && !jc)
+        throw std::runtime_error("Expected MAT_001, MAT_003, MAT_015 or MAT_024 for beam or shell");
     const auto& a = mat.a;
     const bool plastic = mat.kind!=Kind::Elastic;
     BeamMaterial<T> b;
-    b.rho = T(a[1]); b.E = T(a[2]); b.nu = T(a[3]);
+    b.rho = T(a[1]); b.E = T(jc ? law.young : a[2]); b.nu = T(jc ? law.poisson : a[3]);
     b.sigy = plastic ? T(law.sigy) : T(1e30);
     b.etan = plastic ? T(law.etan) : T(0);
     b.beta = plastic ? T(law.beta) : T(0);
-    b.fs_fail = plastic && law.fs_fail>0 ? T(law.fs_fail) : T(1e30);
+    b.fs_fail = jc ? T(0) : plastic && law.fs_fail>0 ? T(law.fs_fail) : T(1e30);
     b.validate();
     return b;
 }
@@ -219,6 +222,9 @@ class Reader {
     std::unordered_set<int> shell_eids, discrete_eids, mass_eids;
     Table<Part> parts;
     Table<Mat> materials;
+    Table<EosConfig> equations;
+    Table<JohnsonCookConfig> johnson;
+    Table<GeotechConfig> soils;
     Table<Section> beam_sections, shell_sections, discrete_sections;
     Table<BeamRule> rules;
     Table<Card> hourglass;
@@ -252,13 +258,16 @@ class Reader {
     std::vector<Card> rigid_loads, rigid_merges, extra_nodes, extra_sets, section_planes;
     std::vector<std::pair<Card,Card>> cnrbs;
     std::vector<DeckLocation> contact_sources;
-    struct SolidHistory { int eid; bool alive; State<T> state; DeckLocation source; };
+    struct SolidHistory { int eid; bool alive; unsigned char nh; State<T> state; DeckLocation source; };
     struct BeamHistory { int npts; bool axial; std::vector<double> data; DeckLocation source; };
     struct ShellHistory { int nip; double z[9]{}; ShellState<T> state{}; DeckLocation source; };
     std::vector<SolidHistory> early_stress;
     Table<std::vector<State<T>>> solid_points;
     Table<BeamHistory> beam_stress;
     Table<ShellHistory> shell_stress;
+    // Only cards with an extended payload allocate data here. Keys remain
+    // external until deleted parts and the final material ordering are known.
+    Table<std::vector<T>> solid_ext, beam_ext, shell_ext;
     struct DiscreteHistory { T extension, plastic, force; bool has_force; };
     Table<DiscreteHistory> discrete_history;
     std::set<std::size_t> springback_files, deletion_set_files;
@@ -266,7 +275,7 @@ class Reader {
     Table<std::pair<T,double>> inertia[3]; // solid, beam, shell by external EID
     std::set<int> eroded_solids, eroded_beams, eroded_shells, deleted_shells;
     std::string aux_kind;
-    double aux[16]{};
+    double aux[17]{};
     int aux_count=0;
 
     template<class V>
@@ -330,7 +339,7 @@ class Reader {
                     const auto kind=text.substr(0,space);
                     if (space!=Text::npos && (kind=="offset" || kind=="solid" || kind=="shell" || kind=="discrete")) {
                         aux_kind=kind;
-                        aux_count=fields(text.substr(space+1),aux,16,0);
+                        aux_count=fields(text.substr(space+1),aux,17,0);
                         for (int j=0; j<aux_count; ++j)
                             if (!std::isfinite(T(aux[j]))) throw std::runtime_error("Invalid dynain extra history");
                         if (kind=="discrete") {
@@ -533,22 +542,30 @@ class Reader {
             model.initial_solid_data.resize(solids.size());
         }
         if (alive[e]!=2) throw std::runtime_error("Duplicate solid stress EID");
-        alive[e]=h.alive ? 1 : 0;
+        // Keep NHISV in the temporary import flag until material binding.
+        // 2 continues to mean unseen. No auxiliary bitmap on legacy decks.
+        alive[e]=static_cast<unsigned char>((h.nh<<2) | (h.alive ? 1 : 0));
         model.initial_solid_data[e]=h.state;
     }
 
-    State<T> read_solid_ip(int nh,int large,bool live) {
+    State<T> read_solid_ip(int nh,int large,bool live,T* extra,int width) {
         next();
         State<T> s{};
         if (aux_kind=="solid") {
-            if ((aux_count!=4 && aux_count!=16) || (aux[2]!=0 && aux[2]!=1))
+            const bool reference=aux_count==5 || aux_count==17;
+            if ((!reference && aux_count!=4 && aux_count!=16) || (aux[2]!=0 && aux[2]!=1))
                 throw std::runtime_error("Invalid solid mode history");
             s.ie=aux[0]; s.hg=aux[1]; s.failed=aux[2]; s.kc.visc_p=T(aux[3]);
-            if (aux_count==16) for (int i=0; i<4; ++i)
+            if (aux_count>=16) for (int i=0; i<4; ++i)
                 s.Q[i]={T(aux[4+3*i]),T(aux[5+3*i]),T(aux[6+3*i])};
+            if (reference) {
+                s.kc.V0=T(aux[aux_count-1]);
+                if (!(s.kc.V0>0)) throw std::runtime_error("Invalid solid volume history");
+            }
         }
-        double v[35]{};
-        stress_payload(v,7+nh,large);
+        double v[38]{};
+        stress_payload(v,7+nh+width,large);
+        for (int j=0; j<width; ++j) extra[j]=T(v[7+nh+j]);
         if (live) for (int j=0; j<6; ++j) s.stress[j]=T(v[j]);
         if (v[6]<0) throw std::runtime_error("Negative effective plastic strain");
         if (nh==8) {
@@ -581,21 +598,35 @@ class Reader {
             int a[8]{};
             stress_header(a,2);
             const int count=a[1],nh=a[2];
-            if ((count!=1 && count!=2 && count!=8) || (nh!=0 && nh!=1 && nh!=5 && nh!=8 && nh!=28) ||
-                (a[3]!=0 && a[3]!=1) || (a[4]!=0 && a[4]!=1) || (nh==8 && a[4]!=1) ||
+            if ((count!=1 && count!=2 && count!=8) ||
+                (nh!=0 && nh!=1 && nh!=2 && nh!=3 && nh!=5 && nh!=6 && nh!=8 &&
+                 nh!=11 && nh!=28 && nh!=31) ||
+                (a[3]!=0 && a[3]!=1) || (a[4]!=0 && a[4]!=1) || (nh==11 && a[4]!=1) ||
                 a[5] || a[6] || a[7])
                 throw std::runtime_error("Unsupported initial solid stress layout");
-            SolidHistory h{a[0],!eroded,{},where};
+            SolidHistory h{a[0],!eroded,static_cast<unsigned char>(nh),{},where};
             if (eroded && eroded!=h.eid) throw std::runtime_error("Erosion marker EID mismatch");
             eroded=0;
-            if (count==1) h.state=read_solid_ip(nh,a[3],h.alive);
+            // Five entries may be either the independent J2 backstress
+            // components or M13 history. Resolve them after the MID lookup.
+            const int base=nh==11 || (nh==8 && a[4]) ? 8 : nh>=28 ? 28 :
+                           nh==5 || nh==8 ? 5 : nh<=1 ? nh : 0;
+            const int width=nh-base;
+            T* extra=nullptr;
+            if (width) {
+                auto& raw=solid_ext[h.eid];
+                raw.resize(count*width);
+                extra=raw.data();
+            }
+            if (count==1) h.state=read_solid_ip(base,a[3],h.alive,extra,width);
             else {
                 auto& points=solid_points[h.eid];
                 if (!points.empty()) throw std::runtime_error("Duplicate solid stress EID");
                 points.resize(count);
                 for (int p=0; p<count; ++p) {
-                    auto& ip=points[dynain_detail::ip_index(p,count)];
-                    ip=read_solid_ip(nh,a[3],h.alive);
+                    const int j=dynain_detail::ip_index(p,count);
+                    auto& ip=points[j];
+                    ip=read_solid_ip(base,a[3],h.alive,extra ? extra+j*width : nullptr,width);
                     solid_detail::accumulate(h.state,ip,T(1)/T(count));
                 }
                 h.state.kc.V0=points.front().kc.V0;
@@ -613,9 +644,9 @@ class Reader {
             int a[8]{};
             stress_header(a,7);
             const bool axial=(a[1]==0 || a[1]==1) && (a[2]==0 || a[2]==1) && a[3]==1 &&
-                             (a[5]==0 || a[5]==2) && (a[6]==0 || a[6]==12);
+                             (a[5]==0 || a[5]==2 || a[5]==7) && (a[6]==0 || a[6]==12);
             const bool fibers=a[1]==2 && a[2]>=1 && a[2]<=32 && a[3]==0 &&
-                              (a[5]==0 || a[5]==5) && a[6]==12;
+                              (a[5]==0 || a[5]==5 || a[5]==10) && a[6]==12;
             if ((!axial && !fibers) || a[4]!=1 || a[7])
                 throw std::runtime_error("Unsupported beam stress layout");
             const auto inserted=beam_stress.try_emplace(a[0]);
@@ -628,14 +659,17 @@ class Reader {
             if (axial) {
                 std::vector<double> raw(7+a[5]+a[6]);
                 stress_payload(raw.data(),int(raw.size()),1);
-                h.data.assign(raw.begin(),raw.begin()+7+a[5]);
+                h.data.assign(raw.begin(),raw.begin()+7+std::min(a[5],2));
+                if (a[5]==7) for (int j=9; j<14; ++j) beam_ext[a[0]].push_back(T(raw[j]));
             } else {
                 const int stride=7+a[5];
                 std::vector<double> raw(stride*a[2]+12);
                 stress_payload(raw.data(),int(raw.size()),1);
                 h.data.assign(12*a[2]+12,0.0);
-                for (int k=0; k<a[2]; ++k)
-                    std::copy_n(raw.data()+k*stride,stride,h.data.data()+12*k);
+                for (int k=0; k<a[2]; ++k) {
+                    std::copy_n(raw.data()+k*stride,std::min(stride,12),h.data.data()+12*k);
+                    for (int j=12; j<stride; ++j) beam_ext[a[0]].push_back(T(raw[k*stride+j]));
+                }
                 std::copy_n(raw.data()+stride*a[2],12,h.data.data()+12*a[2]);
             }
             next();
@@ -648,7 +682,7 @@ class Reader {
             const int fields_read=stress_header(a,3);
             // Accept the shorthand without NTENSR as well as R12 Card 1.
             const int large=fields_read==5 ? a[4] : a[5];
-            if (a[1]!=1 || a[2]<1 || a[2]>9 || (a[3]!=0 && a[3]!=5) ||
+            if (a[1]!=1 || a[2]<1 || a[2]>9 || (a[3]!=0 && a[3]!=5 && a[3]!=10) ||
                 (fields_read>5 && a[4]) || (large!=0 && large!=1) || a[6] || a[7])
                 throw std::runtime_error("Unsupported shell stress layout");
             const auto inserted=shell_stress.try_emplace(a[0]);
@@ -664,12 +698,14 @@ class Reader {
                 for (int j=0; j<4; ++j) s.drill[j]=T(aux[6+j]);
             }
             double raw_z[9]{};
+            T ext[9][5]{};
             ShellState<T> raw_s{};
             int order[9]{};
             for (int k=0; k<h.nip; ++k) {
                 next();
-                double v[13]{};
+                double v[18]{};
                 stress_payload(v,8+a[3],large);
+                if (a[3]==10) for (int j=0; j<5; ++j) ext[k][j]=T(v[13+j]);
                 if (std::abs(v[0])>1 || v[7]<0)
                     throw std::runtime_error("Invalid shell layer or plastic strain");
                 raw_z[k]=v[0];
@@ -688,6 +724,7 @@ class Reader {
                     throw std::runtime_error("Invalid shell layer or plastic strain");
                 h.z[k]=raw_z[order[k]];
                 s.ip[k]=raw_s.ip[order[k]];
+                if (a[3]==10) for (T value : ext[order[k]]) shell_ext[a[0]].push_back(value);
             }
             next();
         }
@@ -756,6 +793,148 @@ class Reader {
         }
         if ((piece || kind==Kind::Plastic) && b[piece ? 4 : 3]!=0)
             throw std::runtime_error("Only VP=0 is supported");
+    }
+
+    // The ten-point tables use 10F8 rather than the usual 8F10. Also
+    // accept compact free-field rows and writers that split each row.
+    int compaction_rows(std::initializer_list<double*> columns, GeotechConfig* soil=nullptr) {
+        struct Row { double v[11]{}; int n{}; };
+        std::vector<Row> rows;
+        for (; data(); next()) {
+            if (rows.size()>=2*columns.size()+(soil ? 1u : 0u))
+                throw std::runtime_error("Unexpected compaction table row");
+            auto& row=rows.emplace_back();
+            const auto s=rtrim(line);
+            row.n=fields(s,row.v,11,s.size()%8==0 && s.size()<=80 ? 8 : 10);
+            if (row.n>10) throw std::runtime_error("Compaction row exceeds ten entries");
+        }
+        std::size_t first=0;
+        if (soil && rows.size()%2) {
+            const auto& flags=rows.front();
+            soil->vcr=flags.v[0]; soil->ref=flags.v[1]; soil->lcur=integer(flags.v[2]);
+            first=1;
+            if (soil->lcur && rows.size()==1) return 0;
+        }
+        const auto n=rows.size()-first;
+        if (n!=columns.size() && n!=2*columns.size())
+            throw std::runtime_error("Incomplete compaction table");
+        int count=0;
+        for (auto col : columns) {
+            const auto& a=rows[first++];
+            std::copy_n(a.v,a.n,col);
+            int size=a.n;
+            if (n==2*columns.size()) {
+                const auto& b=rows[first++];
+                size+=b.n;
+                if (size>10) throw std::runtime_error("Compaction table exceeds ten points");
+                std::copy_n(b.v,b.n,col+a.n);
+            }
+            if (count && count!=size) throw std::runtime_error("Inconsistent compaction table lengths");
+            count=size;
+        }
+        // Preserve the uncompressed end point of a reverse-ordered table.
+        // Omitted entries after that point are often explicit zeros.
+        const auto* strain=*columns.begin();
+        while (count>2 && (!strain[0] || !strain[count-2] || std::abs(strain[0])<std::abs(strain[count-2])) &&
+               std::all_of(columns.begin(),columns.end(),[&](const double* a) { return a[count-1]==0.; }))
+            --count;
+        return count;
+    }
+
+    void read_eos(EosModel type) {
+        const auto a=card(8,2);
+        const int id=integer(a[0]);
+        EosConfig e{};
+        e.model=type;
+        if (type==EosModel::LinearPolynomial) {
+            std::copy_n(a.values.begin()+1,7,e.c);
+            const auto b=data() ? card(2) : Card{};
+            e.e0=b[0]; e.v0=scale(b[1]);
+        } else if (type==EosModel::Gruneisen) {
+            e.sound=a[1]; e.s1=a[2]; e.s2=a[3]; e.s3=a[4];
+            e.gamma=a[5]; e.a=a[6]; e.e0=a[7];
+            e.v0=data() ? scale(card(1)[0]) : 1.;
+        } else {
+            e.gamma=a[1]; e.e0=a[2]; e.v0=scale(a[3]);
+            e.count=compaction_rows({e.ev,e.p,e.t,e.k});
+            if (e.count>1 && e.ev[0]<e.ev[e.count-1])
+                for (double* v : {e.ev,e.p,e.t,e.k}) std::reverse(v,v+e.count);
+        }
+        const auto after=where;
+        where=a.source;
+        if (data()) throw std::runtime_error("Unexpected EOS data");
+        e.validate();
+        if (id<=0 || !equations.emplace(id,e).second)
+            throw std::runtime_error("Invalid or duplicate EOSID");
+        where=after;
+    }
+
+    // A blank column and an explicit zero have different meanings for
+    // the optional friction-law fields (zero friction is a valid input).
+    static bool blank_column(Text row,std::size_t index) {
+        if (row.find(',')==Text::npos)
+            return row.size()>10*index && trim(row.substr(10*index,10)).empty();
+        for (std::size_t i=0; i<index; ++i) {
+            const auto pos=row.find(',');
+            if (pos==Text::npos) return true;
+            row.remove_prefix(pos+1);
+        }
+        return trim(row.substr(0,row.find(','))).empty();
+    }
+
+    void read_strength(Kind kind) {
+        const bool reserved=blank_column(line,4);
+        const auto a=card(8,3);
+        const int mid=integer(a[0]);
+        if (mid<=0 || !materials.emplace(mid,Mat{kind,a,{},{}}).second)
+            throw std::runtime_error("Invalid or duplicate material ID");
+        if (!(a[1]>0)) throw std::runtime_error("Material requires positive density");
+        if (kind==Kind::JohnsonCook) {
+            const auto b=card(), c=data() ? card() : Card{}, d=data() ? card() : Card{};
+            const auto after=where;
+            where=a.source;
+            if (a[2]<0 || a[3]<0 || !(a[2]>0 || a[3]>0) ||
+                (a[3]>0 && !(a[4]>-1 && a[4]<.5)))
+                throw std::runtime_error("MAT_015 requires G with EOS or E and PR");
+            if (a[6]!=0 || a[7]!=0 || d[1]!=0)
+                throw std::runtime_error("MAT_015 supports the standard logarithmic rate law only");
+            auto& j=johnson[mid];
+            j.a=b[0]; j.b=b[1]; j.n=b[2]; j.c=b[3]; j.m=b[4];
+            if (b[5] || j.m) j.tm=b[5];
+            if (b[6]) j.tr=b[6];
+            j.epso=scale(b[7]);
+            j.cp=c[0]; j.pc=c[1]; j.spall=c[2];
+            j.d1=c[4]; j.d2=c[5]; j.d3=c[6]; j.d4=c[7]; j.d5=d[0];
+            if (d[3]) j.efmin=d[3];
+            j.validate();
+            where=after;
+        } else {
+            if (!(a[2]>0)) throw std::runtime_error("Soil model requires positive elastic modulus");
+            auto& g=soils[mid];
+            if (kind==Kind::SoilFoam) {
+                g.kun=a[3]; g.a0=a[4]; g.a1=a[5]; g.a2=a[6]; g.pc=a[7];
+                g.count=compaction_rows({g.eps,g.p},&g);
+            } else if (kind==Kind::GeologicCap) {
+                if (!(a[3]>0)) throw std::runtime_error("MAT_025 requires positive shear modulus");
+                g.alpha=a[4]; g.theta=a[5]; g.gamma=a[6]; g.beta=a[7];
+                const auto b=card(8,4);
+                g.r=b[0]; g.d=b[1]; g.w=b[2]; g.x0=b[3]; g.c=b[4]; g.nplot=integer(b[5]);
+                if (data()) g.toff=card(1)[0];
+            } else {
+                if (!(a[3]>-1 && a[3]<.5) || a.count<6)
+                    throw std::runtime_error("Expected G, PR, PHI, CVAL and PSI");
+                // Free-field decks can omit the unused fifth column.
+                const int start=a.count<8 && !reserved ? 4 : 5;
+                g.phi=a[start]; g.cval=a[start+1]; g.psi=a[start+2];
+                if (data()) {
+                    const bool default_cutoff=blank_column(line,0);
+                    const auto b=card();
+                    if (!default_cutoff) g.tval=b[0];
+                    g.et=b[1];
+                }
+            }
+        }
+        if (data()) throw std::runtime_error("Unexpected material data");
     }
 
     void read_cap(bool automatic) {
@@ -1215,7 +1394,8 @@ class Reader {
         else if (key=="*INITIAL_STRESS_SHELL") read_shell_stress();
         else if (key=="*PART") {
             const auto a = card(5,3);
-            if (!parts.emplace(integer(a[0]),Part{integer(a[1]),integer(a[2]),integer(a[4]),a.source}).second) {
+            if (!parts.emplace(integer(a[0]),Part{integer(a[1]),integer(a[2]),integer(a[3]),
+                                                   integer(a[4]),a.source}).second) {
                 where=a.source;
                 throw std::runtime_error("Duplicate part ID");
             }
@@ -1241,6 +1421,17 @@ class Reader {
             if (a[1]!=std::floor(a[1])) a.values = {0,a[0],a[1],a[2],a[3],a[4]};
             hourglass[integer(a[0])] = a;
         } else if (key=="*MAT_ELASTIC" || key=="*MAT_001") read_material(Kind::Elastic);
+        else if (key=="*MAT_JOHNSON_COOK" || key=="*MAT_015") read_strength(Kind::JohnsonCook);
+        else if (key=="*MAT_SOIL_AND_FOAM" || key=="*MAT_005") read_strength(Kind::SoilFoam);
+        else if (key=="*MAT_MOHR_COULOMB" || key=="*MAT_173") read_strength(Kind::MohrCoulomb);
+        else if (key=="*MAT_DRUCKER_PRAGER" || key=="*MAT_193") read_strength(Kind::DruckerPrager);
+        else if (key=="*MAT_GEOLOGIC_CAP_MODEL" || key=="*MAT_025") read_strength(Kind::GeologicCap);
+        else if (key=="*EOS_LINEAR_POLYNOMIAL" || key=="*EOS_001" || key=="*EOS_1")
+            read_eos(EosModel::LinearPolynomial);
+        else if (key=="*EOS_GRUNEISEN" || key=="*EOS_004" || key=="*EOS_4")
+            read_eos(EosModel::Gruneisen);
+        else if (key=="*EOS_TABULATED_COMPACTION" || key=="*EOS_008" || key=="*EOS_8")
+            read_eos(EosModel::TabulatedCompaction);
         else if (key=="*MAT_PLASTIC_KINEMATIC" || key=="*MAT_003") read_material(Kind::Plastic);
         else if (key=="*MAT_PIECEWISE_LINEAR_PLASTICITY" || key=="*MAT_024") read_material(Kind::Piecewise);
         else if (key=="*MAT_CSCM" || key=="*MAT_159") read_cap(false);
@@ -1463,6 +1654,52 @@ class Reader {
         if (implicit.imflag<0 || implicit.imflag==2)
             implicit.switch_curve=curve(std::abs(double(implicit.imflag)));
         implicit.validate();
+        // Resolve only after all includes and forward references are known.
+        // Run these checks in --check-deck as well as in the solver.
+        for (auto& item : soils) {
+            const auto& mat=materials.at(item.first);
+            where=mat.a.source;
+            auto& g=item.second;
+            if (g.lcur) {
+                const auto& table=lookup(curves,g.lcur,"MAT_005 compaction curve");
+                if (table.size()>10) throw std::runtime_error("MAT_005 LCUR exceeds ten points");
+                g.count=0;
+                for (const auto& point : table) {
+                    g.eps[g.count]=point.time;
+                    g.p[g.count++]=point.value;
+                }
+            }
+            g.validate(soil_model(mat.kind));
+        }
+        for (const auto& item : parts) {
+            const auto& p=item.second;
+            where=p.source;
+            if (p.eosid) lookup(equations,p.eosid,"EOS");
+            if (johnson.count(p.mid) && !p.eosid && !materials.at(p.mid).a[3])
+                throw std::runtime_error("MAT_015 without an EOS requires E and PR");
+        }
+    }
+
+    static MaterialModel soil_model(Kind kind) {
+        return kind==Kind::SoilFoam ? MaterialModel::SoilFoam :
+               kind==Kind::MohrCoulomb ? MaterialModel::MohrCoulomb :
+               kind==Kind::DruckerPrager ? MaterialModel::DruckerPrager : MaterialModel::GeologicCap;
+    }
+
+    static void elastic_moduli(SolverConfig& cfg, double g, double k) {
+        if (!(g>0 && k>0)) throw std::runtime_error("Expected positive shear and bulk moduli");
+        cfg.young=9*k*g/(3*k+g);
+        cfg.poisson=(3*k-2*g)/(6*k+2*g);
+    }
+
+    void johnson_cook(SolverConfig& cfg, const Part& part) const {
+        const auto& a=materials.at(part.mid).a;
+        cfg.material=MaterialModel::JohnsonCook;
+        cfg.extended().jc=johnson.at(part.mid);
+        cfg.rho=a[1]; cfg.young=a[3]; cfg.poisson=a[4];
+        cfg.sigy=cfg.extended().jc.a; cfg.etan=0; cfg.beta=1; cfg.fs_fail=0;
+        if (part.eosid && a[2]>0)
+            elastic_moduli(cfg,a[2],equations.at(part.eosid).bulk(cfg.rho));
     }
 
     void steel(const Mat& mat, SolverConfig& cfg) const {
@@ -1495,6 +1732,7 @@ class Reader {
         const auto& a = mat.a;
         where=a.source;
         cfg.rho = a[1];
+        if (part.eosid) cfg.extended().eos=equations.at(part.eosid);
         if (erosion.count(part.mid)) cfg.erosion=erosion.at(part.mid);
         if (mat.kind==Kind::KC) {
             cfg.material = MaterialModel::KCConcrete;
@@ -1514,6 +1752,17 @@ class Reader {
             const double g=cfg.cscm.G, k=cfg.cscm.K;
             cfg.young=9*k*g/(3*k+g);
             cfg.poisson=(3*k-2*g)/(6*k+2*g);
+        } else if (mat.kind==Kind::JohnsonCook) {
+            johnson_cook(cfg,part);
+        } else if (soils.count(part.mid)) {
+            cfg.material=soil_model(mat.kind);
+            cfg.extended().geo=soils.at(part.mid);
+            if (mat.kind==Kind::SoilFoam) elastic_moduli(cfg,a[2],a[3]);
+            else if (mat.kind==Kind::GeologicCap) elastic_moduli(cfg,a[3],a[2]);
+            else {
+                cfg.poisson=a[3];
+                cfg.young=2*a[2]*(1+a[3]);
+            }
         } else {
             cfg.young = a[2]; cfg.poisson = a[3];
             steel(mat,cfg);
@@ -1740,13 +1989,63 @@ class Reader {
         return pid;
     }
 
+    static void validate_jc_history(const T* h) {
+        if (h[0]<0 || h[1]<0 || h[3]<0)
+            throw std::runtime_error("Invalid MAT_015 initial history");
+    }
+
+    void bind_solid_history(int index,int nh,State<T>& h) {
+        const auto& cell=solids[index];
+        const auto& cfg=model.solid_materials.empty() ? model.cfg : model.solid_materials[cell.material];
+        const int width=cfg.history_size();
+        const auto it=solid_ext.find(cell.eid);
+        const bool extended=it!=solid_ext.end();
+        // A stress-only card is a valid cold start, including on mixed
+        // meshes. A non-empty extension must match its material exactly.
+        const int legacy=cfg.material==MaterialModel::KCConcrete ? 8 :
+                         cfg.material==MaterialModel::CSCM ? 28 :
+                         cfg.material==MaterialModel::J2Plastic ? 5 : 0;
+        if (!extended && (!width || nh==legacy)) return;
+        if (!width || nh!=legacy+width) throw std::runtime_error("NHISV and solid material differ");
+        const int count=std::max(1,solid_extra_ips(cell.form));
+        const auto points=solid_points.find(cell.eid);
+        const int stored=points==solid_points.end() ? 1 : int(points->second.size());
+        const bool five=!legacy && (nh==5 || nh==8);
+        const int tail=width-(five ? 5 : 0);
+        if ((stored!=1 && stored!=count) || (extended ? int(it->second.size()) : 0)!=stored*tail)
+            throw std::runtime_error("Inconsistent solid point histories");
+        auto& dest=model.initial_solid_ext[index];
+        dest.resize(count*width);
+        for (int j=0; j<count; ++j) {
+            const int src=stored==1 ? 0 : j;
+            T* out=dest.data()+width*j;
+            if (five) {
+                auto& state=stored==1 ? h : points->second[src];
+                for (int k=0; k<5; ++k) out[k]=state.back[k<2 ? k : k+1];
+                if (stored>1) std::fill_n(state.back,6,T(0));
+            }
+            if (tail) std::copy_n(it->second.data()+src*tail,tail,out+width-tail);
+            if (cfg.material==MaterialModel::JohnsonCook) validate_jc_history(out);
+            if (cfg.material>=MaterialModel::SoilFoam) {
+                const bool foam=cfg.material==MaterialModel::SoilFoam;
+                const bool cap=cfg.material==MaterialModel::GeologicCap;
+                if (out[foam || cap ? 1 : 0]<0 || (foam && out[0]<0) || (cap && out[2]<0))
+                    throw std::runtime_error("Invalid initial soil history");
+            }
+            if (cfg.eos_model()!=EosModel::None && (out[width-1]<=0 || out[width-2]>0))
+                throw std::runtime_error("Invalid EOS volume history");
+        }
+        if (five) std::fill_n(h.back,6,T(0));
+        if (extended) solid_ext.erase(it);
+    }
+
     int partition() {
         for (const auto& h : early_stress) {
             where=h.source;
             const auto it=solid_ids.find(h.eid);
             if (it!=solid_ids.end()) import_solid(it->second,h);
         }
-        std::map<std::pair<int,int>,int> material_index;
+        std::map<std::array<int,3>,int> material_index;
         std::set<int> rigid_pids;
         std::size_t kept=0;
         for (auto& e : solids) {
@@ -1762,7 +2061,7 @@ class Reader {
                 rigid_solids.push_back(e);
                 continue;
             }
-            const auto inserted=material_index.emplace(std::make_pair(part.mid,part.hg),
+            const auto inserted=material_index.emplace(std::array<int,3>{part.mid,part.hg,part.eosid},
                                                        int(model.solid_materials.size()));
             if (inserted.second) model.solid_materials.push_back(solid_material(part));
             e.material=inserted.first->second;
@@ -1785,9 +2084,26 @@ class Reader {
             model.initial_solid_alive.assign(kept,1);
             for (std::size_t e=0; e<kept; ++e) {
                 const auto old=std::size_t(solid_ids.at(solids[e].eid));
-                if (old>=alive.size() || alive[old]==2) continue;
+                if (old>=alive.size() || alive[old]==2) {
+                    // The dense preload array will be copied over all cells.
+                    // Seed omitted EOS cells here, while we still know which
+                    // zero stresses were explicitly supplied by the deck.
+                    const auto& cfg=model.solid_materials.empty() ? model.cfg :
+                                    model.solid_materials[solids[e].material];
+                    if (cfg.eos_model()!=EosModel::None) {
+                        const auto& eos=cfg.extended().eos;
+                        const T p=T(eos.pressure(cfg.rho,eos.v0,eos.e0));
+                        for (int j=0;j<3;++j) model.initial_solid_data[e].stress[j]=-p;
+                    }
+                    continue;
+                }
                 model.initial_solid_data[e]=states[old];
-                model.initial_solid_alive[e]=alive[old];
+                model.initial_solid_alive[e]=static_cast<unsigned char>(alive[old]&1);
+                const int nh=alive[old]>>2;
+                if (nh>1) {
+                    where=solids[e].source;
+                    bind_solid_history(int(e),nh,model.initial_solid_data[e]);
+                }
                 ++info.imported_solid_stress_count;
             }
             if (!info.imported_solid_stress_count) {
@@ -1922,12 +2238,14 @@ class Reader {
         m.validate();
     }
 
-    BeamMaterial<T> steel_material(int mid) {
+    BeamMaterial<T> steel_material(const Part& part) {
+        const int mid=part.mid;
         const auto& mat=lookup(materials,mid,"material");
         where=mat.a.source;
         SolverConfig law;
         law.young=mat.a[2];
-        steel(mat,law);
+        if (mat.kind==Kind::JohnsonCook) johnson_cook(law,part);
+        else steel(mat,law);
         law.validate();
         auto b=beam_material<T>(mat,law);
         if (!beam_strength.count(mid))
@@ -2015,6 +2333,11 @@ class Reader {
         b.validate();
     }
 
+    SectionLaw section_law(int mid) const {
+        const auto it=erosion.find(mid);
+        return {johnson.at(mid),it==erosion.end() ? Erosion{} : it->second};
+    }
+
     void make_beams() {
         model.beams.reserve(beams.size());
         model.beam_ids.reserve(beams.size());
@@ -2035,7 +2358,7 @@ class Reader {
                     b.rho=T(a[1]); b.E=T(a[2]);
                     if (a[3]>0) b.cable=structural_detail::append(model.beam_tables,curve(a[3]));
                     b.f0=T(a[4]); b.tmax=T(a[5]); b.tramp=T(a[6]); b.lread=T(a[7]);
-                } else b=steel_material(part.mid);
+                } else b=steel_material(part);
                 section_properties(b,sec);
                 by_part.emplace(raw.pid,b);
             }
@@ -2049,6 +2372,7 @@ class Reader {
                 if (dot(z,z)>1e-12*dot(chord,chord)*dot(guide,guide))
                     b.orient = {T(guide.x),T(guide.y),T(guide.z)};
             }
+            if (johnson.count(part.mid)) model.beam_jc.emplace(int(model.beams.size()),section_law(part.mid));
             model.beams.push_back(b);
             model.beam_ids.push_back(raw.eid);
             model.beam_guide_ids.push_back(raw.guide);
@@ -2115,6 +2439,13 @@ class Reader {
             ++info.imported_beam_stress_count;
             if (h.axial!=b.mat.axial() || (!h.axial && h.npts!=b.mat.fiber_count()))
                 throw std::runtime_error("NPTS and beam formulation differ");
+            const auto extra=beam_ext.find(beams[e].eid);
+            if (extra!=beam_ext.end()) {
+                if (!model.beam_jc.count(int(e))) throw std::runtime_error("NHISV and beam material differ");
+                auto& v=extra->second;
+                for (int j=0; j<b.mat.fiber_count(); ++j) validate_jc_history(v.data()+5*j);
+                model.initial_beam_ext.emplace(int(e),std::move(v));
+            }
             if (h.axial) {
                 const auto& v=h.data;
                 const bool cable=b.mat.elform==6;
@@ -2163,6 +2494,9 @@ class Reader {
                 auto& state=model.initial_shell_data[i];
                 state=h.state;
                 state.area=g.area;
+                const auto extra=shell_ext.find(shells[i].eid);
+                if (extra!=shell_ext.end() && !model.shell_jc.count(int(i)))
+                    throw std::runtime_error("NHISV and shell material differ");
                 for (int j=0; j<e.nip; ++j) {
                     // Interpolate imported layers in zeta. Clamp outside
                     // their interval, including uniform one-layer input.
@@ -2173,6 +2507,12 @@ class Reader {
                     double w=a==b ? 0. : std::clamp((z-h.z[a])/(h.z[b]-h.z[a]),0.,1.);
                     if (std::abs(z-h.z[a])<1.e-8) w=0.;
                     if (std::abs(z-h.z[b])<1.e-8) w=1.;
+                    if (extra!=shell_ext.end()) {
+                        const auto& raw=extra->second;
+                        auto& v=model.initial_shell_ext[int(i)];
+                        for (int k=0; k<5; ++k) v.push_back(T((1-w)*raw[5*a+k]+w*raw[5*b+k]));
+                        validate_jc_history(v.data()+5*j);
+                    }
                     auto& p=state.ip[j];
                     const auto& lo=h.state.ip[a];
                     const auto& hi=h.state.ip[b];
@@ -2225,7 +2565,7 @@ class Reader {
             const auto it=by_part.try_emplace(raw.pid);
             if (it.second) {
                 auto& e=it.first->second;
-                e.mat=steel_material(p.mid);
+                e.mat=steel_material(p);
                 e.lobatto=info.intgrd==1;
                 where=sec.header.source;
                 if (sec.header[2]) e.shrf=T(sec.header[2]);
@@ -2244,6 +2584,7 @@ class Reader {
             e.h=T(thickness(raw,sec));
             e.count=raw.count;
             for (int a=0; a<4; ++a) e.node[a]=nodes[raw.n[a]].beam;
+            if (johnson.count(p.mid)) model.shell_jc.emplace(int(model.shells.size()),section_law(p.mid));
             model.shells.push_back(e);
             model.shell_ids.push_back(raw.eid);
             model.shell_part_id.push_back(raw.pid);

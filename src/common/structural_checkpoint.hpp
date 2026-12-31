@@ -20,6 +20,11 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     add(checkpoint_detail::topology(m.solid));
     add(checkpoint_detail::setup(m.solid,m.cfg));
     add(m.cfg.material);
+    for (const auto& entry:m.beam_jc) { add('j'); add(entry.first); add(entry.second); }
+    for (const auto& entry:m.shell_jc) { add('J'); add(entry.first); add(entry.second); }
+    for (const auto& entry:m.initial_solid_ext) { add('X'); add(entry.first); field(entry.second); }
+    for (const auto& entry:m.initial_beam_ext) { add('Y'); add(entry.first); field(entry.second); }
+    for (const auto& entry:m.initial_shell_ext) { add('Z'); add(entry.first); field(entry.second); }
     add(m.dt2ms); add(m.cbis); add(m.ncoup);
     field(m.beam_x); field(m.beam_bc); field(m.solid_bc);
     field(m.beam_load); field(m.beam_torque);
@@ -206,7 +211,23 @@ inline std::size_t pulse_count(const AppliedLoads& applied) {
 }
 
 template<class T>
+int allocate_history(HistoryPool<T>& s,const StructuralModel<T>& m,bool layout_only=false) {
+    bool needed=!m.beam_jc.empty() || !m.shell_jc.empty() || m.cfg.history_size();
+    for (const auto& law:m.solid_materials) needed=needed || law.history_size();
+    if (!needed) return 0;
+    const int es=m.solid.element_count(), eb=int(m.beams.size());
+    return s.allocate(es+eb+int(m.shells.size()),[&](int e)->std::pair<int,int> {
+        if (e<es) return {m.material(e).history_size(),std::max(1,solid_extra_ips(m.solid.form(e)))};
+        e-=es;
+        if (e<eb) return {m.beam_jc.count(e) ? 5 : 0,m.beams[e].mat.fiber_count()};
+        e-=eb;
+        return {m.shell_jc.count(e) ? 5 : 0,m.shells[e].nip};
+    },layout_only);
+}
+
+template<class T>
 void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
+    allocate_history(s,m);
     const auto ns = m.solid.X0.size(), nb = m.beam_x.size();
     const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
     s.blast_pulses.resize(pulse_count(m.applied));
@@ -231,6 +252,13 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
               std::isfinite(pulse.arrival) && std::isfinite(pulse.duration) &&
               std::isfinite(pulse.pr) && std::isfinite(pulse.ps) && std::abs(pulse.cosine)<=1))
             throw std::runtime_error("Invalid blast pulse in restart");
+    HistoryPool<T> expected;
+    const int words=allocate_history(expected,m,true);
+    if (expected.ext_history_offset!=s.ext_history_offset || s.ext_history.size()!=std::size_t(words) ||
+        !std::equal(std::begin(expected.layout.stride),std::end(expected.layout.stride),s.layout.stride))
+        throw std::runtime_error("Incompatible extended history layout");
+    for (T value:s.ext_history)
+        if (!std::isfinite(value)) throw std::runtime_error("Invalid extended material history");
     if (s.contact_resultants.size()!=m.contacts.size() ||
         s.rigid_contact.size()!=(m.contacts.empty()?0:m.rigid_bodies.size()) ||
         (m.contacts.empty() && !s.contact_springs.empty()) ||
@@ -319,6 +347,14 @@ void payload(S& s, IO io, int version=6) {
             throw std::runtime_error("Invalid unified checkpoint metadata");
         if constexpr (!std::is_const<S>::value) u.acceleration.resize(std::size_t(count));
         if (count) io(u.acceleration.data(),std::size_t(count)*sizeof(double));
+        // v6.1 extension. Offsets and column pitches follow from the
+        // fingerprinted topology. Legacy payloads have no extra bytes.
+        if (!s.ext_history.empty()) {
+            std::uint32_t tag=0x31545845; // EXT1
+            io(&tag,sizeof(tag));
+            if (tag!=0x31545845) throw std::runtime_error("Invalid v6 history extension");
+            field(s.ext_history);
+        }
     }
 }
 

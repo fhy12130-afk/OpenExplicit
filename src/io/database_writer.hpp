@@ -417,7 +417,7 @@ class DatabaseWriter : private database_detail::Samples<T> {
             const auto& h=s.solid_state[i];
             const auto& c=m.material(int(i));
             const double damage=c.material==MaterialModel::KCConcrete ? kc_delta(c.kc,h.kc.lam) :
-                c.material==MaterialModel::CSCM ? h.cscm.damage : h.epsp;
+                c.material==MaterialModel::CSCM ? h.cscm.damage : solid_scalar(m,s,int(i));
             emit(id(m.solid_ids,i),"solid",h.stress,damage,0);
         }
         for (auto i : beams) {

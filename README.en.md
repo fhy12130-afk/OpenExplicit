@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.3.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit is a C++17 implicit and explicit finite element solver for impact, 
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.3.0)
+## Architecture & Features (v1.5.0)
 
 ```mermaid
 flowchart TD
@@ -41,6 +41,19 @@ flowchart TD
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M13 impact and soil–structure interaction
+
+Johnson–Cook (`*MAT_015`) supports rate-dependent hardening, adiabatic heating, fracture and spall in solids, shells and beams. For solids, field 4 of `*PART` selects a linear polynomial, Grüneisen or tabulated compaction EOS. Four 3D soil laws cover Soil and Foam, Mohr–Coulomb, Drucker–Prager and Geologic Cap (`*MAT_005/173/193/025`). Legacy models without an independent EOS allocate no extended history or offset arrays.
+
+```sh
+./build/openexplicit --check-deck examples/m13_taylor_jc.k
+./build/openexplicit --deck examples/m13_taylor_jc.k --threads 2 --json rod.json --vtu rod.vtu
+./build/openexplicit --deck examples/m13_geotech_ssi.k --threads 2 --json pile.json --vtu pile.vtu
+ctest --test-dir build -R test_m13_eos_jc_geotech --output-on-failure
+```
+
+On CPU FP64 the 190 m/s copper rod shortened to 66.0% of its initial length. The foot radius grew by a factor of 1.61 and the peak temperature rise was 103.7 K. The pile example applies four implicit gravity increments before an explicit lateral pressure pulse. See the [card and history layouts](STRUCTURAL.md#m13-materials-and-equations-of-state) and [verification results and scope](STRUCTURAL.md#m13-verification).
 
 ### M12 implicit analysis and phase transfer
 
@@ -256,6 +269,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M10 / v1.0.0** adds 12 cross-domain R12 cases, a keyword reference and CPU / CUDA regression checks.
 - [x] **M11 / v1.1.0** adds native LS-DYNA databases, a dynamic stage package, live controls and the Case 09/12 audit.
 - [x] **M12 / v1.3.0** adds implicit statics and dynamics, modal and buckling analysis, in-memory phase transfer and post-impact frequencies.
+- [x] **M13 / v1.5.0** adds Johnson–Cook, three independent equations of state, four soil models and optional history storage.
 
 ---
 

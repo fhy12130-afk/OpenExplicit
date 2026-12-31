@@ -3,6 +3,7 @@
 #include "mesh.hpp"
 #include "erosion.hpp"
 #include "structural_atomic.hpp"
+#include <cstdint>
 
 namespace fhy {
 
@@ -138,7 +139,7 @@ struct Fields {
             s.epsp = epsp[e];
             for (int j = 0; j < 6; ++j) s.back[j] = back[j*ne+e];
         }
-        const double speed = advance_element<Plastic,Concrete>(x,vel,g,mat,dt,s,force);
+        const double speed = advance_element<Plastic,Concrete,T,false>(x,vel,g,mat,dt,s,force);
         if constexpr (Concrete) {
             if (mat.cscm) {
                 cscm[e] = s.cscm;

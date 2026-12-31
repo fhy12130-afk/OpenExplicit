@@ -122,6 +122,14 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
         static_assert(sizeof(CSCMParams)==43*sizeof(double),"Unpadded CSCM data");
         hash.add(&c.cscm,sizeof(c.cscm));
     }
+    if (c.history_size()) {
+        if (c.material==MaterialModel::JohnsonCook) hash.add(&c.extended().jc,sizeof(c.extended().jc));
+        if (c.material>=MaterialModel::SoilFoam) {
+            // Exclude any alignment padding following the final int.
+            hash.add(&c.extended().geo,offsetof(GeotechConfig,nplot)+sizeof(c.extended().geo.nplot));
+        }
+        if (c.eos_model()!=EosModel::None) hash.add(&c.extended().eos,sizeof(c.extended().eos));
+    }
     if (c.src || c.srp || c.fs_fail || !c.rate.empty() || !c.hardening.empty()) {
         const double strength[]={c.src,c.srp,c.fs_fail,double(c.rate.size()),double(c.hardening.size())};
         hash.add(strength,sizeof(strength));

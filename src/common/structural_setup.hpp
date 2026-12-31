@@ -70,9 +70,87 @@ struct Workspace {
     std::vector<Dofs> sbc, bbc;
     Curve damping, gravity_x, gravity_y, gravity_z, uy, vy;
     std::vector<T> solid_gravity, beam_gravity;
+    std::vector<StrengthEos> extensions;
+    std::vector<SectionLaw> section_laws;
+    std::vector<int> section_ids;
+
+    void setup_history(bool restart) {
+        auto& s=result.state;
+        if (s.ext_history.empty()) return;
+        const auto& m=model;
+        const int es=m.solid.element_count(), eb=int(m.beams.size());
+        auto view=s.history_view();
+        auto restore=[&](const auto& table,int e,int global,int n,int width) {
+            const auto it=table.find(e);
+            if (it==table.end()) return false;
+            if (int(it->second.size())!=n*width)
+                throw std::invalid_argument("Incorrect dynain extended history size");
+            for (int p=0;p<n;++p) for (int j=0;j<width;++j)
+                view.point(global,width).ip(p)[j]=it->second[p*width+j];
+            return true;
+        };
+        if (!m.beam_jc.empty() || !m.shell_jc.empty()) section_ids.assign(eb+m.shells.size(),-1);
+        auto init_section_laws=[&](const auto& table,bool shell) {
+            for (const auto& pair:table) {
+                const int e=pair.first, i=shell ? eb+e : e;
+                const auto& law=pair.second;
+                law.validate();
+                if (e<0 || e>=(shell ? int(m.shells.size()) : eb))
+                    throw std::invalid_argument("Invalid section material index");
+                if (section_laws.empty() || std::memcmp(&section_laws.back(),&law,sizeof(law)))
+                    section_laws.push_back(law);
+                section_ids[i]=int(section_laws.size())-1;
+                if (restart) continue;
+                const int n=shell ? m.shells[e].nip : m.beams[e].mat.fiber_count();
+                if (restore(shell ? m.initial_shell_ext : m.initial_beam_ext,e,es+i,n,5)) continue;
+                for (int p=0;p<n;++p) {
+                    auto h=view.point(es+i,5).ip(p);
+                    h[0]=shell ? s.shell_state[e].ip[p].epsp : s.beam_state[e].point(p).epsp;
+                    h[2]=T(law.tr);
+                    h[4]=T(-1.5);
+                }
+            }
+        };
+        init_section_laws(m.beam_jc,false);
+        init_section_laws(m.shell_jc,true);
+        if (restart) return;
+        for (int e=0;e<es;++e) {
+            const auto& law=m.material(e);
+            const int width=law.history_size(), base=strength_slots(law.material);
+            if (!width) continue;
+            const int nip=solid_extra_ips(m.solid.form(e)), n=std::max(1,nip);
+            const bool imported=restore(m.initial_solid_ext,e,e,n,width);
+            auto& cell=s.solid_state[e];
+            if (imported && law.eos_model()!=EosModel::None && law.material!=MaterialModel::KCConcrete) {
+                const double ratio=view.point(e,width)[base+2]/law.extended().eos.v0;
+                if (!(ratio>0)) throw std::invalid_argument("Invalid imported relative volume");
+                cell.kc.V0=T(cell.kc.V0/ratio);
+            }
+            for (int p=0;p<n;++p) {
+                auto h=view.point(e,width).ip(p);
+                auto& ip=nip ? s.solid_ip_state[ip_offset[e]+p] : cell;
+                ip.kc.V0=cell.kc.V0;
+                if (imported) continue;
+                if (law.material==MaterialModel::JohnsonCook) {
+                    h[0]=ip.epsp;
+                    h[2]=T(law.extended().jc.tr);
+                    h[4]=T(-1.5);
+                }
+                if (law.material==MaterialModel::GeologicCap) h[0]=T(law.extended().geo.initial_kappa());
+                if (law.material>=MaterialModel::SoilFoam)
+                    h[law.material==MaterialModel::SoilFoam || law.material==MaterialModel::GeologicCap ? 1 : 0]=ip.epsp;
+                if (law.eos_model()!=EosModel::None) {
+                    h[base]=T(law.extended().eos.e0);
+                    h[base+1]=T(std::min(0.,std::log(law.extended().eos.v0)));
+                    h[base+2]=T(law.extended().eos.v0);
+                    if (m.initial_solid_data.empty() && m.initial_solid_ip_data.empty())
+                        dispatch_detail::set_pressure(ip.stress,law.extended().eos.pressure(law.rho,law.extended().eos.v0,law.extended().eos.e0));
+                }
+            }
+        }
+    }
+
     std::vector<Material<T>> materials;
-    std::vector<KCParams> concrete;
-    std::vector<CSCMParams> caps;
     std::vector<int> ip_offset;
     std::vector<Vec<double>> normals;
     PressureWorkspace pressure;
@@ -90,12 +168,16 @@ struct Workspace {
         : model(m) {
         m.cfg.validate();
         curves=m.beam_tables;
+        bool extended=m.cfg.history_size()!=0;
+        for (const auto& c:m.solid_materials) extended=extended || c.history_size();
         auto material=[&](const SolverConfig& c) {
+            if (extended) {
+                if (c.history_size()) extensions.push_back(c.extended());
+                else extensions.emplace_back();
+            }
             c.validate();
             materials.emplace_back(c);
             materials.back().append_tables(c,curves);
-            concrete.push_back(c.kc);
-            caps.push_back(c.cscm);
         };
         if (m.solid_materials.empty()) material(m.cfg);
         else for (const auto& c : m.solid_materials) material(c);
@@ -301,7 +383,7 @@ struct Workspace {
                 throw std::invalid_argument("Invalid solid element or material");
             if (!initial && !inactive) {
                 auto& v0 = s.solid_state[e].kc.V0;
-                if ((mat.kc || mesh.form(e)==SolidForm::Tet4_NodalPressure ||
+                if ((mat.kc || m.material(e).history_size() || mesh.form(e)==SolidForm::Tet4_NodalPressure ||
                      !m.initial_solid_data.empty())
                     && v0<=0) v0 = g.volume;
                 s.step.stable_dt = std::min(s.step.stable_dt,double(g.length)/mat.cp);
@@ -460,6 +542,7 @@ struct Workspace {
                 }
             }
         }
+        setup_history(initial!=nullptr);
         applied.setup(m.applied,mesh,m.beam_x,m.shells,shell_ptr,shell_idx,x,materials,m.solid_material_id,m.rigid_bodies,
                       curves,s.blast_pulses,initial!=nullptr);
         pressure.setup(mesh,m.solid_material_id,s.solid_state,m.cfg.assembly==AssemblyMode::Atomic);
@@ -551,12 +634,13 @@ struct Workspace {
         const auto& a = m.solid;
         auto& s = result.state;
         // Patch each pointer on the host before uploading the material array.
-        const auto* table=map(concrete);
-        const auto* cap=map(caps);
+        // Map only the active concrete table. The host map aliases
+        // immutable model data, so no duplicate host tables are needed.
         const auto* points=map(curves);
         for (std::size_t i=0; i<materials.size(); ++i) {
-            if (materials[i].kc) materials[i].kc=table+i;
-            if (materials[i].cscm) materials[i].cscm=cap+i;
+            const auto& cfg=m.solid_materials.empty() ? m.cfg : m.solid_materials[i];
+            if (materials[i].kc) materials[i].kc=map.scalar(cfg.kc);
+            if (materials[i].cscm) materials[i].cscm=map.scalar(cfg.cscm);
             materials[i].points=points;
         }
         const Nodes<T> nodes{map(x),map(load),map(sbc),map(a.node_corner_ptr),map(a.node_corner_idx),
@@ -572,7 +656,8 @@ struct Workspace {
             plate.properties=rb.properties+m.contact_body;
             plate.body=rb.state+m.contact_body;
         }
-        return {m.cfg,map(materials),map(m.solid_material_id),map(a.forms),map(ip_offset),
+        return {ClockInputs(m.cfg),{map(s.ext_history),map(s.ext_history_offset),s.layout},
+                map(extensions),map(section_laws),map(section_ids),map(materials),map(m.solid_material_id),map(a.forms),map(ip_offset),
                 map(s.solid_ip_state),pressure.view(map),applied.view(map,s.blast_pulses),rb,
                 map.scalar(clock),-m.dt2ms,m.cfg.assembly==AssemblyMode::Atomic,
                 a.node_count(),int(m.beam_x.size()),a.element_count(),int(m.beams.size()),m.beam_probe,

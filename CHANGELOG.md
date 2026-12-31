@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.5.0] - 2026-12-31
+
+### Added
+
+- **M13 materials**. Johnson–Cook strength, adiabatic heating, triaxiality-dependent fracture and tensile spall for solids, shells and beams. Soil and Foam, Mohr–Coulomb, Drucker–Prager and Geologic Cap for 3D solids.
+- **Independent solid pressure laws**. Field 4 of `*PART` selects linear polynomial, Grüneisen or tabulated compaction by EOSID. Preflight checks card data and references. Implicit and modal assembly use elastic predictors with the EOS bulk modulus.
+- **Verification**. [Taylor impact](examples/m13_taylor_jc.k), [pile–soil interaction](examples/m13_geotech_ssi.k), eroding plate contact, analytical returns, mixed element and restart checks in [test_m13_eos_jc_geotech](tests/test_m13_eos_jc_geotech.cpp). See [measurements and scope](STRUCTURAL.md#m13-verification).
+- Verified with **0 warnings** across macOS AppleClang Release (`17/17` CTest + ASan/UBSan), Ubuntu `g++ 13.3` (`-Wall -Wextra -Wpedantic -Werror`), and Windows `MSVC 14.38 /W4` + `NVCC 12.1 sm_89` on NVIDIA RTX 4080 (`FP64`/`FP32` CPU↔CUDA 6-digit exact parity across Taylor impact, 88-cell plate perforation, and pile–soil SSI).
+
+### Changed
+
+- The CPU and CUDA structural paths share strength, pressure and failure routines. A column-oriented history pool allocates fields only for active materials and equations of state. Legacy integration-point sizes are unchanged.
+- Structural checkpoint v6 supports an optional extended history block. The dynain reader and writer preserve the new fields. VTU, d3plot and CLI JSON expose plastic strain and Johnson–Cook damage or temperature as applicable.
+
 ## [1.3.0] - 2026-12-31
 
 ### Added

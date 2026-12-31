@@ -1,12 +1,17 @@
 #pragma once
 
 #include "kc_concrete.hpp"
+#include "johnson_cook.hpp"
+#include "geotech.hpp"
+#include "eos.hpp"
+#include <cstdint>
 #include "dynamic_strength.hpp"
 #include "cscm.hpp"
 #include <cmath>
 #include <cfloat>
 #include <climits>
 #include <stdexcept>
+#include <memory>
 
 namespace fhy {
 
@@ -38,26 +43,52 @@ struct SolverInputs {
     bool phase_boundary = false;
 };
 
-struct Erosion {
-    double mxpres=0, mneps=0, effeps=0, voleps=0, numfip=1, ncs=1;
-    double mnpres=0, sigp1=0, sigvm=0, mxeps=0, epssh=0, failtm=0;
+struct StrengthEos {
+    JohnsonCookConfig jc{};
+    GeotechConfig geo{};
+    EosConfig eos{};
 
-    FHY_HD bool strains() const { return mneps || effeps || voleps || mxeps || epssh; }
-    FHY_HD bool active() const { return strains() || mxpres || mnpres || sigp1 || sigvm || failtm; }
-    FHY_HD int required(int n) const {
-        const double count = numfip<0 ? -numfip*n/100. : numfip<1 ? numfip*n : numfip;
-        return count>n ? n : count>0 ? int(ceil(count)) : 1;
+    FHY_HD int slots(MaterialModel model) const {
+        return strength_slots(model)+(eos.model==EosModel::None ? 0 : 3);
     }
 };
 
-struct SolverConfig : SolverInputs {
+// Host-only optional card data. Copying a model must not alias mutable
+// material constants (notably for staged implicit/explicit solves).
+class MaterialOptions {
+    std::unique_ptr<StrengthEos> data;
+public:
+    MaterialOptions()=default;
+    MaterialOptions(const MaterialOptions& other)
+        : data(other.data ? std::make_unique<StrengthEos>(*other.data) : nullptr) {}
+    MaterialOptions(MaterialOptions&&) noexcept=default;
+    MaterialOptions& operator=(MaterialOptions other) noexcept {
+        data.swap(other.data);
+        return *this;
+    }
+    StrengthEos& extended() {
+        if (!data) data=std::make_unique<StrengthEos>();
+        return *data;
+    }
+    const StrengthEos& extended() const {
+        if (!data) throw std::invalid_argument("Missing extended material card");
+        return *data;
+    }
+    EosModel eos_model() const { return data ? data->eos.model : EosModel::None; }
+};
+
+struct SolverConfig : SolverInputs, MaterialOptions {
+    int history_size() const {
+        return strength_slots(material)+(eos_model()==EosModel::None ? 0 : 3);
+    }
     CSCMParams cscm{};
     double src=0, srp=0, fs_fail=0;
     TimeCurve hardening, rate;
     Erosion erosion{};
 
     bool deletable() const {
-        return material==MaterialModel::KCConcrete || material==MaterialModel::CSCM ||
+        return (material==MaterialModel::JohnsonCook && extended().jc.deletable()) ||
+               material==MaterialModel::KCConcrete || material==MaterialModel::CSCM ||
                fs_fail>0 || erosion.active();
     }
     KCParams kc{};
@@ -66,6 +97,9 @@ struct SolverConfig : SolverInputs {
     int threads = 1; // Execution only. Zero selects hardware concurrency.
 
     void validate() const {
+        if (eos_model()!=EosModel::None) extended().eos.validate();
+        if (material==MaterialModel::JohnsonCook) extended().jc.validate();
+        if (material>=MaterialModel::SoilFoam) extended().geo.validate(material);
         if (material == MaterialModel::KCConcrete) {
             kc.validate();
             if (!(voleps > 0 && mxeps > 0 && std::isfinite(voleps) && std::isfinite(mxeps)))
@@ -132,7 +166,7 @@ struct Material {
                    structural_detail::append(data,c.rate)};
     }
     FHY_HD bool check_failure() const {
-        return fs_fail>0 || erosion.active() || (cscm && cscm->erode>=1);
+        return model==MaterialModel::JohnsonCook || fs_fail>0 || erosion.active() || (cscm && cscm->erode>=1);
     }
     double voleps = 0, mxeps = 0;
     bool enable_erosion = false;
@@ -165,6 +199,11 @@ struct Material {
             voleps = c.voleps;
             mxeps = c.mxeps;
             enable_erosion = c.enable_erosion;
+        }
+        if (c.eos_model()!=EosModel::None) {
+            const double bulk=c.extended().eos.bulk(rho);
+            lambda=T(bulk-2.*shear/3.);
+            cp=T(std::sqrt((bulk+4.*shear/3.)/rho));
         }
         if (model == MaterialModel::J2Plastic) {
             if (dynamic.tabulated()) {
@@ -202,7 +241,8 @@ FHY_HD inline double ramp_value(double t, const SolverInputs& cfg) {
 struct Step {
     double step, time, dt, stable_dt, kick, prescribed_u, prescribed_v;
 
-    FHY_HD bool finished(const SolverInputs& c) const {
+    template<class Clock>
+    FHY_HD bool finished(const Clock& c) const {
         return (c.steps>0 && step>=c.steps) || ((!c.steps || c.phase_boundary) && time>=c.tend);
     }
 

@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.3.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DY
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.3.0）
+## 核心架构与已落地特性（v1.5.0）
 
 ```mermaid
 flowchart TD
@@ -41,6 +41,19 @@ flowchart TD
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
+
+### M13 高速冲击与桩土相互作用
+
+实体、壳和梁支持 Johnson–Cook（`*MAT_015`）应变硬化、速率效应、绝热升温、断裂和剥落。实体可在 `*PART` 第四列指定 EOSID，选择线性多项式、Grüneisen 或表格压实状态方程。三维岩土材料包括土与泡沫、Mohr–Coulomb、Drucker–Prager 和地质盖帽（`*MAT_005/173/193/025`）。仅使用旧材料且不指定独立 EOS 时，求解器不分配扩展历史和索引数组。
+
+```sh
+./build/openexplicit --check-deck examples/m13_taylor_jc.k
+./build/openexplicit --deck examples/m13_taylor_jc.k --threads 2 --json rod.json --vtu rod.vtu
+./build/openexplicit --deck examples/m13_geotech_ssi.k --threads 2 --json pile.json --vtu pile.vtu
+ctest --test-dir build -R test_m13_eos_jc_geotech --output-on-failure
+```
+
+在 CPU FP64 上，190 m/s 铜杆撞击后长度为初始值的 66.0%，底部半径增至 1.61 倍，局部最高温升为 103.7 K。桩土算例先做四步隐式重力预压，再切换到显式侧向压力脉冲。见[材料卡与状态变量](STRUCTURAL.md#m13-materials-and-equations-of-state)及[回归指标和适用范围](STRUCTURAL.md#m13-verification)。
 
 ### M12 隐式分析与隐显式切换
 
@@ -325,6 +338,11 @@ OpenExplicit/
 │   │   ├── nodal_pressure.hpp       # 按材料隔离的节点压力平均抗体积锁定四面体投影 (ELFORM=13)
 │   │   ├── rigid_body.hpp           # 能量/空间角动量精确守恒的 6-DOF 四元数多刚体与 CNRB 内核
 │   │   ├── j2.hpp                   # Jaumann 客观旋率、纯旋率精确有限转动与混合硬化 J2 径向返回
+│   │   ├── material_dispatch.hpp    # 实体强度、独立 EOS 与失效判定
+│   │   ├── history_pool.hpp         # 积分点扩展历史按列紧凑存储
+│   │   ├── eos.hpp                  # 线性多项式、Grüneisen 与表格压实
+│   │   ├── johnson_cook.hpp         # 实体、壳、梁 J-C 塑性和断裂
+│   │   ├── geotech.hpp              # 四种土体返回映射
 │   │   ├── kc_concrete.hpp          # K&C 三强度面混凝土损伤、Willam-Warnke、10 点压实 EOS 与侵蚀
 │   │   ├── dynain_io.hpp            # 变形节点、实体、梁与壳的 dynain 初态读写
 │   │   ├── beam_hl.hpp              # 6-DOF 4-IP 圆形截面 Hughes-Liu 抗弯钢筋梁与梁初态导入
@@ -348,7 +366,7 @@ OpenExplicit/
 │   ├── implicit/                    # 稀疏求解、切线装配、隐式积分、特征值与阶段切换
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
 │   └── gpu/                         # CUDA 显式求解器和隐式 PCG 稀疏矩阵运算
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 16 项 / CUDA 17 项)
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 17 项 / CUDA 18 项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -372,6 +390,7 @@ OpenExplicit/
 - [x] **M10 / v1.0.0** 增加 12 例跨领域 R12 盲测、关键字手册与 CPU / CUDA 自动对比。
 - [x] **M11 / v1.1.0** 增加 LS-DYNA 原生数据库、动态接续包、运行控制与第 09、12 例复核。
 - [x] **M12 / v1.3.0** 增加隐式静动力、模态与屈曲分析、隐显式内存切换及损伤后频率对比。
+- [x] **M13 / v1.5.0** 增加 Johnson–Cook、三种独立 EOS、四种岩土材料及按需分配的扩展历史。
 
 ---
 

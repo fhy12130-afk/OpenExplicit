@@ -4,6 +4,7 @@
 #include "mesh.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 namespace fhy {
@@ -24,7 +25,7 @@ struct PressureView {
         const int e=tet[i], r=corners[e];
         Vec<double> a{};
         if (alive[e]) {
-            Vec<T> x[8];
+            Vec<T> x[8]{};
             for (int j=0; j<4; ++j) {
                 const int n=corners[j*es+e];
                 x[j]=(X[n]-X[r])+(u[n]-u[r]);

@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.3.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v1.5.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -42,7 +42,7 @@ Use commas to preserve empty columns or supply fixed-width fields. Most numeric 
 | `*INCLUDE`, `*INCLUDE_PATH`, `*INCLUDE_PATH_RELATIVE` | One path per line, optionally quoted. Search the including directory first, then added paths in order. A relative `*INCLUDE_PATH` in a child also adds the path relative to the top-level directory. Active include cycles fail. |
 | `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
 | `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
-| `*PART` | Optional heading followed by `PID,SECID,MID,,HGID`. Supply section and material definitions for active parts. |
+| `*PART` | Optional heading followed by `PID,SECID,MID,EOSID,HGID`. Supply section and material definitions for active parts. |
 | `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
 | `*SET_SEGMENT`, `*SET_SEGMENT_LIST` | SID, then one ordered face per line. Use three or four NIDs, repeating N3 or omitting N4 for a triangle. Two NIDs can select a tied slave edge. |
 | `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, `*DELETE_ELEMENT_BEAM`, `*DELETE_ELEMENT_SHELL` | Direct PID or EID lists. Normal input removes matching records before assembly. Springback element deletions preserve inactive topology. M11 dynamic packages use set IDs in version 2 dynain. Older direct EID histories remain readable. |
@@ -75,7 +75,7 @@ Use `SECID,ELFORM` on solid sections, `SECID,ELFORM,SHRF,NIP` on shells and `SEC
 
 ### Materials and failure
 
-Each pair of names on one row denotes the same law. Use MAT_001, MAT_003 or MAT_024 for deformable beams of forms 1–3 and for shells. Solids also support K&C and CSCM. See [materials and erosion](#materials-and-erosion) for rate laws, damage criteria and units.
+Each pair of names on one row denotes the same law. Use MAT_001, MAT_003, MAT_015 or MAT_024 for deformable beams of forms 1–3 and for shells. Solids also support K&C, CSCM and four geotechnical models. See [M13 card layouts and conventions](#m13-materials-and-equations-of-state) and [materials and erosion](#materials-and-erosion) for rate laws, damage criteria and units.
 
 | Supported keyword or alias | Card convention |
 |---|---|
@@ -85,7 +85,13 @@ Each pair of names on one row denotes the same law. Use MAT_001, MAT_003 or MAT_
 | `*MAT_CONCRETE_DAMAGE_REL3`, `*MAT_072R3` | `MID,RO,PR` / `FT,A0,A1,A2,B1,OMEGA,A1F`. Negative A0 selects strength scaling by −A0. Card 3 fields 4 and 6 set the length conversion and LCRATE. Other K&C constants use the solver defaults. |
 | `*MAT_CSCM_CONCRETE`, `*MAT_159_CONCRETE` | `MID,RO,,INCRE,IRATE,ERODE,RECOV,ITRACT` / optional PRED / `FPC,DAGG,UNITS`. IRATE=0 or 1. UNITS=0…4, with 4 for Pa, m, s. |
 | `*MAT_CSCM`, `*MAT_159` | Same first card. Accepts the generated-property layout above or explicit PRED, shear surface, Rubin factors, cap, damage and optional rate data. See [CSCM parameters](src/common/cscm.hpp). |
-| `*MAT_ADD_EROSION` | Solid MID, EXCL, MXPRES, MNEPS, EFFEPS, VOLEPS, NUMFIP, NCS / MNPRES, SIGP1, SIGVM, MXEPS, EPSSH, SIGTH, IMPULSE, FAILTM. Leave SIGTH and IMPULSE inactive. NCS=1…10 counts concurrent criteria. |
+| `*MAT_JOHNSON_COOK`, `*MAT_015` | [Rate, temperature, damage and spall](#johnsoncook-metal). |
+| `*MAT_SOIL_AND_FOAM`, `*MAT_005` | Compaction table or LCUR and pressure-dependent shear strength. |
+| `*MAT_MOHR_COULOMB`, `*MAT_173` | Principal stress return with non-associated dilation and optional tensile cutoff. |
+| `*MAT_DRUCKER_PRAGER`, `*MAT_193` | Smooth cone and apex. See the [pressure convention](#geotechnical-solids). |
+| `*MAT_GEOLOGIC_CAP_MODEL`, `*MAT_025` | Shear envelope, tension cutoff and hardening elliptical cap. |
+| `*EOS_LINEAR_POLYNOMIAL`, `*EOS_GRUNEISEN`, `*EOS_TABULATED_COMPACTION` | Independent solid pressure via [EOSID](#independent-solid-eos). |
+| `*MAT_ADD_EROSION` | Solids and Johnson–Cook sections. MID, EXCL, MXPRES, MNEPS, EFFEPS, VOLEPS, NUMFIP, NCS / MNPRES, SIGP1, SIGVM, MXEPS, EPSSH, SIGTH, IMPULSE, FAILTM. Leave SIGTH and IMPULSE inactive. NCS=1…10 counts concurrent criteria. |
 | `*MAT_RIGID`, `*MAT_020` | `MID,RO,E,PR` / `CMO,CON1,CON2`. Rigid solids, beams and shells contribute mass and inertia. CMO=0 gives no locks. CMO=1 uses global locks described below. |
 | `*MAT_CABLE_DISCRETE_BEAM`, `*MAT_071` | `MID,RO,E,LCID,F0,TMAX,TRAMP,LREAD`. Use E or an LCID stress–strain law. TRAMP ramps prestress F0. TMAX and LREAD are metadata. |
 | `*MAT_SPRING_ELASTIC`, `*MAT_S01` | MID and stiffness. |
@@ -168,11 +174,137 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 | `*DATABASE_HISTORY_SOLID`, `*DATABASE_HISTORY_SOLID_SET`, `*DATABASE_HISTORY_BEAM`, `*DATABASE_HISTORY_BEAM_SET`, `*DATABASE_HISTORY_SHELL`, `*DATABASE_HISTORY_SHELL_SET` | Lists of EIDs or corresponding set IDs for elout. Direct and expanded selections are combined and deduplicated. |
 | `*DATABASE_CROSS_SECTION_PLANE` | `PSID,X1,Y1,Z1,X2,Y2,Z2`. Normal points from the first point to the second. PSID=0 includes the whole model. Coincident legacy Y cuts may merge. |
 | `*INTERFACE_SPRINGBACK_LSDYNA` | Requests whole-model ASCII `dynain` at termination, including when no data card follows. `--save-dynain` overrides the destination. |
-| `*INITIAL_STRESS_SOLID` | `EID,NINT,NHISV,LARGE,IVEFLG`. NINT=1, 2 or 8. For NHISV=0/1 the reader imports stress and effective plastic strain and skips the optional extra slot. History layouts 5, 8 (IVEFLG=1) and 28 carry J2, K&C and CSCM state. |
-| `*INITIAL_STRESS_BEAM` | `EID,RULE,NPTS,LOCAL,LARGE,NHISV,NAXES`. Axial export uses RULE=1, NPTS=1, LOCAL=1, LARGE=1, NHISV=2 and NAXES=0. Fiber export uses `2,NPTS,0,1,5,12` with the section's fiber count. |
-| `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0 or 5, NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
+| `*INITIAL_STRESS_SOLID` | `EID,NINT,NHISV,LARGE,IVEFLG`. NINT=1, 2 or 8. For NHISV=0/1 the reader imports stress and effective plastic strain and skips the optional extra slot. History layouts 5, 8 (IVEFLG=1) and 28 carry J2, K&C and CSCM state. [M13 fields](#history-restart-and-output) extend NHISV per point. |
+| `*INITIAL_STRESS_BEAM` | `EID,RULE,NPTS,LOCAL,LARGE,NHISV,NAXES`. Axial export uses RULE=1, NPTS=1, LOCAL=1, LARGE=1, NHISV=2 and NAXES=0. Fiber export uses `2,NPTS,0,1,5,12` with the section's fiber count. Add five fields for MAT_015. |
+| `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0, 5 or 10 (MAT_015), NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
 
 For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
+
+## M13 materials and equations of state
+
+Use the structural solver (`--deck` or `StructuralModel<T>`). The two [examples](examples/) use m, kg, s, Pa and K. Stress is positive in tension, pressure is positive in compression, $p=-\mathrm{tr}(\sigma)/3$, $J_2=\mathbf{s}:\mathbf{s}/2$ and $q=\sqrt{3J_2}$. Material angles are in radians.
+
+`*PART` takes `PID,SECID,MID,EOSID,HGID`. Blank or zero EOSID selects the material's volumetric law. A positive value references a unique EOS card, including a card defined later in the file. Two parts sharing a MID can use different pressure laws. The reader and `--check-deck` reject missing references, duplicate IDs, invalid constants and inconsistent table lengths.
+
+The [solid update](src/common/material_dispatch.hpp) uses ordinary functions and tagged parameters on CPU and CUDA. It rotates the old stress, returns the deviatoric stress, computes EOS pressure and recombines $\sigma=\mathbf{s}-p\mathbf{I}$ before testing fracture, spall and [erosion](src/common/failure.hpp). Pressure-sensitive soil updates iterate from the same committed state when EOS pressure depends on plastic work. Existing K&C and CSCM returns retain their internal pressure dependence when an independent EOS replaces the mean stress. Leave EOSID blank for their original calibrated volumetric response.
+
+### Johnson–Cook metal
+
+`*MAT_015` and `*MAT_JOHNSON_COOK` accept the following cards. The last two supply heating, spall and fracture data.
+
+```text
+MID,RO,G,E,PR,DTF,VP,RATEOP
+A,B,N,C,M,TM,TR,EPSO
+CP,PC,SPALL,IT,D1,D2,D3,D4
+D5,C2/P,EROD,EFMIN,NUMINT,K,EPS1
+```
+
+With EOSID and positive G, the solver derives elastic constants from G and the reference EOS bulk modulus. Otherwise supply E and PR, giving $K=E/[3(1-2\nu)]$. Defaults are EPSO=1, TR=293, EFMIN=1e−6 and TM=1800 when M=0. For M>0 supply TM greater than TR. The supported rate option has VP=RATEOP=C2/P=0. Nonzero alternatives are rejected. DTF, IT, EROD, NUMINT, K and EPS1 have no effect in this implementation.
+
+The [return mapping](src/common/johnson_cook.hpp) uses a bracketed Newton solve for the equivalent plastic strain increment $d$. For a solid, $q_{trial}-3Gd=Y$. Define $r=\ln\max(1,d/(\Delta t\,\mathrm{EPSO}))$ and $T^*=\mathrm{clamp}((T-T_r)/(T_m-T_r),0,1)$. The flow stress is
+
+$$Y=[A+B(\bar\varepsilon_p+d)^n](1+Cr)[1-(T^*)^m].$$
+
+M=0 disables thermal softening. The solve uses the committed temperature. For CP>0 the accepted update adds $0.9qd/(\rho C_p)$ to the temperature once. Any nonzero D coefficient enables fracture. With $\eta=\mathrm{clamp}(-p/\max(q,1\,\mathrm{Pa}),-1.5,3)$, the accumulated damage increment uses the updated temperature,
+
+$$\Delta D=\frac{d}{\max(\mathrm{EFMIN},(D_1+D_2\exp(D_3\eta))(1+D_4r)(1+D_5T^*))}.$$
+
+D≥1 fails the point. With SPALL active and PC<0, p<PC also fails the point and sets D to at least one. The independent `*MAT_ADD_EROSION` card can trigger deletion without fracture coefficients. Solid deletion defaults to the first failed point. In shells and beams a failed layer or fiber stops carrying stress. Section deletion requires all points to fail unless an active erosion card supplies NUMFIP.
+
+Shell ELFORM 2 and 4 enforce plane stress. Beam ELFORM 1, 2 and 3 use the section's axial and shear components. Each section point solves the reduced yield equation with distinct normal and shear denominators. For a Johnson–Cook section an EOS reference can supply the elastic moduli. Independent volume and energy evolution applies to solids only.
+
+### Independent solid EOS
+
+The [EOS engine](src/common/eos.hpp) accepts these names and their numeric aliases. Slashes separate cards. V0 defaults to 1 and E0 to 0.
+
+| Keyword | Fields |
+|---|---|
+| `*EOS_LINEAR_POLYNOMIAL`, `*EOS_001`, `*EOS_1` | `EOSID,C0,C1,C2,C3,C4,C5,C6 / E0,V0` |
+| `*EOS_GRUNEISEN`, `*EOS_004`, `*EOS_4` | `EOSID,C,S1,S2,S3,GAMAO,A,E0 / V0` |
+| `*EOS_TABULATED_COMPACTION`, `*EOS_008`, `*EOS_8` | `EOSID,GAMA,E0,V0 / EV1…EV10 / C1…C10 / T1…T10 / K1…K10` |
+
+Let $J$ be the current to initial element volume ratio, $V=V_0J$, $\mu=1/V-1$ and $p=p_c+A(\mu)E$. With $\Delta V=V^{n+1}-V^n$, the local energy per reference volume follows the M13 update
+
+$$ E^{n+1}=\frac{E^n-\tfrac12 p^n\Delta V+\Delta W_{dev}}{1+\tfrac12 A(\mu)\Delta V}. $$
+
+The numerator includes irreversible deviatoric work, $qd(V^n+V^{n+1})/2$ for Johnson–Cook. The solver rejects nonpositive volume or energy denominator. Global internal energy comes from integrated stress work, including recoverable work. The EOS energy slot alone cannot be used to check global energy conservation.
+
+* **Linear polynomial.** $p_c=C_0+C_1\mu+C_2\mu^2+C_3\mu^3$ and $A=C_4+C_5\mu+C_6\mu^2$. In tension only the C2 and C6 terms drop out.
+* **Grüneisen.** Set $b=\rho_0 C^2$, $x=\mu/(1+\mu)$, $a$ equal to input field A and $A(\mu)=\gamma_0+a\mu$. In compression use $d_s=\max(0.05,1-\mu[(S_1-1)+S_2x+S_3x^2])$ and $p_c=b\mu[1+(1-\gamma_0/2)\mu-a\mu^2/2]/d_s^2$. In tension $p_c=b\mu$. The CFL estimate uses $K_{eff}=\max(b,(1+\mu)\partial p/\partial\mu)$ at fixed E, including the derivative of the guarded branch.
+* **Tabulated compaction.** Supply 2–10 matching entries per row, starting at EV=0 and extending to negative log volumes. Reverse order is accepted. Let $e=\ln V$ and $e_m$ be the most compressive value reached. New loading follows $C(e)+\gamma T(e)E$. Unloading and reloading use $C(e_m)+\gamma T(e_m)E-K(e_m)(e-e_m)$ with a zero tensile cutoff until the loading curve is reached again. Interpolation is piecewise linear.
+
+### Geotechnical solids
+
+[Four soil models](src/common/geotech.hpp) support Hex8, Tet4 and Wedge6. Use consistent stress units throughout, including the pressure table and cohesion. Supply $G>0$, $-1<\nu<0.5$ where applicable.
+
+| Keyword | Fields in card order |
+|---|---|
+| `*MAT_005`, `*MAT_SOIL_AND_FOAM` | `MID,RO,G,KUN,A0,A1,A2,PC / VCR,REF,LCUR / EPS1…EPS10 / P1…P10` |
+| `*MAT_173`, `*MAT_MOHR_COULOMB` | `MID,RO,G,PR,,PHI,CVAL,PSI / TVAL,ET` |
+| `*MAT_193`, `*MAT_DRUCKER_PRAGER` | `MID,RO,G,PR,,PHIC,CVAL,PSI` |
+| `*MAT_025`, `*MAT_GEOLOGIC_CAP_MODEL` | `MID,RO,BULK,G,ALPHA,THETA,GAMMA,BETA / R,D,W,X0,C,NPLOT / TOFF` |
+
+**Soil and Foam.** Supply 2–10 points inline or by LCUR. Either consistent sign of compressive strain is accepted. The solver interpolates nonnegative pressures against absolute table strain. For VCR=0 the maximum of $-\ln J$ anchors the unloading/reloading line of slope KUN. VCR=1 follows the loading curve in compression. PC≤0 bounds the tensile pressure. The deviatoric return enforces $J_2\le\max(0,A_0+A_1p+A_2p^2)$. REF is reserved.
+
+**Mohr–Coulomb.** Ordered principal stresses satisfy $\sigma_1\ge\sigma_2\ge\sigma_3$. The yield function is $(\sigma_1-\sigma_3)+(\sigma_1+\sigma_3)\sin\varphi-2c\cos\varphi$. The flow direction uses $\psi$. The return selects the main plane, either repeated-principal-stress edge or the tensile apex $c\cot\varphi$, then rotates back to global axes. Optional TVAL adds a maximum-principal-stress cutoff. A blank TVAL leaves the natural apex. ET is the cohesion slope against equivalent plastic strain.
+
+**Drucker–Prager convention.** For this MAT_193 subset the pressure argument is the mean compressive stress. The input angle PHIC is $\varphi$. The smooth return and the apex use
+
+$$\sqrt{J_2}-\alpha_\varphi p-k_c\le0,\qquad
+\alpha_\varphi=\frac{2\sin\varphi}{\sqrt3(3-\sin\varphi)},\qquad
+k_c=\frac{6c\cos\varphi}{\sqrt3(3-\sin\varphi)}.$$
+
+Replace $\varphi$ by $\psi$ in the dilation coefficient. Under positive lateral confinement $\sigma_c$, the axial stress difference at yield is $(\alpha_\varphi\sigma_c+k_c)/(1/\sqrt3-\alpha_\varphi/3)$. A convention using the compressive first invariant $I_1=3p$ requires dividing the coefficient of $p$ by three. Check this convention when transferring parameters between codes.
+
+**Geologic Cap.** With $I_1=3p$, $F_e(i)=\alpha-\gamma\exp(-\beta i)+\theta i$, $L=\max(\kappa,0)$ and $X=\kappa+R F_e(\kappa)$, the cap radius beyond L is $\sqrt{\max(0,(X-L)^2-(I_1-L)^2)}/R$. Initialization solves $X(\kappa_0)=X_0$. The return treats the tension cutoff $I_1=-\mathrm{TOFF}$ (default zero), shear envelope, shoulder and cap separately. A safeguarded scalar Newton solve on the hardening cap uses $\varepsilon_v^p=W[1-\exp(-D(X-X_0))]$ with compaction positive. C and NPLOT are metadata.
+
+M12 implicit and modal assembly use a symmetric elastic predictor for the five new laws, with the current EOS bulk modulus where active. Plastic flow and damage are evaluated in the stress update. This choice preserves a positive material stiffness for non-associated flow and thermal softening. It does not provide a consistent plastic Jacobian or guarantee convergence under arbitrary loads.
+
+### History, restart and output
+
+[`HistoryPool<T>`](src/common/history_pool.hpp) groups points of equal width in dense columns. The element offset selects the first point, and the column stride selects the field. In a mixed model an unused offset is −1. In a legacy-only model both vectors are empty with zero capacity. The CUDA path maps the values to one device buffer and the offsets to a separate index buffer only when needed.
+
+| Point | Fields in storage order |
+|---|---|
+| MAT_015 | equivalent plastic strain, D, T, plastic strain rate, maximum triaxiality |
+| MAT_005 | maximum compressive volumetric strain, equivalent plastic strain |
+| MAT_173, MAT_193 | equivalent plastic strain, plastic volume strain (dilation positive) |
+| MAT_025 | κ, equivalent plastic strain, plastic volume strain (compaction positive) |
+| Independent solid EOS | E, minimum log volume, previous V, appended after the strength fields |
+
+In C++ use `cfg.extended().jc`, `.geo` or `.eos` for optional parameters. Read a field with `state.ext_value(element, ip, field)`. The zero-based global order is solids, beams, shells. The original `State<double>`, `Material<double>`, `BeamElement<double>` and `ShellElement<double>` sizes on AppleClang arm64 remain 504, 280, 1024 and 152 bytes. Host containers have fixed descriptor costs. The pool eliminates per-element and per-point extensions on legacy models. The host selects a separate kernel instantiation for legacy phases, so they skip the extension pointers as well as the history buffers.
+
+* Structural checkpoint v6 appends a checked `EXT1` block only for nonempty history. Offsets and strides are reconstructed from the model. Existing v5 and v6 files without this block remain readable with their original models.
+* In `*INITIAL_STRESS_SOLID`, add the field counts above to the native NHISV count (0, 5 for J2, 8 for K&C or 28 for CSCM). For example, a Johnson–Cook solid with EOS has NHISV=8 and IVEFLG=0. K&C uses IVEFLG=1. Johnson–Cook axial beams use NHISV=7, fibers and shell layers use 10. These extensions are an OpenExplicit dynain convention. ASCII stage transfer has finite precision. Use binary checkpoints for exact continuation.
+* VTU `damage_or_epsp` and the solid d3plot `EffPlastStrn` channel carry peak D for Johnson–Cook with fracture or spall enabled, otherwise effective plastic strain for the new models. Shell d3plot records use layer values. Beam d3plot records report section resultants. Coordinates use physical displacement at 1×. CLI JSON reports `ext_history_bytes`, `max_solid_epsp` and Johnson–Cook extrema for models with extended history. Single-material decks also report `eos_model`.
+
+### M13 verification
+
+Run `ctest --test-dir build -R test_m13_eos_jc_geotech -V`. The [test executable](tests/test_m13_eos_jc_geotech.cpp) runs the examples and a programmatically constructed perforation case. Local AppleClang Release CPU measurements are shown below. These are numerical regression results for the stated meshes and boundary conditions. They do not establish mesh convergence or agreement with experiments or an external solver.
+
+| Quantity | FP64 | FP32 | Acceptance |
+|---|---:|---:|---|
+| Taylor final length / initial length | 0.660162 | 0.660162 | 0.65–0.85 |
+| Taylor foot radius / initial radius | 1.61128 | 1.61128 | 1.35–2.00 |
+| Taylor peak temperature rise | 103.67 K | 103.67 K | >100 K |
+| Taylor peak plastic strain | 1.02721 | 1.02720 | >0 |
+| Taylor maximum sampled energy drift | 0.018274% | 0.018283% | <2% |
+| Plate peak D / deleted cells | 1.15531 / 88 | 1.15531 / 88 | D≥1, through-hole |
+| Striker speed at 6 μs | 525.768 m/s | 525.768 m/s | between 0 and 700 m/s |
+| Pile gravity settlement | 11.873 μm | 11.873 μm | >0, 4 implicit steps |
+| Side boundary energy absorbed | 147.943 J | 147.943 J | >0 |
+| Peak soil plastic strain increment | 0.00517572 | 0.00517571 | >0 |
+| Pile head rotation estimate | 0.00161662 rad | 0.00161663 rad | magnitude >1e−5 rad |
+
+* [Taylor impact](examples/m13_taylor_jc.k) uses a quarter OFHC copper rod (32.4 mm long, 3.2 mm radius), 528 reduced-integration bricks and 190 m/s impact speed. The wall face starts at rest with zero normal displacement and free radial slip. Length and foot radius are measured at 80 μs. The energy check samples kinetic, internal and hourglass energy every 50 steps and at termination. Final kinetic energy must fall below 1% of its initial value.
+* [Plate perforation](tests/m13_engineering_cases.hpp) uses a clamped 12 × 12 × 1 mm steel plate with 12 × 12 × 3 fully integrated bricks, a guided 3 × 3 × 10 mm rigid steel striker and eroding two-pass contact. The damage parameters are (0.05, 3.44, −2.12, 0.002, 0.61). Every deleted cell must have failed by D, and the central 2 × 2 mm area must open through all three layers.
+* [Pile and soil](examples/m13_geotech_ssi.k) uses a shared-node equivalent elastic RC pile and Mohr–Coulomb soil. Gravity ramps to 9.81 m/s² by 10 ms. An explicit lateral pressure pulse peaks at 1 MPa at 10.5 ms and ends at 15 ms. At 30 ms the test computes absorbed energy as gravity work minus net external work on the side nodes and estimates bending from differential pile-head settlement.
+* Copper Grüneisen at μ=0.05, 0.15 and −0.02, the polynomial branches and tabulated compaction loops use a 1e−12 scaled tolerance. [Soil tests](tests/m13_geotech_cases.hpp) hold lateral confinement at 50, 100 and 200 kPa for Mohr–Coulomb and 50 and 150 kPa for Drucker–Prager. Peak error tolerances are 1e−10 in FP64 and 1e−5 in FP32. They also check dilation, principal stress edges, foam shear and permanent compaction, and cap hardening.
+* A [65-cell mixed mesh](tests/m13_mixed_solids.hpp) covers five formulations and thirteen material/EOS combinations. One and three CPU threads must produce identical extended histories. [Section checks](tests/m13_sections.hpp) cover all five beam and shell formulations. Johnson–Cook with EOS and Geologic Cap each require byte-identical checkpoints after a split run, ASCII history transfer within formatting precision and VTU/d3plot readback at physical scale.
+
+A host-side allocation comparison against M12 (`45625b4`) used 2³ and 16³ single-material Hex8 meshes for Elastic, J2, K&C and CSCM in both precisions. The combined sizes of the model, workspace and their live heap requests fell by 704 bytes per case after removal of duplicate concrete tables. The sum of the mapped array sizes and the device view fell by 976 bytes for Elastic/J2, 376 bytes for K&C and 632 bytes for CSCM. These byte counts exclude allocator overhead, kernel resources and any driver allocations.
+
+The CPU suite has 17 tests. CUDA builds register 18 including the device smoke test. Verified with **0 warnings** across macOS AppleClang Release (`17/17` CTest + ASan/UBSan), Ubuntu `g++ 13.3` (`-Wall -Wextra -Wpedantic -Werror`), and `dell-4080` (Windows MSVC 14.38 `/W4` + NVCC 12.1 `sm_89`, NVIDIA RTX 4080): on the RTX 4080, CUDA `FP64` and `FP32` reproduced CPU `FP64`/`FP32` to 6 significant digits across Taylor impact (`L/L0=0.660162`, `R/R0=1.61128`, `dT=103.67 K`), eroding plate perforation (`88` eroded cells, residual `525.768 m/s`), and pile–soil SSI (`NRB=147.943 J`, `soil epsp=0.00517572`).
 
 ## M12 implicit analysis and phase transfer
 
@@ -510,7 +642,7 @@ reload.k
 
 The file supplies `*NODE` coordinates in I8 + 3E16.8 format. In OpenExplicit, a generated dynain can override the original coordinates by ID. For exchange with another reader, supply topology without duplicate node definitions. Deleted elements appear under `*DELETE_ELEMENT_SOLID`, `_BEAM` or `_SHELL` and have no initial stress record.
 
-* `*INITIAL_STRESS_SOLID` stores one point for reduced Hex8 and Tet4, two for Wedge6 and eight for fully integrated Hex8. The material history counts are 0 for elastic, 5 for J2 and MAT_024 backstress, 8 for K&C and 28 for CSCM.
+* `*INITIAL_STRESS_SOLID` stores one point for reduced Hex8 and Tet4, two for Wedge6 and eight for fully integrated Hex8. The material history counts are 0 for elastic, 5 for J2 and MAT_024 backstress, 8 for K&C and 28 for CSCM. Add the [M13 history fields](#history-restart-and-output) for the new materials and EOS.
 * `*INITIAL_STRESS_BEAM` stores fiber stresses, plastic strain, backstress and end axes (60 values for four Hughes–Liu fibers), axial stress for trusses or axial force for cables.
 * `*INITIAL_STRESS_SHELL` uses one plane, the layer count, history count, NTENSR and LARGE. Each layer carries its natural thickness coordinate, global stress, plastic strain and optional backstress. The reader rotates to the receiving frame and interpolates between supplied layers when needed.
 
@@ -664,7 +796,7 @@ ctest --test-dir build -C Release -R test_m6_dynamic_blast --output-on-failure -
 - `*MAT_024` / `*MAT_PIECEWISE_LINEAR_PLASTICITY` accepts LCSS, inline EPS/ES pairs or SIGY and ETAN, in that order. Hardening curves must start at zero plastic strain. The final slope continues beyond the last point. LCSR overrides Cowper–Symonds, and rate curves hold their endpoint values. For VP=0 the steel update scales the current yield surface with the full symmetric rate, √(2 d:d / 3). The same update supports SRC and SRP on `*MAT_003`. FAIL and FS apply to equivalent plastic strain at a solid point or beam fiber.
 - `*MAT_072R3` reads LCRATE from field 6 of card 3. A curve with a negative branch uses negative rates in tension. The enhancement factor is at least one and scales the pressure axis, deviatoric strength and tensile cutoff.
 - `*MAT_CSCM_CONCRETE` uses a control card, PRED, then FPC, DAGG, UNITS. Nonpositive DAGG selects 19 mm. The unit indices 0 through 4 select GPa/mm/ms, MPa/mm/ms, MPa/mm/s, psi/in/s and Pa/m/s. Use consistent density, geometry, time and loading throughout the deck. The model converts the generated constants only. `*MAT_CSCM` and `*MAT_159` accept explicit shear, Rubin, cap, fracture energy and rate cards. The [CSCM implementation](src/common/cscm.hpp) uses the [FHWA equations](https://www.fhwa.dot.gov/publications/research/infrastructure/pavements/05062/chapt2b.cfm), a moving cap, a closest-point iteration over pressure and Lode angle, Duvaut–Lions relaxation, and a crack-band length of ∛V₀. The local integration uses at most 256 substeps per cycle. PRED initializes damage. ERODE above 1 requires both damage ≥ 0.99 and maximum logarithmic strain ≥ ERODE − 1.
-- `*MAT_ADD_EROSION` checks MXPRES, MNPRES, SIGP1, SIGVM, MXEPS, MNEPS, EFFEPS, VOLEPS, EPSSH and FAILTM on solids. Zero and EXCL omit a criterion. Pressure is positive in compression. VOLEPS uses signed log volume change, EPSSH the largest principal strain difference. EFFEPS uses equivalent plastic strain for steel and CSCM, and effective logarithmic strain otherwise. NCS counts simultaneous criteria. NUMFIP selects how many failed points delete the cell, with a default of one. For eight-point solids, 4, −50 and 0.5 all select four points. Partial failures persist. The solver retains lumped mass after deletion.
+- `*MAT_ADD_EROSION` checks MXPRES, MNPRES, SIGP1, SIGVM, MXEPS, MNEPS, EFFEPS, VOLEPS, EPSSH and FAILTM on solids and Johnson–Cook sections. Zero and EXCL omit a criterion. Pressure is positive in compression. VOLEPS uses signed log volume change, EPSSH the largest principal strain difference. EFFEPS uses equivalent plastic strain for steel, CSCM and M13 materials, and effective logarithmic strain otherwise. NCS counts simultaneous criteria. NUMFIP selects how many failed points delete the cell, with a default of one. For eight-point solids, 4, −50 and 0.5 all select four points. Partial failures persist. The solver retains lumped mass after deletion.
 
 ### Excitation and boundaries
 

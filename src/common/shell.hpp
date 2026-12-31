@@ -299,7 +299,7 @@ template<int N, class T>
 FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
                                      const Vec<T>* v, const Vec<T>* omega, double dt,
                                      ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                     const TimePoint* points, double* hg_work) {
+                                     const TimePoint* points, double* hg_work,jc_detail::Section<T> jc) {
     Geometry<T> g(x,N);
     if (!(g.length>0)) return 0;
     const T d=T(dt), area=g.area;
@@ -340,19 +340,21 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
     const T sh=root(e.shrf);
     for (int k=0; k<e.nip; ++k) {
         auto& ip=s.ip[k];
-        if (m.failed(ip.epsp)) continue;
+        if (m.failed(ip.epsp) || jc.failed(k)) continue;
         const auto q=layer(e.nip,k,e.lobatto);
         const T z=e.h*T(.5*q.z), weight=e.h*T(.5*q.w)*area;
-        if (dt>0)
-            plane_stress(ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt,points);
-        if (m.failed(ip.epsp)) continue;
+        if (dt>0) {
+            if (jc.law) jc.shell(k,ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt);
+            else plane_stress(ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt,points);
+        }
+        if (m.failed(ip.epsp) || jc.failed(k)) continue;
         ++active;
         const Vec<T> stress{ip.stress[0],ip.stress[1],ip.stress[3]};
         NF=NF+stress*weight;
         M=M+stress*(weight*z);
         Q=Q+Vec<T>{ip.stress[5],ip.stress[4],0}*(weight*sh);
     }
-    if (!active) { alive=0; return DBL_MAX; }
+    if (jc.removed(active,e.nip)) { alive=0; return DBL_MAX; }
 
     // Projected Belytschko-Tsay hourglass modes are orthogonal to affine
     // velocity and angular velocity fields, also on non-parallelograms.
@@ -438,12 +440,12 @@ template<class T>
 FHY_HD inline double advance_shell(const ShellElement<T>& e, const Vec<T>* x,
                                    const Vec<T>* v, const Vec<T>* omega, double dt,
                                    ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                   const TimePoint* points=nullptr, double* hg_work=nullptr) {
+                                   const TimePoint* points=nullptr, double* hg_work=nullptr, jc_detail::Section<T> jc={}) {
     out={};
     if (!alive) return DBL_MAX;
     return e.count==4
-        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work)
-        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work);
+        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc)
+        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc);
 }
 
 } // namespace fhy

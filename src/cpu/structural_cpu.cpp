@@ -24,7 +24,7 @@ struct Cpu {
     Cpu(const View<T>& view, int threads)
         : v(view), pool(threads), minima(std::min(pool.num_threads(),v.wave_count())) {}
 
-    template<Phase P>
+    template<Phase P,bool Extended=false>
     void launch(int count, bool reset=false) {
         // Waking workers for every small nodal or contact phase costs more
         // than the work on the verification column. Constitutive updates
@@ -34,9 +34,9 @@ struct Cpu {
                                   P==Phase::Build3D || P==Phase::Detect3D ||
                                   P==Phase::Apply3D || P==Phase::Order3D ? 128 : 512;
         if (count < threshold) {
-            for (int i=0; i<count; ++i) v.template run<P>(i,reset);
+            for (int i=0; i<count; ++i) v.template run<P,Extended>(i,reset);
         } else {
-            pool.parallel_for(count,[&](int i, int){ v.template run<P>(i,reset); });
+            pool.parallel_for(count,[&](int i, int){ v.template run<P,Extended>(i,reset); });
         }
     }
 

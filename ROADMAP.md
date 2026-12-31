@@ -82,11 +82,16 @@
 - [x] 块移位反演 Lanczos、线性屈曲、`eigout` / `d3eigv`、曲线控制的内存交接、结构检查点 v6 和终态残余模态。
 - [x] [R12 悬臂梁对照与混凝土冲击测试](STRUCTURAL.md#m12-verification)：完成 macOS AppleClang、Ubuntu GCC 13 `-Werror` 与 NVIDIA RTX 4080（MSVC `/W4` + NVCC 12.1 零告警、GPU PCG 实测）全平台验收，且 `d3eigv` 已在 ParaView 6.2.0 (`vtkLSDynaReader`) 零报错读取全部 10 阶模态。
 
-## M13–M16 · v2.0 Kernel-First 路线
+## M13 · 冲击材料、独立状态方程与岩土相互作用（`v1.5.0`）
+
+- [x] 偏应力、EOS 和失效判定分层。按材料所需字段组织积分点历史，接入结构检查点 v6、dynain、VTU 和 d3plot。
+- [x] Johnson–Cook 实体、壳与梁，三种独立 EOS，以及土与泡沫、Mohr–Coulomb、Drucker–Prager 和地质盖帽实体。
+- [x] 完成 macOS AppleClang（17/17 CTest + ASan/UBSan）、Ubuntu GCC 13 `-Werror` 与 NVIDIA RTX 4080（MSVC `/W4` + NVCC 12.1 零告警、CPU↔CUDA `FP64/FP32` 6 位有效数字一致）全平台[解析与工程回归](STRUCTURAL.md#m13-verification)，覆盖 Taylor 杆、薄板侵彻、重力预压后桩土侧向加载与重启。
+
+## M14–M16 · v2.0 Kernel-First 路线
 
 优先在 CLI 内核逐段打通广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
 
-- [ ] **M13 · `v1.5.0`** 三层解耦材料内核（偏本构 × EOS × 失效 + SoA `HistoryPool`）、`*MAT_015` Johnson-Cook + `*EOS_{GRUNEISEN,LINEAR_POLYNOMIAL,TABULATED_COMPACTION}` 与岩土族（`*MAT_005/173/193/025`）。
 - [ ] **M14 · `v1.7.0`** 超弹性橡胶（`*MAT_027/077_O`）、吸能泡沫（`*MAT_063/057`）、复合材料层合壳（`*MAT_054/055` + `*PART_COMPOSITE`）与脆性损伤（`*MAT_096`）。
 - [ ] **M15 · `v1.9.0`** 热-力双向耦合（绝热温升 + 隐式向后欧拉热传导 + 热膨胀 + 温度折减 + `thout`）与饱和岩土孔压-有效应力耦合（Biot $u$-$p$）。
 - [ ] **M16 · `v2.0.0`** 动态 CUDA 插件拆分（`openexplicit_cuda.{dll,so}`，无 N 卡零崩溃退回 CPU）与 **OpenExplicit Desktop**（Tauri v2 类 LS-Run 跨平台软件，三端安装包自动发布）。

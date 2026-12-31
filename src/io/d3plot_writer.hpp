@@ -348,11 +348,18 @@ class D3plotWriter {
         // Global stresses: mid, inner, outer, then remaining section points.
         // NIP=2 has no middle station, so use its symmetric mean.
         const int mid=e.nip/2;
+        const auto law=m.shell_jc.find(i);
+        const auto scalar=[&](int k) {
+            if (law!=m.shell_jc.end() && law->second.deletable())
+                return s.ext_value(m.solid.element_count()+int(m.beams.size())+i,k,1);
+            return h.ip[k].epsp;
+        };
         const auto write_layer=[&](int k,bool average=false) {
             auto p=h.ip[k];
+            p.epsp=scalar(k);
             if (average) {
                 for (int j=0; j<6; ++j) p.stress[j]=T(.5)*(p.stress[j]+h.ip[0].stress[j]);
-                p.epsp=T(.5)*(p.epsp+h.ip[0].epsp);
+                p.epsp=T(.5)*(p.epsp+scalar(0));
             }
             const auto& r=g.frame;
             rotate_tensor(p.stress,{r.x.x,r.y.x,r.z.x},{r.x.y,r.y.y,r.z.y},{r.x.z,r.y.z,r.z.z});
@@ -389,7 +396,7 @@ class D3plotWriter {
             const auto& cfg=m.material(i);
             for (T v : h.stress) out.real(v);
             out.real(cfg.material==MaterialModel::KCConcrete ? kc_delta(cfg.kc,h.kc.lam) :
-                     cfg.material==MaterialModel::CSCM ? h.cscm.damage : h.epsp);
+                     cfg.material==MaterialModel::CSCM ? h.cscm.damage : solid_scalar(m,s,i));
         }
         for (const auto& cell : beams) {
             const int i=cell.index;

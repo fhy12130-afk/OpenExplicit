@@ -206,7 +206,7 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         const auto& h=s.solid_state[e];
         const int pid=m.solid_part_id.empty() ? 1 : m.solid_part_id.at(e);
         grid.add_solid(mesh,e,external_id(m.solid_ids,e),vtk_detail::hex(m.material(e),pid,
-                       s.solid_alive[e]!=0,h.stress,h.kc.lam,h.epsp,h.cscm.damage));
+                       s.solid_alive[e]!=0,h.stress,h.kc.lam,solid_scalar(m,s,e),h.cscm.damage));
     }
     for (std::size_t e=0; e<eb; ++e) {
         const auto& b=m.beams[e];
@@ -222,6 +222,9 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         }
         grid.finish_cell(3,external_id(m.beam_ids,e),mat.elform==6 ? vtu_detail::Cable : vtu_detail::Beam,
                          vtk_detail::line(pid,s.beam_alive[e]!=0,h,mat),axial);
+        const auto law=m.beam_jc.find(int(e));
+        if (law!=m.beam_jc.end() && law->second.deletable())
+            grid.damage.back()=jc_peak(s,int(es+e),mat.fiber_count());
     }
     for (std::size_t e=0; e<m.discrete.size(); ++e) {
         const int pid=m.discrete_part_id.empty() ? 4 : m.discrete_part_id.at(e);
@@ -236,6 +239,9 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         for (int j=0; j<h.count; ++j) grid.connectivity.push_back(beam_index.at(h.node[j]));
         grid.finish_cell(h.count==3 ? 5 : 9,external_id(m.shell_ids,e),vtu_detail::Shell,
                          vtk_detail::shell(pid,s.shell_alive[e]!=0,s.shell_state[e],h.nip,h.lobatto));
+        const auto law=m.shell_jc.find(int(e));
+        if (law!=m.shell_jc.end() && law->second.deletable())
+            grid.damage.back()=jc_peak(s,int(es+eb+e),h.nip);
     }
     for (std::size_t e=0; e<m.point_masses.size(); ++e) {
         const auto& p=m.point_masses[e];

@@ -147,6 +147,10 @@ struct Assembly {
         const int nodes[]={b.a,b.b};
         inertia(nodes,2,reference_beam_mass(m,e),beam_gyration2(mat));
         if (!old.beam_alive[e]) return;
+        jc_detail::Section<T> jc{};
+        const auto law=m.beam_jc.find(int(e));
+        if (law!=m.beam_jc.end())
+            jc={&law->second,next.history_view().point(m.solid.element_count()+int(e),5),next.step.time};
         const auto& history=old.beam_state[e];
         auto& state=next.beam_state[e];
         auto& alive=next.beam_alive[e];
@@ -172,7 +176,7 @@ struct Assembly {
         Vec<T> de[32]{};
         if (nonlinear || mat.elform==6) {
             const T idt=dt>0 ? T(1/dt) : T(0);
-            advance_beam(b,chord,da*idt,db*idt,dt,state,alive,f,table,next.step.time);
+            advance_beam(b,chord,da*idt,db*idt,dt,state,alive,f,table,next.step.time,jc);
             if (!axial) op.frame=state.frame;
             // Only a yielding fiber needs its converged local strain to
             // differentiate the return mapping.
@@ -193,10 +197,11 @@ struct Assembly {
         } else {
             for (int k=0;k<mat.fiber_count();++k) {
                 de[k]=op.apply(du,da,db,beam_fiber_offset(mat,k));
-                beam_return(state.point(k),de[k],mat,dt,table);
+                if (jc.law) jc.fiber(k,state.point(k),mat,de[k],dt);
+                else beam_return(state.point(k),de[k],mat,dt,table);
             }
             if (!axial) state.frame=op.frame;
-            advance_beam(b,chord,{},{},0,state,alive,f,table,next.step.time);
+            advance_beam(b,chord,{},{},0,state,alive,f,table,next.step.time,jc);
             // Keep the linear virtual-work frame fixed, but commit the
             // actual directors and length. Otherwise the next explicit
             // drift would count the entire linear preload a second time.
@@ -228,6 +233,9 @@ struct Assembly {
                 const double strain=(length-history.reference)/history.reference;
                 if (state.fiber[0].stress.x>0 || strain>=0)
                     C[0][0]=mat.cable.begin==mat.cable.end ? mat.E : slope(mat.cable,table,strain);
+            } else if (jc.law) {
+                if (jc.failed(k)) continue;
+                C[0][0]=mat.E; C[1][1]=C[2][2]=mat.shear();
             } else fiber_modulus(mat,history.point(k),state.point(k),de[k],dt,table,C);
             Vec<T> B[12]{};
             for (int i=0;i<12;++i) {
@@ -319,13 +327,17 @@ struct Assembly {
         }
         ShellForces<T> f{};
         double hg=0;
-        const double shell_dt=advance_shell(h,mid,v,omega,dt,state,alive,f,table,&hg);
+        jc_detail::Section<T> jc{};
+        const auto law=m.shell_jc.find(int(e));
+        if (law!=m.shell_jc.end())
+            jc={&law->second,next.history_view().point(m.solid.element_count()+int(m.beams.size()+e),5),next.step.time};
+        const double shell_dt=advance_shell(h,mid,v,omega,dt,state,alive,f,table,&hg,jc);
         stable=std::min(stable,shell_dt);
         if (!(shell_dt>0))
             throw implicit_detail::InvalidGeometry();
         // The midpoint strain increment is objective under a rigid spin.
         // Evaluate virtual work with gradients at the trial configuration.
-        if (nonlinear && dt>0 && !(advance_shell(h,x,v,omega,0,state,alive,f,table)>0))
+        if (nonlinear && dt>0 && !(advance_shell(h,x,v,omega,0,state,alive,f,table,nullptr,jc)>0))
             throw implicit_detail::InvalidGeometry();
         for (int a=0;a<h.count;++a) resistance(h.node[a],f.force[a],f.moment[a]);
         if (setup && e<setup->shell_force.size()) setup->shell_force[e]=f;
@@ -352,7 +364,7 @@ struct Assembly {
         for (int k=0;k<h.nip;++k) {
             const auto& p=state.ip[k];
             if (h.mat.failed(p.epsp)) continue;
-            yielding|=p.epsp>committed.ip[k].epsp;
+            yielding|=!jc.law && p.epsp>committed.ip[k].epsp;
             const double w=.5*h.h*g.area*shell_detail::layer(h.nip,k,h.lobatto).w;
             sx+=w*p.stress[0]; sy+=w*p.stress[1]; txy+=w*p.stress[3];
         }
@@ -371,8 +383,15 @@ struct Assembly {
         elastic.mat.etan=0;
         ShellState<T> virgin{};
         virgin.area=state.area;
-        for (int k=0;k<h.nip;++k)
+        for (int k=0;k<h.nip;++k) {
             if (h.mat.failed(state.ip[k].epsp)) virgin.ip[k].epsp=state.ip[k].epsp;
+            // The unit-response test must omit failed layers without
+            // evolving the committed JC state or yielding an intact layer.
+            if (jc.failed(k)) {
+                elastic.mat.fs_fail=std::numeric_limits<T>::max();
+                virgin.ip[k].epsp=elastic.mat.fs_fail;
+            }
+        }
         double local[24][24]{};
         for (int j=0;j<6*h.count;++j) {
             const int a=j/6;

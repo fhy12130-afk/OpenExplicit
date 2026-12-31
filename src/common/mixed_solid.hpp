@@ -2,6 +2,7 @@
 
 #include "erosion.hpp"
 #include <cmath>
+#include <cstdint>
 
 namespace fhy {
 
@@ -117,7 +118,7 @@ FHY_HD inline Geometry<T> wedge(const Vec<T>* x) {
 template<class T>
 FHY_HD inline kc_detail::CenterJacobian center(SolidForm form, const Vec<T>* x) {
     // The same omitted scale factors cancel in J J_ref^{-1}.
-    Vec<double> y[6];
+    Vec<double> y[6]{};
     const int n = form==SolidForm::Wedge6_2Pt ? 6 : 4;
     for (int i=0; i<n; ++i) y[i] = {double(x[i].x),double(x[i].y),double(x[i].z)};
     if (n==4) return {y[1]-y[0],y[2]-y[0],y[3]-y[0]};
@@ -135,10 +136,10 @@ FHY_HD inline T trace(int n, const Vec<T>* v, const Geometry<T>& g) {
 // A B-bar update. Use the projected trace only in the spherical strain.
 // For selective quadrature the matching hydrostatic force uses the same
 // common gradients. The deviatoric contribution uses the point gradients.
-template<class T>
+template<class T,bool Extended=true>
 FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
                                 const Geometry<T>& bulk, T trace_value, T volume, T length,
-                                const Material<T>& m, double dt, State<T>& s, Vec<T>* f) {
+                                const Material<T>& m, double dt, State<T>& s, Vec<T>* f, SolidHistory<T> ext) {
     Vec<T> lx{}, ly{}, lz{};
     for (int i=1; i<n; ++i) {
         const auto dv = v[i]-v[0], b = point.grad[i];
@@ -152,10 +153,10 @@ FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
     lz.z += delta;
     T q;
     const double speed = (m.kc || m.cscm)
-        ? advance_point<false,true,true>(lx,ly,lz,volume,length,point.volume,m,dt,s,q)
+        ? advance_point<false,true,true,T,Extended>(lx,ly,lz,volume,length,point.volume,m,dt,s,q,ext)
         : m.model==MaterialModel::J2Plastic
-          ? advance_point<true,false,true>(lx,ly,lz,volume,length,point.volume,m,dt,s,q)
-          : advance_point<false,false,true>(lx,ly,lz,volume,length,point.volume,m,dt,s,q);
+          ? advance_point<true,false,true,T,Extended>(lx,ly,lz,volume,length,point.volume,m,dt,s,q,ext)
+          : advance_point<false,false,true,T,Extended>(lx,ly,lz,volume,length,point.volume,m,dt,s,q,ext);
     const T* a = s.stress;
     const T mean = (a[0]+a[1]+a[2])/T(3);
     const Vec<T> xx{a[0]-mean,a[3],a[5]}, yy{a[3],a[1]-mean,a[4]}, zz{a[5],a[4],a[2]-mean};
@@ -201,18 +202,22 @@ FHY_HD inline bool solid_erodes(SolidForm form, const Vec<T>* x, const Vec<T>* r
                                   volume,V0,voleps,mxeps);
 }
 
-template<class T>
+template<class T,bool Extended=true>
 FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>* v,
                                    const Geometry<T>& g, const Material<T>& m, double dt,
                                    State<T>& s, Vec<T>* force, State<T>* ips,
                                    double nodal_rate=0., double nodal_ev=0.,
-                                   const Vec<T>* ref=nullptr, double time=0.) {
+                                   const Vec<T>* ref=nullptr, double time=0., SolidHistory<T> ext={}) {
+    if constexpr (Extended) {
+        if (ext.law && !(ext.volume_ratio>0))
+            ext.volume_ratio=form==SolidForm::Tet4_NodalPressure ? exp(nodal_ev) : double(g.volume)/s.kc.V0;
+    }
     if (form==SolidForm::Hex8_1Pt) {
         return (m.kc || m.cscm)
-            ? advance_element<false,true>(x,v,g,m,dt,s,force)
+            ? advance_element<false,true,T,Extended>(x,v,g,m,dt,s,force,ext)
             : m.model==MaterialModel::J2Plastic
-              ? advance_element<true>(x,v,g,m,dt,s,force)
-              : advance_element<false>(x,v,g,m,dt,s,force);
+              ? advance_element<true,false,T,Extended>(x,v,g,m,dt,s,force,ext)
+              : advance_element<false,false,T,Extended>(x,v,g,m,dt,s,force,ext);
     }
     const int n = solid_corners(form);
     for (int i=0; i<n; ++i) force[i] = {};
@@ -223,7 +228,7 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
         // for the damage length, and the work weight equal to the true V.
         if (smooth && m.kc && s.kc.V0==0) s.kc.V0 = g.volume;
         const T volume = smooth && m.kc ? T(double(s.kc.V0)*exp(nodal_ev)) : g.volume;
-        return solid_detail::integrate(n,v,g,g,tr,volume,g.length,m,dt,s,force);
+        return solid_detail::integrate<T,Extended>(n,v,g,g,tr,volume,g.length,m,dt,s,force,ext);
     }
     const auto bulk = n==8 ? solid_detail::hex_point(x,-1) : g;
     if (!(bulk.volume>0)) return 0;
@@ -242,8 +247,9 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
         if (!(point.volume>0)) return 0;
         Vec<T> local[8]{};
         const bool check=ref && m.check_failure();
-        const double cp=solid_detail::integrate(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],
-                                                 check ? local : force);
+        const double cp=solid_detail::integrate<T,Extended>(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],
+                                                 check ? local : force,ext.ip(p));
+        if (!(cp>0)) return 0;
         if (check) {
             const auto g0=n==8 ? solid_detail::hex_point(ref,p) : solid_detail::wedge_point(ref,p);
             if (erosion_detail::fails(m,ips[p],time,x,g0,n)) {

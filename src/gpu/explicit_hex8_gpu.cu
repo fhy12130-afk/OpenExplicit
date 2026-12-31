@@ -532,6 +532,8 @@ Result solve_gpu_stream(const Mesh<T>& mesh, const SolverConfig& cfg,
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
+    if (cfg.history_size())
+        throw std::invalid_argument("M13 material history requires the structural solver");
     mesh.validate();
     mesh.require_one_point_hex();
     if (initial_state) {

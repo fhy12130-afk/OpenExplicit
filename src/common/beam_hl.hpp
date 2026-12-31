@@ -418,7 +418,7 @@ BeamState<T> make_beam_state(const BeamElement<T>& beam, Vec<T> chord) {
 template<class T>
 FHY_HD inline double advance_axial(const BeamElement<T>& beam,Vec<T> chord,T L,double dt,
                                    BeamState<T>& s,unsigned char& alive,BeamForces<T>& out,
-                                   const TimePoint* points,double time) {
+                                   const TimePoint* points,double time,jc_detail::Section<T> jc) {
     const auto& m=beam.mat;
     auto& f=s.fiber[0];
     if (!(s.reference>0)) return 0;
@@ -431,8 +431,9 @@ FHY_HD inline double advance_axial(const BeamElement<T>& beam,Vec<T> chord,T L,d
         if (tension<0) tension=0;
         f.stress.x=tension/m.A;
     } else {
-        if (dt>0) beam_return(f,{(L-s.length)/s.reference,0,0},m,dt,points);
-        if (m.failed(f.epsp)) {
+        if (jc.law) jc.fiber(0,f,m,{(L-s.length)/s.reference,0,0},dt);
+        else if (dt>0) beam_return(f,{(L-s.length)/s.reference,0,0},m,dt,points);
+        if (m.failed(f.epsp) || jc.failed(0)) {
             alive=0;
             f.stress={};
             return DBL_MAX;
@@ -456,13 +457,13 @@ template<class T>
 FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
                                   Vec<T> wa, Vec<T> wb, double dt,
                                   BeamState<T>& s, unsigned char& alive, BeamForces<T>& out,
-                                  const TimePoint* points=nullptr,double time=0) {
+                                  const TimePoint* points=nullptr,double time=0,jc_detail::Section<T> jc={}) {
     out = {};
     if (!alive) return DBL_MAX;
     const T L = root(dot(chord,chord));
     const auto& m=beam.mat;
     if (!(L<=std::numeric_limits<T>::max()) || (m.elform!=6 && !(L>0 && s.length>0))) return 0;
-    if (m.axial()) return advance_axial(beam,chord,L,dt,s,alive,out,points,time);
+    if (m.axial()) return advance_axial(beam,chord,L,dt,s,alive,out,points,time,jc);
     Vec<T> strain{}, curvature{};
     if (dt > 0) {
         const beam_detail::Spin<T> a(wa*T(dt)), b(wb*T(dt));
@@ -497,14 +498,15 @@ FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
     for (int k = 0; k < m.fiber_count(); ++k) {
         auto& f = s.point(k);
         const auto r = beam_fiber_offset(m,k);
-        if (dt > 0) beam_return(f,strain+cross(curvature,r),m,dt,points);
-        if (m.failed(f.epsp)) { f.stress = {}; continue; }
+        if (jc.law) jc.fiber(k,f,m,strain+cross(curvature,r),dt);
+        else if (dt > 0) beam_return(f,strain+cross(curvature,r),m,dt,points);
+        if (m.failed(f.epsp) || jc.failed(k)) { f.stress = {}; continue; }
         ++count;
         const Vec<T> df=m.nfiber ? f.stress*m.fibers[k].x : f.stress;
         force = force + df;
         moment = moment + cross(r,df);
     }
-    if (!count) { alive = 0; return DBL_MAX; }
+    if (jc.removed(count,m.fiber_count())) { alive = 0; return DBL_MAX; }
     force.y*=shear; force.z*=shear;
     moment.x*=twist;
     const T weight = m.nfiber ? T(1) : m.area()*T(.25);

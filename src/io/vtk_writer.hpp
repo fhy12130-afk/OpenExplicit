@@ -20,7 +20,7 @@ Cell hex(const SolverConfig& c, int pid, bool alive, const T* s, T lam, T epsp, 
     Cell out{pid,int(alive),0,0,0};
     if (c.material==MaterialModel::KCConcrete) out.damage = kc_delta(c.kc,lam);
     else if (c.material==MaterialModel::CSCM) out.damage=damage;
-    else if (c.material==MaterialModel::J2Plastic) out.damage = epsp;
+    else if (c.material!=MaterialModel::Elastic) out.damage = epsp;
     if (alive) {
         const double x=s[0], y=s[1], z=s[2], xy=s[3], yz=s[4], zx=s[5];
         out.pressure = -(x+y+z)/3;
@@ -196,7 +196,7 @@ void write_vtk_unstructured(const std::string& path, const StructuralModel<T>& m
         if (e<es) {
             const auto& h = s.solid_state[e];
             return vtk_detail::hex(m.material(int(e)),m.solid_part_id.empty()?1:m.solid_part_id[e],
-                                   s.solid_alive[e]!=0,h.stress,h.kc.lam,h.epsp,h.cscm.damage);
+                                   s.solid_alive[e]!=0,h.stress,h.kc.lam,solid_scalar(m,s,int(e)),h.cscm.damage);
         }
         e -= es;
         if (e<eb) return vtk_detail::line(m.beam_part_id.empty()?2:m.beam_part_id[e],

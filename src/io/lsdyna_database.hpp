@@ -263,7 +263,7 @@ private:
             const auto& state=s.solid_state[i];
             const auto& c=m.material(int(i));
             const double eps=c.material==MaterialModel::KCConcrete ? kc_delta(c.kc,state.kc.lam) :
-                c.material==MaterialModel::CSCM ? state.cscm.damage : state.epsp;
+                c.material==MaterialModel::CSCM ? state.cscm.damage : solid_scalar(m,s,int(i));
             h.ids.push_back(id(m.solid_ids,i));
             h.tags["mtype"].push_back(m.solid_part_id.empty() ? 1 : m.solid_part_id[i]);
             stress(h,state.stress,eps,s.solid_alive[i]!=0);

@@ -700,6 +700,11 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
                           m.solid_materials.size()>1 ? "mixed" :
                           c.material==MaterialModel::KCConcrete ? "kc" :
                           c.material==MaterialModel::CSCM ? "cscm" :
+                          c.material==MaterialModel::JohnsonCook ? "johnson_cook" :
+                          c.material==MaterialModel::SoilFoam ? "soil_and_foam" :
+                          c.material==MaterialModel::MohrCoulomb ? "mohr_coulomb" :
+                          c.material==MaterialModel::DruckerPrager ? "drucker_prager" :
+                          c.material==MaterialModel::GeologicCap ? "geologic_cap_model" :
                           !c.hardening.empty() ? "mat024" :
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
@@ -792,6 +797,27 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("solid_node_count",m.solid.node_count());
     emit("beam_node_count",m.beam_x.size());
     emit("deformable_solid_count",es);
+    emit("ext_history_bytes",a.ext_history.size()*sizeof(T));
+    if (!a.ext_history.empty()) {
+        double temp=0, damage=0, epsp=0;
+        for (int e=0;e<es;++e) {
+            const auto& law=m.material(e);
+            epsp=std::max(epsp,double(a.solid_state[e].epsp));
+            if (!strength_slots(law.material)) continue;
+            const int n=std::max(1,solid_extra_ips(m.solid.form(e)));
+            for (int k=0;k<n;++k) {
+                const int ep=law.material==MaterialModel::SoilFoam || law.material==MaterialModel::GeologicCap ? 1 : 0;
+                epsp=std::max(epsp,double(a.ext_value(e,k,ep)));
+                if (law.material!=MaterialModel::JohnsonCook) continue;
+                temp=std::max(temp,double(a.ext_value(e,k,2)));
+                damage=std::max(damage,double(a.ext_value(e,k,1)));
+            }
+        }
+        if (m.solid_materials.empty()) emit("eos_model",int(c.eos_model()));
+        emit("max_solid_epsp",epsp);
+        emit("max_solid_jc_damage",damage);
+        emit("max_solid_jc_temperature",temp);
+    }
     emit("beam_count",m.beams.size());
     emit("shell_count",m.shells.size()); emit("rigid_shell_count",info.rigid_shell_count);
     emit("discrete_count",m.discrete.size()); emit("mass_count",m.point_masses.size());

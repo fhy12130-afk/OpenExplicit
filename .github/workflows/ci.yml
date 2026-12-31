@@ -32,10 +32,10 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M12)
+      - name: Run full CTest suite (M1–M13)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
-      - name: CLI smoke test (12 decks, native databases, live control and restart)
+      - name: CLI smoke test (decks, native databases, live control and restart)
         shell: bash
         run: |
           BIN="./build/openexplicit"
@@ -49,6 +49,26 @@ jobs:
           "$BIN" --help
           for deck in examples/m12_{static,modal,switch}.k; do
             "$BIN" --check-deck "$deck"
+          done
+          mkdir -p ci_m13
+          for name in m13_taylor_jc m13_geotech_ssi; do
+            "$BIN" --check-deck "examples/$name.k"
+            "$BIN" --deck "examples/$name.k" --threads 2 --json "ci_m13/$name.json" --vtu "ci_m13/$name.vtu"
+          done
+          "$PY" - <<'PYTHON'
+          import json, pathlib
+          root = pathlib.Path("ci_m13")
+          rod = json.loads((root/"m13_taylor_jc.json").read_text())
+          soil = json.loads((root/"m13_geotech_ssi.json").read_text())
+          assert rod["material"] == "johnson_cook" and rod["eos_model"] == 4
+          assert rod["max_solid_jc_temperature"] > 393 and rod["max_solid_epsp"] > 0
+          assert soil["implicit_steps"] > 0 and soil["solver_phase"] == "explicit"
+          assert soil["max_solid_epsp"] > 0
+          PYTHON
+          for name in eos history_pool material_dispatch johnson_cook geotech; do
+            if [ "${{ runner.os }}" != "Windows" ]; then
+              printf '#include "common/%s.hpp"\n' "$name" | c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Isrc -x c++ -fsyntax-only -
+            fi
           done
           mkdir -p ci_m12
           "$BIN" --deck examples/m12_static.k --implicit-solver pcg \
@@ -184,7 +204,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})
