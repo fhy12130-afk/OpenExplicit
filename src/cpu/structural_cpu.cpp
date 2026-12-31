@@ -4,6 +4,7 @@
 #include <algorithm>
 #include "thread_pool.hpp"
 #include "common/structural_setup.hpp"
+#include "common/subcycling.hpp"
 #include "multiphysics/explicit_coupling.hpp"
 #include <chrono>
 #include <cstdint>
@@ -59,7 +60,13 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
     if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
-        return solve_unified(m,initial,output,solve_structural_cpu_stream<T>,nullptr);
+        if (m.cfg.subcycle_max_ratio<=1)
+            return solve_unified(m,initial,output,solve_structural_cpu_stream<T>,nullptr);
+        auto single=m;
+        single.cfg.subcycle_max_ratio=0;
+        auto result=solve_unified(single,initial,output,solve_structural_cpu_stream<T>,nullptr);
+        result.subcycling.diagnostic="implicit, modal or thermal analysis";
+        return result;
     }
     const bool handoff=initial && initial->unified.phase!=UnifiedState::Phase::Explicit;
     Workspace<T> w(m,initial,1);
@@ -96,6 +103,11 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
         initial_diagnostics(cpu,v);
     if (first) w.output(*output,first);
     const auto start = std::chrono::steady_clock::now();
+    std::unique_ptr<Subcycling<T>> sub;
+    if (m.cfg.subcycle_max_ratio>1) {
+        if (const char* why=subcycle_incompatibility(m)) w.result.subcycling.diagnostic=why;
+        else sub=std::make_unique<Subcycling<T>>(m,v);
+    }
     auto* const control=output ? output->control : nullptr;
     unsigned written=first;
     while (!w.clock.step.finished(m.cfg)) {
@@ -107,12 +119,14 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
             }
             w.output(*output,OutputSchedule::sense | (stop ? output->schedule.enabled & ~written : 0u));
         })) break;
-        cycle(cpu,v,false,true,coupled);
+        if (sub) sub->advance(cpu,v,w.result.subcycling);
+        else cycle(cpu,v,false,true,coupled);
         if (w.clock.failed) throw std::runtime_error("Structural time step cannot advance");
         if (w.clock.count) w.collect();
         written=w.clock.pending;
         if (written) w.output(*output,written);
     }
+    if (sub) sub->finish(w.result.subcycling);
     w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
     return w.finish();
 }

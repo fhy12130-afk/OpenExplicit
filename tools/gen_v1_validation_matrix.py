@@ -536,9 +536,10 @@ def gen_case08(out_dir):
 
 
 # Case 09: Drop-Hammer Impact on RC Beam (CSCM + MAT_024 Rebar + CBIS + 3D Contact)
-def gen_case09(out_dir):
-    # RC beam: x in [0, 1.20] (nx=24), y in [-0.06, 0.06] (ny=3), z in [0.0, 0.18] (nz=4) -> 288 CSCM Hex8
-    nx, ny, nz = 24, 3, 4
+def gen_case09(out_dir, *, refine_z=False):
+    # Preserve the original contact grid, bar layout and support locations.
+    # Only the M19 audit variant doubles the through-thickness resolution.
+    nx, ny, nz = 24, 3, (8 if refine_z else 4)
     L, B, H = 1.20, 0.12, 0.18
     nodes, elems, nmap, nid, eid = brick_mesh(
         1, 1, 1, 0.0, L, nx, -0.5 * B, 0.5 * B, ny, 0.0, H, nz)
@@ -627,7 +628,8 @@ def gen_case09(out_dir):
         "*DATABASE_HISTORY_NODE", card(mid_bot),
         "*END",
     ]) + "\n"
-    (out_dir / "case09_rc_beam_drop_hammer.k").write_bytes(deck.encode("ascii"))
+    name = "case09_z8.k" if refine_z else "case09_rc_beam_drop_hammer.k"
+    (out_dir / name).write_bytes(deck.encode("ascii"))
 
 
 # Case 10: Thin-Walled Square Steel Tube Axial Buckling (768 BT Shells + Single-Surface + dynain)
@@ -848,8 +850,13 @@ def gen_case12(out_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True, help="directory for the 12 .k decks")
+    parser.add_argument("--case09-z8", action="store_true",
+                        help="generate only the M19 audit variant with eight concrete layers")
     args = parser.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.case09_z8:
+        gen_case09(args.out_dir, refine_z=True)
+        return
     for generate in (
         gen_case01, gen_case02, gen_case03, gen_case04, gen_case05, gen_case06,
         gen_case07, gen_case08, gen_case09, gen_case10, gen_case11, gen_case12,

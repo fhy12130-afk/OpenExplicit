@@ -1,4 +1,4 @@
-# OpenExplicit Desktop 2.2.0
+# OpenExplicit Desktop 2.3.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
@@ -20,6 +20,12 @@
 **Preflight & config** runs `--mesh-quality` with the same optional [Gmsh configuration](../GMSH.md) as the solve. The report compares the minimum and median positive CFL steps and flags scaled Jacobians below 0.2 and edge aspect ratios above 10. Each DT2MS card estimates the speedup for 1% or 5% added mass. It displays the negative target step for LS-DYNA. These estimates do not change the deck or job settings. Recheck and inspect again after editing a file.
 
 **Highlight in 3D** opens the temporary initial VTU. The viewer reserves room within the 18,000-face limit for all sides of the selected cells, including buried ones. It draws them last with a red fill and a 2.6 px red outline. Select a row to locate just one EID. Browser demo mode cannot run the inspector.
+
+## 显式多步长子循环 / Multi-rate subcycling
+
+在 **预检与配置** 中选择 CPU 和 Gather，显式实体网格可选关闭、2×、4× 或 8×。体检发现 CFL 中位数与最小值之比 ≥ 2 时显示比值，仍由你决定是否开启。切到其他设备或 Atomic 将清空该选项。接触、CBIS、梁壳、隐式或耦合模型会回退单步长。实际分层数和节省比例见运行目录的 `summary.json`。
+
+The optional selector sends `--subcycle N` to the local CPU solver. A CFL badge is a hint about mesh grading. The solver may use smaller ratios for stability, shared nodes and output synchronization. Inspect [scope and timing](../STRUCTURAL.md#explicit-cpu-multi-rate-stepping) before comparing runs. A deck with `*STATIC, RIKS` or NSOLVR 6/9 selects arc length automatically.
 
 ## Apple GPU (Metal · FP32)
 

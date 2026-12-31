@@ -3,7 +3,7 @@ import {
   FolderOpen, Gauge, Layers3, Network, RefreshCw, Settings2, SlidersHorizontal, X,
 } from "lucide-react";
 import { useState } from "react";
-import { metalGpus, validConfig } from "../queue";
+import { metalGpus, subcycleHint, validConfig } from "../queue";
 import { peekLines, pick } from "../api/tauri";
 import { memory, metalLabel, useText } from "../locale";
 import { basename, busy, formats, type Blocker, type Config, type HardwareInfo, type Job, type Settings, type Snippet } from "../types";
@@ -105,7 +105,12 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
       .then(snippet => apply({snippet}), e => apply({error: String(e)}));
   }
   const {report: r, config: c} = job;
-  const set = (patch: Partial<Config>) => update({...c, ...patch});
+  const hint = subcycleHint(job);
+  const set = (patch: Partial<Config>) => {
+    const next = {...c, ...patch};
+    if (next.backend !== "cpu" || next.assembly !== "gather") next.subcycle = undefined;
+    update(next);
+  };
   const blockers = r?.unsupported_blockers ?? [];
   const cuda = hardware?.gpus?.find(g => g.backend !== "metal");
   const metal = metalGpus(hardware)[0];
@@ -191,6 +196,17 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
           lockReason={useMetal ? t("Apple Metal 硬件原生支持 FP32", "Apple Metal supports FP32 natively") : undefined}
           change={v => set({precision: v === "FP32" ? "fp32" : "fp64"})}/>
         <Choice label={t("装配方式", "Assembly")} options={["Gather", "Atomic"]} value={c.assembly === "gather" ? "Gather" : "Atomic"} change={v => set({assembly: v === "Gather" ? "gather" : "atomic"})}/>
+        <label className="field">
+          <span className="row between">{t("显式多步长子循环", "Multi-rate subcycling")}
+            {hint && <span className="count" title={t("中位稳定步长与最小值之比", "Median / minimum stable step")}>CFL {hint.toFixed(1)}×</span>}
+          </span>
+          <select value={c.subcycle ?? 0} disabled={c.backend !== "cpu" || c.assembly !== "gather"}
+            onChange={e => set({subcycle: Number(e.target.value) as Config["subcycle"]})}>
+            <option value={0}>{t("关闭", "Off")}</option>
+            {[2, 4, 8].map(n => <option key={n} value={n}>{n}×</option>)}
+          </select>
+          <span className="small muted">{t("适用于 CPU Gather 显式实体网格", "For explicit solid meshes with CPU Gather")}</span>
+        </label>
         <div className="field">
           <div className="row"><Database/>{remote ? t("输出并下载", "Write and fetch") : t("输出格式", "Outputs")}</div>
           <div className="formats">

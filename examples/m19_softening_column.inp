@@ -1,0 +1,40 @@
+*HEADING
+J2 column in uniaxial tension
+*NODE
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,0,0,1
+6,1,0,1
+7,1,1,1
+8,0,1,1
+*ELEMENT,TYPE=C3D8,ELSET=column
+1,1,2,3,4,5,6,7,8
+*NSET,NSET=bottom
+1,2,3,4
+*NSET,NSET=top
+5,6,7,8
+*NSET,NSET=xplane
+1,4,5,8
+*NSET,NSET=yplane
+1,2,5,6
+*MATERIAL,NAME=alloy
+*DENSITY
+1
+*ELASTIC
+10,0.3
+*PLASTIC
+0.01,0
+0.003,0.03
+*SOLID SECTION,ELSET=column,MATERIAL=alloy
+*BOUNDARY
+bottom,3
+xplane,1
+yplane,2
+*STEP,NLGEOM=YES,INC=500
+*STATIC,RIKS
+0.0001,0.03,1e-9,0.0003
+*CLOAD
+top,3,0.0025
+*END STEP

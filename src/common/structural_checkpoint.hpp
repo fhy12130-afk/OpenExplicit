@@ -20,6 +20,7 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     add(checkpoint_detail::topology(m.solid));
     add(checkpoint_detail::setup(m.solid,m.cfg));
     add(m.cfg.material);
+    if (subcycle_requested(m)) { add('Z'); add(m.cfg.subcycle_max_ratio); }
     // The extension is opt-in. Inactive models retain their v6 fingerprint
     // and record layout bit for bit, including the existing EXT1 histories.
     const auto& mp=m.multiphysics;
@@ -248,6 +249,10 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
         for (const auto& b : m.initial_beam_data)
             h.add(&b,old_beams ? offsetof(BeamState<T>,reference) : sizeof(b));
     }
+    if (m.implicit.arc_length()) {
+        add(std::uint32_t(0x31435241));
+        add(m.implicit.arcmth); add(m.implicit.arcpsi);
+    }
     return h.value;
 }
 
@@ -282,9 +287,14 @@ int allocate_history(HistoryPool<T>& s,const StructuralModel<T>& m,bool layout_o
 
 template<class T>
 void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
+    s.unified.arc=m.implicit.arc_length();
     allocate_history(s,m);
     const auto ns = m.solid.X0.size(), nb = m.beam_x.size();
     const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
+    if (subcycle_requested(m)) {
+        s.subcycle_stable.resize(es);
+        s.subcycle_force.resize(8*es);
+    }
     s.blast_pulses.resize(pulse_count(m.applied));
     s.solid_u.resize(ns); s.solid_v.resize(ns); s.solid_force.resize(ns);
     const auto& mp=m.multiphysics;
@@ -332,6 +342,14 @@ void check_state(const StructuralState<T>& s, const StructuralModel<T>& m, std::
     check_scalar(s.thermal_lag,mp.soln==2);
     check_scalar(s.node_pore_pressure,mp.pore);
     check_scalar(s.vertical_effective_reference,mp.pore);
+    const auto subcycle_cells=subcycle_requested(m) ? es : 0;
+    if (s.subcycle_stable.size()!=subcycle_cells || s.subcycle_force.size()!=8*subcycle_cells)
+        throw std::runtime_error("Invalid subcycling checkpoint dimensions");
+    for (double dt:s.subcycle_stable)
+        if (!(dt>0 && std::isfinite(dt))) throw std::runtime_error("Invalid subcycling checkpoint CFL");
+    for (auto f:s.subcycle_force)
+        if (!std::isfinite(f.x) || !std::isfinite(f.y) || !std::isfinite(f.z))
+            throw std::runtime_error("Invalid subcycling checkpoint force");
     if (s.contact_resultants.size()!=m.contacts.size() ||
         s.rigid_contact.size()!=(m.contacts.empty()?0:m.rigid_bodies.size()) ||
         (m.contacts.empty() && !s.contact_springs.empty()) ||
@@ -420,6 +438,48 @@ void payload(S& s, IO io, int version=6) {
             throw std::runtime_error("Invalid unified checkpoint metadata");
         if constexpr (!std::is_const<S>::value) u.acceleration.resize(std::size_t(count));
         if (count) io(u.acceleration.data(),std::size_t(count)*sizeof(double));
+        if (!s.subcycle_stable.empty()) {
+            std::uint32_t tag=0x31425553; // SUB1
+            io(&tag,sizeof(tag));
+            if (tag!=0x31425553) throw std::runtime_error("Invalid v6 subcycle extension");
+            field(s.subcycle_stable); field(s.subcycle_force);
+        }
+        if (u.arc) {
+            std::uint32_t tag=0x31435241; // ARC1
+            io(&tag,sizeof(tag));
+            io(&u.arc_delta_lambda,sizeof(double));
+            io(&u.peak_load_factor,sizeof(double));
+            io(&u.arc_initial_energy,sizeof(double));
+            io(&u.post_peak_steps,sizeof(u.post_peak_steps));
+            if (tag!=0x31435241 || !std::isfinite(u.arc_initial_energy) ||
+                !std::isfinite(u.arc_delta_lambda) || !std::isfinite(u.peak_load_factor))
+                throw std::runtime_error("Invalid v6 arc-length extension");
+            for (auto* values : {&u.arc_increment,&u.arc_reference}) {
+                std::uint64_t n=values->size();
+                io(&n,sizeof(n));
+                if (n>3*s.solid_u.size()+6*(s.beam_u.size()+s.rigid_bodies.size()))
+                    throw std::runtime_error("Invalid arc-length field size");
+                if constexpr (!std::is_const<S>::value) values->resize(std::size_t(n));
+                if (n) io(values->data(),std::size_t(n)*sizeof(double));
+                for (double x:*values) if (!std::isfinite(x))
+                    throw std::runtime_error("Invalid arc-length field");
+            }
+            // Line energy is integrated work. Starting a fresh diagnostics
+            // interval here would introduce a jump at the restart frame.
+            auto& db=s.dynamics;
+            std::uint32_t present=!db.nodes.empty();
+            io(&present,sizeof(present));
+            if (present>1) throw std::runtime_error("Invalid arc diagnostics flag");
+            if (present) {
+                if constexpr (!std::is_const<S>::value) {
+                    db.nodes.resize(s.solid_u.size()+s.beam_u.size());
+                    db.lines.resize(s.beam_state.size()+s.discrete_state.size());
+                    db.shells.resize(s.shell_state.size());
+                    db.hg.resize(s.shell_state.size());
+                }
+                field(db.nodes); field(db.lines); field(db.shells); field(db.hg);
+            }
+        }
         // v6.1 extension. Offsets and column pitches follow from the
         // fingerprinted topology. Legacy payloads have no extra bytes.
         if (!s.ext_history.empty()) {

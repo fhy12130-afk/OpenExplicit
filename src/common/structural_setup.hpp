@@ -387,10 +387,11 @@ struct Workspace {
         solid_part.resize(es); beam_part.resize(eb);
         solid_phys.resize(ns); beam_phys.resize(nb); inertia.resize(nb);
         result.solid_mass.resize(ns); result.beam_mass.resize(nb);
-        stable.resize(es+eb+nh);
+        if (s.subcycle_stable.empty()) stable.resize(es+eb+nh);
         if (m.cfg.assembly==AssemblyMode::Gather || !m.section_y.empty() || !m.section_planes.empty() ||
             m.database.enabled) {
-            corner_force.resize(8*es); end_force.resize(eb+nd); shell_force.resize(nh);
+            if (s.subcycle_force.empty()) corner_force.resize(8*es);
+            end_force.resize(eb+nd); shell_force.resize(nh);
         }
         int next_ip=0;
         if (!s.solid_ip_state.empty()) ip_offset.resize(es);
@@ -707,8 +708,9 @@ struct Workspace {
                 nodes,beams,map(a.nodes),map(m.beams),points,damping,gravity_x,gravity_y,gravity_z,uy,vy,
                 map(solid_part),map(beam_part),map(inertia),map(m.beam_torque),map(s.beam_omega),
                 map(s.beam_moment),map(s.contact_force),map(s.solid_state),map(s.beam_state),
-                map(s.solid_alive),map(s.beam_alive),map(s.solid_scale),map(s.beam_scale),map(stable),
-                map(corner_force),map(end_force),cbis.view(map),plate,
+                map(s.solid_alive),map(s.beam_alive),map(s.solid_scale),map(s.beam_scale),
+                map(s.subcycle_stable.empty()?stable:s.subcycle_stable),
+                map(s.subcycle_force.empty()?corner_force:s.subcycle_force),map(end_force),cbis.view(map),plate,
                 int(normals.size()),map(normals),map(cuts),map(cut_ptr),map(frames),map(sections),
                 int(m.shells.size()),int(m.discrete.size()),int(m.shared_nodes.size()),
                 map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),

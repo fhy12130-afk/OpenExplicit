@@ -102,6 +102,7 @@ struct SolverConfig : SolverInputs, MaterialOptions {
     KCParams kc{};
     double voleps = 1.50, mxeps = 0.80;
     bool enable_erosion = true;
+    int subcycle_max_ratio = 0; // structural CPU only, 0 or 1 keeps single-rate integration
     int threads = 1; // Execution only. Zero selects hardware concurrency.
 
     void validate() const {
@@ -138,6 +139,9 @@ struct SolverConfig : SolverInputs, MaterialOptions {
         };
         validate_curve(hardening,!foam_model(material));
         validate_curve(rate,material!=MaterialModel::KCConcrete);
+        if (subcycle_max_ratio<0 || subcycle_max_ratio>16 ||
+            (subcycle_max_ratio & (subcycle_max_ratio-1)))
+            throw std::invalid_argument("Subcycle ratio must be 0, 1, 2, 4, 8 or 16");
         if (threads < 0) throw std::invalid_argument("Negative CPU thread count");
         const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
                                  tssfac, dt, steps, tend};

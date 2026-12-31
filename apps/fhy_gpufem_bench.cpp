@@ -54,6 +54,9 @@ constexpr char usage_body[] = R"( [options]
   --backend cpu|gpu|cuda|metal|auto
                                Default cpu. gpu prefers CUDA, then Metal.
                                auto permits fallback to multi-thread CPU.
+  --subcycle [N]               CPU Gather solid tiers, 0 off, 2/4/8/16 (bare or auto selects 8)
+  --arc-length [DL0]           Static Crisfield continuation (bare selects automatic length)
+  --max-load-factor LPF        Stop continuation at a positive load factor
   --implicit-solver auto|ldl|pcg  Linear solves for implicit equilibrium (default auto)
   --eigout PATH                Modal/buckling tables and PATH.csv (default eigout)
   --d3eigv PATH                Binary mode shapes at 1x (default d3eigv)
@@ -105,6 +108,7 @@ struct Options {
     std::string deck, check_deck, rc_column, vtk, vtu, gmsh_config, initial_vtu;
     std::string implicit_solver="auto", eigout, d3eigv;
     int post_modal=0;
+    double arclen=0, max_load_factor=0;
     bool json_stdout=false;
     OutputOptions output;
     std::set<std::string> supplied;
@@ -130,6 +134,8 @@ void fallback_to_cpu(Options& o, const std::string& reason) {
 void select_backend(Options& o) {
     const auto& request = o.requested_backend;
     if (request=="cpu") return;
+    if (o.config.subcycle_max_ratio>1)
+        return fallback_to_cpu(o,"--subcycle requires the CPU backend");
     if (request!="metal" && cuda_backend(CudaProbe::FirstUsable).available()) {
         // Keep the existing "gpu" label in CUDA summaries for that alias.
         o.backend = request=="gpu" ? "gpu" : "cuda";
@@ -181,6 +187,11 @@ Options parse(int argc, char** argv) {
         const std::string key = argv[i++];
         o.supplied.insert(key);
         if (key=="--detect-hardware") continue;
+        if ((key=="--arc-length" || key=="--subcycle") &&
+            (i==argc || std::string(argv[i]).find("--")==0)) {
+            if (key=="--subcycle") c.subcycle_max_ratio=8;
+            continue;
+        }
         if (key=="--gmsh-config" && (i==argc || std::string(argv[i]).find("--")==0)) continue;
         if (key=="--json" && (i==argc || std::string(argv[i]).find("--")==0)) {
             o.json_stdout=true;
@@ -221,6 +232,17 @@ Options parse(int argc, char** argv) {
         else if (key == "--export-initial-vtu") o.initial_vtu = value;
         else if (key=="--implicit-solver" && (value=="auto" || value=="ldl" || value=="pcg"))
             o.implicit_solver=value;
+        else if (key=="--subcycle") {
+            const int ratio=value=="auto"?8:integer(0);
+            if (ratio!=0 && ratio!=2 && ratio!=4 && ratio!=8 && ratio!=16) throw invalid();
+            c.subcycle_max_ratio=ratio;
+        } else if (key=="--arc-length") {
+            o.arclen=real();
+            if (o.arclen<0) throw invalid();
+        } else if (key=="--max-load-factor") {
+            o.max_load_factor=real();
+            if (o.max_load_factor<=0) throw invalid();
+        }
         else if (key=="--eigout") o.eigout=value;
         else if (key=="--d3eigv") o.d3eigv=value;
         else if (key=="--post-modal") o.post_modal=integer(1);
@@ -315,6 +337,8 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("Initial VTU and JSON paths must differ");
         return o;
     }
+    if (!o.structural() && (o.has("--arc-length") || o.has("--max-load-factor") || o.has("--subcycle")))
+        throw std::invalid_argument("Arc length and subcycling require a structural deck or --rc-column");
     if (o.structural()) {
         if (!o.rc_column.empty() && !o.deck.empty())
             throw std::invalid_argument("Choose one of --deck and --rc-column");
@@ -376,6 +400,17 @@ Options parse(int argc, char** argv) {
 }
 
 void configure_implicit(const Options& o,ImplicitConfig& c) {
+    if (o.has("--arc-length")) {
+        if (!c.arc_length()) c.nsolvr=9;
+        c.enabled=true;
+        c.imflag=1;
+        c.iform=2;
+        c.arclen=o.arclen;
+    }
+    if (o.has("--max-load-factor")) {
+        if (!c.arc_length()) throw std::invalid_argument("--max-load-factor requires arc length");
+        c.arcalf=o.max_load_factor;
+    }
     c.solver=o.implicit_solver;
     c.post_modal=o.post_modal;
     if (c.post_modal && (c.neig || c.buckling_modes))
@@ -1147,6 +1182,21 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("eroded_shells",std::count(a.shell_alive.begin(),a.shell_alive.end(),0));
     emit("requested_steps",c.steps);
     emit("executed_steps",executed);
+    if (o.has("--subcycle")) {
+        const auto& sc=r.subcycling;
+        std::ostringstream tiers;
+        tiers<<"{";
+        for (std::size_t j=0;j<sc.tier_counts.size();++j)
+            tiers<<(j?",":"")<<'"'<<(1u<<j)<<"\":"<<sc.tier_counts[j];
+        tiers<<"}";
+        emit("subcycling_active",sc.enabled);
+        emit("subcycle_tier_counts",tiers.str());
+        emit("subcycle_eval_savings_pct",sc.eval_savings_pct);
+        out<<",\n  \"subcycling\": {\"enabled\":"<<sc.enabled<<",\"max_ratio\":"<<sc.max_ratio
+           <<",\"requested_ratio\":"<<c.subcycle_max_ratio<<",\"tier_counts\":"<<tiers.str()
+           <<",\"evaluations\":"<<sc.evaluations<<",\"eval_savings_pct\":"<<sc.eval_savings_pct
+           <<",\"diagnostic\":"<<json_string(sc.diagnostic)<<"}";
+    }
     if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         const auto& u=a.unified;
         const char* phase=m.multiphysics.soln==1 ? "thermal" : m.implicit.buckling_modes ? "buckling" : m.implicit.neig ? "modal" :
@@ -1157,6 +1207,15 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         emit("implicit_steps",u.implicit_steps);
         emit("implicit_dt_s",u.implicit_dt);
         emit("load_factor",u.load_factor);
+        if (m.implicit.arc_length()) {
+            emit("peak_load_factor",u.peak_load_factor);
+            emit("post_peak_steps",u.post_peak_steps);
+            out<<",\n  \"load_factors\": [";
+            for (std::size_t i=0;i<r.load_factors.size();++i) out<<(i?",":"")<<r.load_factors[i];
+            out<<"],\n  \"arc_length\": {\"peak_load_factor\":"<<u.peak_load_factor
+               <<",\"final_load_factor\":"<<u.load_factor<<",\"post_peak_steps\":"<<u.post_peak_steps
+               <<",\"max_relative_residual\":"<<r.max_arc_residual<<"}";
+        }
         emit("solver_phase",json_string(phase));
         emit("requested_implicit_solver",json_string(m.implicit.solver));
         if (!r.implicit_solver.empty()) emit("implicit_solver",json_string(r.implicit_solver));
@@ -1270,6 +1329,7 @@ void run_structural(Options o) {
     if (o.has("--tssfac")) c.tssfac = a.tssfac;
     if (o.has("--threads")) c.threads = a.threads;
     if (o.has("--assembly")) c.assembly = a.assembly;
+    if (o.has("--subcycle")) c.subcycle_max_ratio=a.subcycle_max_ratio;
     if (o.has("--sample-every") || !o.csv.empty()) c.sample_every = a.sample_every;
     const auto apply_material_overrides = [&](SolverConfig& cfg) {
         if (o.has("--no-erosion")) cfg.enable_erosion = a.enable_erosion;
@@ -1308,6 +1368,7 @@ void run_structural(Options o) {
     StructuralState<T> initial;
     if (!o.load_ckpt.empty()) initial = load_structural_checkpoint(o.load_ckpt,m);
     StructuralWriter<T> writer(m,o.output);
+    if (m.implicit.arc_length()) m.database.enabled=true;
     auto solve = solve_structural_cpu_stream<T>;
 #ifdef FHY_DYNAMIC_CUDA_PLUGIN
     if (o.uses_cuda()) solve = solve_plugin_structural<T>;
@@ -1319,6 +1380,11 @@ void run_structural(Options o) {
         if (o.backend=="metal") solve = solve_metal_structural_fp32;
 #endif
     auto result = solve(m,o.load_ckpt.empty() ? nullptr : &initial,(writer.schedule.enabled || writer.control) ? &writer : nullptr);
+    if (c.subcycle_max_ratio>1 && !result.subcycling.enabled) {
+        const auto* reason=subcycle_incompatibility(m);
+        if (reason && result.subcycling.diagnostic.empty()) result.subcycling.diagnostic=reason;
+        std::cerr<<"Subcycling inactive, using single rate. "<<result.subcycling.diagnostic<<'\n';
+    }
     if (!dynain.empty()) write_structural_dynain(dynain,m,result.state);
     if (!o.vtu.empty()) write_vtu(o.vtu,m,result.state);
     if (!o.save_ckpt.empty()) save_structural_checkpoint(o.save_ckpt,result.state);

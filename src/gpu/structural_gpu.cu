@@ -7,13 +7,13 @@
 #include <cmath>
 #include "structural_gpu.hpp"
 #include "common/structural_setup.hpp"
-#include "multiphysics/explicit_coupling.hpp"
+#include "gpu/coupled_fields.hpp"
 
 namespace fhy {
 namespace structural_detail {
 namespace {
 
-constexpr int threads = 128, batch_size = 128;
+constexpr int threads = 128, batch_size = 128, coupled_batch_size = 64;
 
 void checked(cudaError_t status) {
     if (status != cudaSuccess)
@@ -52,6 +52,11 @@ void read(U* dst, const U* src, std::size_t n=1) {
 template<class U>
 void read(std::vector<U>& dst, const U* src) { read(dst.data(),src,dst.size()); }
 
+template<class U>
+void upload(U* dst,const std::vector<U>& src) {
+    checked(cudaMemcpy(dst,src.data(),src.size()*sizeof(U),cudaMemcpyHostToDevice));
+}
+
 template<Phase P, bool Extended, class T>
 __global__ void execute(const View<T>* v, int count, bool reset) {
     const int i = blockIdx.x*blockDim.x+threadIdx.x;
@@ -61,9 +66,42 @@ __global__ void execute(const View<T>* v, int count, bool reset) {
 // The coupled path has separate kernel arguments so the mechanical
 // device view and allocations have exactly their original sizes.
 template<class T>
-__global__ void execute_coupled(const View<T>* v,CoupledSolid* fields,double* work) {
+__global__ void advance_temperature_kernel(const View<T>* v,coupled_gpu::Fields<T> d) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<v->es && v->clock->active) v->template evaluate_solid<true,true>(i,fields,work);
+    if (i<v->ns && v->clock->active) d.temperature(*v,i);
+}
+
+template<class T>
+__global__ void pore_divergence_kernel(const View<T>* v,coupled_gpu::Fields<T> d) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v->es && v->clock->active) d.divergence(*v,i);
+}
+
+template<class T>
+__global__ void explicit_undrained_pore_kernel(const View<T>* v,coupled_gpu::Fields<T> d) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v->ns && v->clock->active) d.pressure(*v,i);
+}
+
+template<class T>
+__global__ void prepare_coupled_fields_kernel(const View<T>* v,coupled_gpu::Fields<T> d,bool initial) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v->es && v->clock->active) d.prepare(*v,i,initial);
+}
+
+template<class T>
+__global__ void execute_coupled(const View<T>* v,CoupledSolid* fields,double* work,int* deletions) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=v->es || !v->clock->active) return;
+    const bool live=v->alive[i]!=0;
+    v->template evaluate_solid<true,true>(i,fields,work);
+    if (deletions && live && !v->alive[i]) deletions[1+atomicAdd(deletions,1)]=i;
+}
+
+template<class T>
+__global__ void deposit_plastic_heat_kernel(const View<T>* v,coupled_gpu::Fields<T> d) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v->ns && v->clock->active) d.deposit(*v,i);
 }
 
 // Two passes for the current geometry / EOS wave speed minimum. The clock
@@ -110,13 +148,20 @@ struct Gpu {
 };
 
 template<class T>
-void download_state(StructuralResult<T>& r, const View<T>& v, unsigned selected=0) {
+void download_state(StructuralResult<T>& r,const View<T>& v,const coupled_gpu::Fields<T>& d,
+                    unsigned selected=0) {
     using S=OutputSchedule;
     auto& s = r.state;
     // A zero mask requests a complete snapshot for the caller. File output
     // never needs restart-only IP histories, contact springs or mass arrays.
     const unsigned fields=selected ? selected : S::databases|S::plot;
     const unsigned energy=S::glstat|S::matsum;
+    if (d.d_coupled_fields && (fields&(S::plot|S::glstat))) {
+        read(s.node_temp,d.d_node_temp);
+        read(s.node_pore_pressure,d.d_node_pore);
+        if (fields&S::glstat) read(s.plastic_heat,d.heat);
+        if (!selected) read(s.thermal_lag,d.d_thermal_lag);
+    }
     if (fields&(S::plot|S::nodout|S::spcforc)) {
         read(s.solid_u,v.solid.u); read(s.beam_u,v.beam.u);
     }
@@ -175,6 +220,8 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
+    if (m.cfg.subcycle_max_ratio>1)
+        throw std::invalid_argument("Subcycling requires the CPU Gather backend");
     if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         const auto ops=implicit_gpu_ops();
         return solve_unified(m,initial,output,solve_structural_gpu_stream<T>,&ops);
@@ -197,30 +244,67 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
         return mask;
     };
     Device mem;
+    auto& state=w.result.state;
+    const auto d=coupled_gpu::Tables(m,w.reference_temp,state.solid_alive).view(mem,state,m.multiphysics);
+    const bool diffusion=d.conduction || d.pore_rhs;
+    // Check the host laws before view() replaces their table pointers.
+    const bool track_erosion=diffusion && std::any_of(w.materials.begin(),w.materials.end(),
+        [](const Material<T>& x){return x.enable_erosion || x.check_failure();});
     const auto v = w.view(mem);
     Gpu<T> gpu{v,mem.scalar(v),mem.copy<double>(nullptr,blocks(v.wave_count()))};
-    ExplicitCoupling<T> scalar(m);
-    auto* fields=mem.copy<CoupledSolid>(nullptr,scalar.fields.size());
-    auto* work=mem.copy<double>(nullptr,scalar.work.size());
-    const auto ops=fields ? implicit_gpu_ops() : ImplicitGpuOps{};
-    const auto coupled=[&](bool start) {
-        if (!fields) return false;
-        auto& s=w.result.state;
-        if (!start) {
-            read(&w.clock,v.clock);
-            if (!w.clock.active) return true;
-            read(s.solid_alive,v.alive);
-            if (m.multiphysics.pore) read(s.solid_v,v.solid.v);
+    const auto thermal_ops=d.conduction ? implicit_scalar_gpu_ops() : ImplicitGpuOps{};
+    const auto pore_ops=d.pore_rhs ? implicit_scalar_gpu_ops() : ImplicitGpuOps{};
+    scalar_fem::Field pore_rhs(d.pore_rhs ? v.ns : 0);
+
+    // A changing scalar domain affects the host diffusion matrices. Log
+    // deletion indices once, rather than copying the full alive mask.
+    int* deletions=nullptr;
+    int consumed=0;
+    if (track_erosion) {
+        deletions=mem.copy<int>(nullptr,std::size_t(v.es)+1);
+        checked(cudaMemset(deletions,0,sizeof(int)));
+    }
+    const auto coupled=[&](bool initial_force) {
+        if (!d.d_coupled_fields) return false;
+        if (!initial_force) {
+            if (d.d_node_temp)
+                advance_temperature_kernel<<<blocks(v.ns),threads>>>(gpu.device_view,d);
+            if (d.d_node_pore) {
+                pore_divergence_kernel<<<blocks(v.es),threads>>>(gpu.device_view,d);
+                explicit_undrained_pore_kernel<<<blocks(v.ns),threads>>>(gpu.device_view,d);
+            }
+            if (diffusion) {
+                read(&w.clock,v.clock);
+                if (!w.clock.active) return true;
+                if (deletions) {
+                    int total=0;
+                    read(&total,deletions);
+                    if (total>consumed) {
+                        std::vector<int> erased(total-consumed);
+                        read(erased,deletions+1+consumed);
+                        for (int e:erased) state.solid_alive[e]=0;
+                        consumed=total;
+                    }
+                }
+                const auto& step=w.clock.step;
+                if (d.conduction) {
+                    read(state.node_temp,d.d_node_temp);
+                    advance_thermal(m,state,step.dt,step.time,&thermal_ops);
+                    upload(d.d_node_temp,state.node_temp);
+                }
+                if (d.pore_rhs) {
+                    read(pore_rhs,d.pore_rhs);
+                    const PoreStep pore(m,state,step.dt,step.time,&pore_ops,&pore_rhs);
+                    pore.solve_projected(state.node_pore_pressure);
+                    upload(d.d_node_pore,state.node_pore_pressure);
+                }
+            }
         }
-        scalar.prepare(m,s,w.reference_temp,w.clock.step,start,&ops);
-        checked(cudaMemcpy(fields,scalar.fields.data(),scalar.fields.size()*sizeof(CoupledSolid),
-                           cudaMemcpyHostToDevice));
-        execute_coupled<<<blocks(v.es),threads>>>(gpu.device_view,fields,work);
-        if (work && !start) {
-            read(scalar.work,work);
-            read(s.solid_alive,v.alive);
-            deposit_plastic_heat(m,s,scalar.work);
-        }
+        prepare_coupled_fields_kernel<<<blocks(v.es),threads>>>(gpu.device_view,d,initial_force);
+        execute_coupled<<<blocks(v.es),threads>>>(gpu.device_view,d.d_coupled_fields,
+                                                  d.d_plastic_work,deletions);
+        if (!initial_force && d.d_node_temp)
+            deposit_plastic_heat_kernel<<<blocks(v.ns),threads>>>(gpu.device_view,d);
         return true;
     };
     w.result.device_bytes = mem.bytes;
@@ -235,20 +319,21 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
         if (w.clock.failed) throw std::runtime_error("Invalid initial CUDA structural geometry");
     }
     if (first) {
-        download_state(w.result,v,complete ? 0u : selected(first));
+        download_state(w.result,v,d,complete ? 0u : selected(first));
         if (first&OutputSchedule::databases) read(w.sections.data(),v.sections,v.nplanes);
         w.output(*output,first);
     }
     checked(cudaStreamSynchronize(0));
     const auto start = std::chrono::steady_clock::now();
-    // Ordinary mechanical batches transfer only the clock and selected
-    // output. Scalar feedback requires one drift/solve/force per batch.
+    // Local scalar updates use the same stream and device clock as mechanics.
+    // Preserve the M15 diffusion cadence, one solve per mechanical drift.
+    const int batch=diffusion ? 1 : d.d_coupled_fields ? coupled_batch_size : batch_size;
     auto* const control=output ? output->control : nullptr;
     unsigned written=first;
     bool stopped=false;
     while (!w.clock.step.finished(m.cfg)) {
         if (control && control->poll([&](bool stop) {
-            download_state(w.result,v);
+            download_state(w.result,v,d);
             if (stop) {
                 // Re-record section cuts without taking another kick.
                 w.clock.slot=0;
@@ -263,8 +348,8 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
             w.output(*output,OutputSchedule::sense | (stop ? output->schedule.enabled & ~written : 0u));
         })) break;
         const auto& s=w.clock.step;
-        const int available=m.cfg.steps ? std::min(batch_size,int(m.cfg.steps-s.step)) : batch_size;
-        const int count=fields ? 1 : w.clock.schedule.batch(s,m.cfg.dt>0 ? m.cfg.dt : m.cfg.tssfac*s.stable_dt,available);
+        const int available=m.cfg.steps ? std::min(batch,int(m.cfg.steps-s.step)) : batch;
+        const int count=w.clock.schedule.batch(s,m.cfg.dt>0 ? m.cfg.dt : m.cfg.tssfac*s.stable_dt,available);
         for (int i=0; i<count; ++i) cycle(gpu,v,false,i==0,coupled);
         checked(cudaGetLastError());
         read(&w.clock,v.clock);
@@ -279,13 +364,13 @@ StructuralResult<T> solve_structural_gpu_stream(const StructuralModel<T>& m,
         written=w.clock.pending;
         if (written) {
             const bool full=complete || w.clock.step.finished(m.cfg);
-            download_state(w.result,v,full ? 0u : selected(w.clock.pending));
+            download_state(w.result,v,d,full ? 0u : selected(w.clock.pending));
             w.output(*output,w.clock.pending);
         }
     }
     w.result.loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
-    if (!stopped && !w.clock.pending) download_state(w.result,v);
-    if (fields) w.result.device_bytes+=ops.device_bytes();
+    if (!stopped && !w.clock.pending) download_state(w.result,v,d);
+    if (diffusion) w.result.device_bytes+=thermal_ops.device_bytes()+pore_ops.device_bytes();
     return w.finish();
 }
 

@@ -54,10 +54,17 @@ export function metalGpus(hw?: HardwareInfo) {
   return hw.metal_gpus?.length ? hw.metal_gpus : hw.gpus?.filter(g => g.backend === "metal") ?? [];
 }
 
+export function subcycleHint(job: Job): number | undefined {
+  const ratio = job.quality?.status === "ready" ? job.quality.result.report.cfl_ratio_median_to_min : undefined;
+  return ratio !== undefined && Number.isFinite(ratio) && ratio >= 2 ? ratio : undefined;
+}
+
 export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo, format: DeckFormat = "lsdyna"): boolean {
   const whole = (n: number) => Number.isInteger(n) && n > 0 && n <= 2147483647;
   return (format !== "gmsh" || !!cfg.gmshConfig?.trim())
     && (format === "lsdyna" || (cfg.backend !== "ssh" && !cfg.dynain))
+    && (cfg.subcycle === undefined || cfg.subcycle === 0 ||
+        [2, 4, 8].includes(cfg.subcycle) && cfg.backend === "cpu" && cfg.assembly === "gather")
     && (cfg.threads === 0 || whole(cfg.threads))
     && (cfg.steps === undefined || whole(cfg.steps))
     && (cfg.tend === undefined || Number.isFinite(cfg.tend) && cfg.tend > 0)

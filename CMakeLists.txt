@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.2.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -89,7 +89,7 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
               test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
-              test_m18_abaqus_gmsh_quality)
+              test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit)
 if(APPLE AND OPENEXPLICIT_ENABLE_METAL)
     enable_language(OBJCXX)
     add_library(fhy_metal STATIC src/gpu/metal_backend.mm)
@@ -118,6 +118,9 @@ if(TARGET fhy_metal)
     set_tests_properties(test_m17_metal_gpu PROPERTIES TIMEOUT 1500)
 endif()
 
+add_dependencies(test_m19_riks_subcycling_audit openexplicit)
+target_compile_definitions(test_m19_riks_subcycling_audit PRIVATE
+    M19_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 add_dependencies(test_m18_abaqus_gmsh_quality openexplicit)
 target_compile_definitions(test_m18_abaqus_gmsh_quality PRIVATE
     M18_CLI="$<TARGET_FILE:openexplicit>" M18_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
@@ -172,6 +175,12 @@ if(Python3_Interpreter_FOUND)
         DEPENDS "${matrix_generator}" "${generator}"
         COMMENT "Generating 12 OpenExplicit v1.0 R12 validation decks" VERBATIM)
     target_sources(test_m10_v1_validation PRIVATE ${matrix_decks})
+    add_custom_command(OUTPUT "${matrix_dir}/case09_z8.k"
+        COMMAND Python3::Interpreter "${matrix_generator}" --out-dir "${matrix_dir}" --case09-z8
+        DEPENDS "${matrix_generator}" "${generator}" VERBATIM)
+    target_sources(test_m19_riks_subcycling_audit PRIVATE "${matrix_dir}/case09_z8.k")
+    add_dependencies(test_m19_riks_subcycling_audit test_m10_v1_validation)
+    target_compile_definitions(test_m19_riks_subcycling_audit PRIVATE FHY_V1_MATRIX_DIR="${matrix_dir}")
     target_compile_definitions(test_m10_v1_validation PRIVATE FHY_V1_MATRIX_DIR="${matrix_dir}")
 endif()
 

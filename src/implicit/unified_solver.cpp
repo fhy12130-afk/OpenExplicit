@@ -1,5 +1,5 @@
 #include "unified_solver.hpp"
-#include "nonlinear_implicit.hpp"
+#include "arc_length.hpp"
 #include "eigen_solver.hpp"
 #include "eigen_output.hpp"
 #include <chrono>
@@ -231,6 +231,8 @@ StructuralResult<T> solve_unified(const StructuralModel<T>& m,const StructuralSt
     const auto start=std::chrono::steady_clock::now();
     const auto& c=m.implicit;
     c.validate();
+    if (c.arc_length() && m.multiphysics.soln==1)
+        throw std::invalid_argument("Thermal-only analysis cannot use arc length");
     if (m.multiphysics.soln==1) return thermal_only(m,initial,output,gpu);
     const bool buckle=c.imflag==1 && c.buckling_modes>0;
     const bool modal=c.imflag==1 && c.neig>0;
@@ -258,7 +260,8 @@ StructuralResult<T> solve_unified(const StructuralModel<T>& m,const StructuralSt
             if (modal && !preload) {
                 loads(DofMap(w,w.result.state,begin),w,w.result.state,begin);
                 record(w,output,output?output->schedule.enabled:0,true);
-            } else completed=implicit_segment(w,segment.end,output,gpu,buckle,first);
+            } else if (c.arc_length()) completed=arc_segment(w,output,gpu);
+            else completed=implicit_segment(w,segment.end,output,gpu,buckle,first);
             if (completed && (buckle || modal)) {
                 w.result.modes=analyze(w,w.result.state,buckle?c.buckling_modes:c.neig,buckle,false,true);
                 w.result.implicit_solver="ldl";

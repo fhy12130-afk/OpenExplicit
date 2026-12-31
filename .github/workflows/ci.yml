@@ -31,7 +31,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite through M18
+      - name: Run full CTest suite through M19
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: Check Metal target and hardware inventory
@@ -73,6 +73,37 @@ jobs:
               assert q["inverted_count"] == 0 and q["total_elements"] == 40
               assert all(r["recommended_dt2ms_s"] == -r["dt_target_s"] for r in q["dt2ms_recommendations"])
           assert pathlib.Path("initial.vtu").stat().st_size > 0
+          PYTHON
+          mkdir -p ci_m19
+          "$BIN" --deck examples/m19_mises_truss_riks.k --db-dir ci_m19 --sample-every 1 --json ci_m19/k.json
+          "$BIN" --deck examples/m19_mises_truss_riks.inp --plot-every 5 --pvd ci_m19/path.pvd --json ci_m19/inp.json
+          "$BIN" --deck examples/m19_mises_truss_riks.k --arc-length --max-load-factor 0.5 --json ci_m19/cap.json
+          "$BIN" --deck examples/m19_mises_truss_riks.k --steps 260 --save-ckpt ci_m19/path.bin
+          "$BIN" --deck examples/m19_mises_truss_riks.k --load-ckpt ci_m19/path.bin --db-dir ci_m19/restart --sample-every 1
+          "$BIN" --deck examples/m19_graded_subcycle.k --subcycle --json ci_m19/graded.json
+          "$BIN" --deck examples/m19_graded_subcycle.k --subcycle 0 --json ci_m19/off.json
+          if "$BIN" --deck examples/m19_graded_subcycle.k --subcycle 3; then exit 1; fi
+          "$PY" - <<'PYTHON'
+          import csv, json, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("ci_m19")
+          def read(name):
+              return json.loads((root / (name + ".json")).read_text())
+          k, inp = read("k"), read("inp")
+          assert k["load_factors"] == inp["load_factors"] and min(k["load_factors"]) < 0
+          assert k["arc_length"]["post_peak_steps"] > 0
+          assert abs(read("cap")["arc_length"]["final_load_factor"] - .5) < 1e-9
+          times = [float(f.get("timestep")) for f in ET.parse(root / "path.pvd").findall("Collection/DataSet")]
+          assert len(times) > 5 and all(t > s for s, t in zip(times, times[1:]))
+          for name in ["glstat", "spcforc", "nodout"]:
+              with (root / (name + ".csv")).open(newline="") as f:
+                  rows = list(csv.DictReader(f))
+              assert [float(r["load_factor"]) for r in rows] == [0] + k["load_factors"]
+              with (root / "restart" / (name + ".csv")).open(newline="") as f:
+                  assert list(csv.DictReader(f)) == rows[260:]
+          sc = read("graded")["subcycling"]
+          assert sc["enabled"] and sc["max_ratio"] == 8 and sc["eval_savings_pct"] >= 60
+          assert not read("off")["subcycling"]["enabled"]
           PYTHON
           for deck in examples/m12_{static,modal,switch}.k; do
             "$BIN" --check-deck "$deck"
@@ -296,7 +327,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin test_m18_abaqus_gmsh_quality
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit
       - name: Build split CUDA plugin and check driverless startup
         run: |
           cmake -S . -B portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON -DCMAKE_CUDA_ARCHITECTURES=89

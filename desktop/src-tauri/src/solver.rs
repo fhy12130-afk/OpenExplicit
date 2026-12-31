@@ -26,6 +26,7 @@ pub struct RunRequest {
     threads: u32,
     precision: String,
     assembly: String,
+    subcycle: Option<u8>,
     outputs: Vec<String>,
     steps: Option<u32>,
     tend: Option<f64>,
@@ -324,6 +325,14 @@ impl RunRequest {
         pair("--threads", &self.threads.to_string());
         pair("--prec", &self.precision);
         pair("--assembly", &self.assembly);
+        if let Some(n) = self.subcycle.filter(|&n| n != 0) {
+            if !matches!(n, 2 | 4 | 8) || self.backend != "cpu" || self.assembly != "gather" {
+                return Err(io::Error::other(
+                    "Subcycling requires CPU Gather and 2, 4 or 8",
+                ));
+            }
+            pair("--subcycle", &n.to_string());
+        }
         pair("--implicit-solver", solver);
         pair("--ipc-jsonl", "-");
         pair("--control-file", "control");
@@ -659,6 +668,29 @@ mod tests {
             .windows(2)
             .any(|p| p[0] == "--gmsh-config" && Path::new(&p[1]) == config));
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn subcycle_cli_is_optional_and_validated() -> io::Result<()> {
+        let deck = Path::new("graded.k");
+        let mut request: RunRequest = serde_json::from_value(json!({
+            "id":"m19","deck":deck,"solver":"","backend":"cpu",
+            "precision":"fp64","assembly":"gather","threads":0,"outputs":[]
+        }))?;
+        assert!(!request.args(deck, false)?.iter().any(|s| s == "--subcycle"));
+        for n in [2, 4, 8] {
+            request.subcycle = Some(n);
+            assert!(request
+                .args(deck, false)?
+                .windows(2)
+                .any(|p| p[0] == "--subcycle" && p[1] == n.to_string()));
+        }
+        request.subcycle = Some(3);
+        assert!(request.args(deck, false).is_err());
+        request.subcycle = Some(8);
+        request.backend = "gpu".into();
+        assert!(request.args(deck, false).is_err());
+        Ok(())
     }
 
     #[test]

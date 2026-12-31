@@ -71,6 +71,8 @@ struct Equilibrium {
                   (!cfg.tdydth || old.step.time<cfg.tdydth)),
           imposed(d.prescribed(w,old,time)),previous_v(d.field(old,true)),
           previous_a(d.size),predictor(d.size),previous_net(d.size) {
+        // The arc corrector supplies the previous proportional load.
+        if (cfg.arc_length() && old.step.time>=cfg.arctim) return;
         auto start=old;
         auto initial=assemble(d,w,old,start,Vector(d.size),0,0,nonlinear,false,false,cfg.consistent_mass);
         previous_load=initial.external;
@@ -326,9 +328,15 @@ bool implicit_segment(structural_detail::Workspace<T>& w,double end,StructuralOu
             if (c.dtmax>0) dt=std::min(dt,c.dtmax);
         }
         s.unified.implicit_dt=dt;
-        const bool final=(timed && s.step.time>=end) || s.step.finished(m.cfg);
+        const bool preload_limit=c.arc_length() && c.lsmtp && s.unified.implicit_steps>=std::uint64_t(c.lsmtp);
+        if (c.arc_length()) {
+            w.result.load_factors.push_back(s.unified.load_factor);
+            s.unified.peak_load_factor=s.unified.load_factor;
+        }
+        const bool final=preload_limit || (timed && s.step.time>=end) || s.step.finished(m.cfg);
         written=schedule.due(start,s.step,final);
         record(w,out,written,final || (m.cfg.sample_every && int(s.step.step)%m.cfg.sample_every==0));
+        if (preload_limit) break;
     }
     return true;
 }

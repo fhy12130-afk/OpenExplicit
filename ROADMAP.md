@@ -120,3 +120,11 @@
 - [x] 原生读取 [Abaqus 单步模型](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)与 [Gmsh ASCII 2.2 / 4.1](GMSH.md)，保留物理组与实例集合。Gmsh 使用 JSON 绑定分析条件。
 - [x] `--mesh-quality` 给出翻转、形状、CFL 分布、前十个瓶颈及两档增质量预算对应的 DT2MS 建议。[桌面端](desktop/README.md)在初始 VTU 上按 EID 标红。
 - [x] [回归测试](tests/test_m18_abaqus_gmsh_quality.cpp)核对静力挠度、前四阶频率、显式塑性响应、混合单元和增质量解析值。
+
+## M19 · 弧长法、子循环与多物理场（`v2.3.0`）
+
+- [x] [Crisfield 球面和柱面弧长法](STRUCTURAL.md#proportional-static-continuation)接入两种输入格式，用双杆失稳和三维塑性柱核验峰后路径与 v6 续算。
+- [x] [CPU Gather 显式子循环](STRUCTURAL.md#explicit-cpu-multi-rate-stepping)支持实体网格分层，桌面端显示 CFL 比值。回归测试检查耗时、能量、动量和跨线程续算。
+- [x] [CUDA 局部耦合](STRUCTURAL.md#explicit-cuda-coupling)在设备更新温度、塑性热和不排水孔压，扩散子步复用稀疏矩阵乘法。
+- [x] [Case 09 九组对照](STRUCTURAL.md#m19-case-09-physical-audit)量化接触、速率效应、断裂能和厚度离散的影响，保留原始模型和容差。
+- [ ] 用 CUDA 12.1 与 12.8 以及 NVIDIA 实机核验编译、耦合计算差异和传输耗时。取得 R12 有符号接触力时程后直接积分，并继续核对跨中挠度差异。

@@ -1926,6 +1926,27 @@ class Reader {
                 if (a[5]) c.rctol=a[5];
                 if (a[6]) c.lstol=a[6];
                 c.abstol=a[7];
+                if (c.arc_length() && data()) {
+                    // Standard decks reserve Card 2 for output controls.
+                    // Accept the compact form with just the arc row as well.
+                    auto text=line;
+                    auto arc=card();
+                    if (data()) { text=line; arc=card(); }
+                    else if (arc.count==8) arc=Card{}; // output controls only
+                    c.arclen=arc[0]; c.arcmth=arc[1]?integer(arc[1]):1;
+                    c.arcdmp=arc[2];
+                    // Blank PSI retains the method default. An explicit
+                    // numeric zero is meaningful even in spherical mode.
+                    bool has_psi=arc.count>3;
+                    Text row=text;
+                    if (has_psi && row.find(',')!=Text::npos) {
+                        for (int j=0;j<3;++j) row.remove_prefix(row.find(',')+1);
+                        has_psi=!trim(row.substr(0,row.find(','))).empty();
+                    } else if (has_psi && row.size()>30 && trim(row.substr(30,10)).empty())
+                        has_psi=false;
+                    c.arcpsi=c.arcmth==3?0:(has_psi?arc[3]:1);
+                    c.arcalf=arc[4]; c.arctim=arc[5]; c.lsmtp=integer(arc[6]);
+                }
             } else if (key=="*CONTROL_IMPLICIT_DYNAMICS") {
                 c.imass=integer(a[0]); c.alpha=a[7];
                 c.gamma_specified=a[1]!=0; c.beta_specified=a[2]!=0;
@@ -2029,6 +2050,10 @@ class Reader {
             while (data()) next(); // Compat, blocker payloads and optional tails.
         }
         auto& implicit=model.implicit;
+        if (implicit.arc_length() && !implicit.imflag) {
+            implicit.enabled=true;
+            implicit.imflag=1;
+        }
         if (implicit.imflag<0 || implicit.imflag==2)
             implicit.switch_curve=curve(std::abs(double(implicit.imflag)));
         implicit.validate();

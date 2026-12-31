@@ -94,6 +94,7 @@ export type Config = {
   threads: number;
   precision: "fp32" | "fp64";
   assembly: "gather" | "atomic";
+  subcycle?: 0 | 2 | 4 | 8;
   outputs: Format[];
   tend?: number;
   steps?: number;

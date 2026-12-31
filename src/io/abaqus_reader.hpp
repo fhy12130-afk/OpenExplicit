@@ -115,6 +115,17 @@ inline void procedure(const Block& b,SolverConfig& cfg,ImplicitConfig& c) {
         c.iform=1;
         if (b.key=="*FREQUENCY") c.neig=positive(f[0]);
         else c.buckling_modes=positive(f[0]);
+    } else if (b.key=="*STATIC" && b.options.count("RIKS")) {
+        require(!b.options.count("DIRECT") && f.size()<=5,
+                "Expected Riks initial arc, total arc, minimum, maximum and optional max LPF");
+        c.nsolvr=9;
+        c.iauto=1;
+        c.arclen=field(f,0);
+        cfg.tend=field(f,1,1);
+        c.dtmin=field(f,2);
+        c.dtmax=field(f,3);
+        c.arcalf=field(f,4);
+        require(cfg.tend>0,"Expected positive total arc length");
     } else {
         require(f.size()<=4,"Expected initial increment, period, minimum and maximum increments");
         cfg.tend=field(f,1,1);
@@ -376,6 +387,7 @@ class Reader {
                 require(amplitudes.emplace(b.need("NAME"),amplitude(b)).second,"Duplicate amplitude name");
             } else if (k=="*STEP") {
                 if (b.option("NLGEOM")=="NO") model.implicit.iform=1;
+                if (b.options.count("INC")) model.implicit.lsmtp=positive(b.need("INC"));
             } else if (k=="*STATIC" || k=="*DYNAMIC" || k=="*FREQUENCY" || k=="*BUCKLE")
                 procedure(b,model.cfg,model.implicit);
             else if (current) current->push_back(&b);

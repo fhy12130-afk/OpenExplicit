@@ -14,6 +14,7 @@
 #include "output_schedule.hpp"
 #include "rigid_body.hpp"
 #include "surface_load.hpp"
+#include <array>
 #include <cstdint>
 #include <map>
 #include <unordered_map>
@@ -165,8 +166,38 @@ struct StructuralModel {
     }
 };
 
+struct SubcycleStats {
+    bool enabled=false;
+    int max_ratio=1;
+    std::array<std::uint64_t,5> tier_counts{}; // live elements by log2(ratio)
+    std::uint64_t evaluations=0;
+    double eval_savings_pct=0;
+    std::string diagnostic;
+};
+
+template<class T>
+const char* subcycle_incompatibility(const StructuralModel<T>& m) {
+    if (m.implicit.enabled || m.implicit.post_modal) return "implicit or modal analysis";
+    if (m.multiphysics.thermal() || m.multiphysics.pore) return "multiphysics";
+    if (m.contact || !m.contacts.empty()) return "contact";
+    if (m.cbis) return "CBIS";
+    if (m.solid.nodes.empty() || !m.beam_x.empty() || !m.beams.empty() || !m.shells.empty() ||
+        !m.discrete.empty() || !m.point_masses.empty()) return "requires a solid mesh without shell or line nodes";
+    if (m.cfg.assembly!=AssemblyMode::Gather) return "requires Gather assembly";
+    return nullptr;
+}
+
+template<class T>
+bool subcycle_requested(const StructuralModel<T>& m) {
+    return m.cfg.subcycle_max_ratio>1 && !subcycle_incompatibility(m);
+}
+
 template<class T>
 struct StructuralState : HistoryPool<T> {
+    // Synchronized macro boundaries retain the force split, including
+    // viscous tractions that cannot be reconstructed from final velocities.
+    std::vector<Vec<T>> subcycle_force;
+    std::vector<double> subcycle_stable;
     std::uint64_t setup_hash = 0;
     Step step{};
     UnifiedState unified{};
@@ -326,9 +357,12 @@ struct StructuralSample {
 
 template<class T>
 struct StructuralResult {
+    SubcycleStats subcycling;
     StructuralState<T> state;
     std::vector<EigenMode> modes;
     std::vector<double> intact_frequencies;
+    std::vector<double> load_factors;
+    double max_arc_residual=0;
     std::string implicit_solver;
     std::vector<StructuralSample<T>> samples;
     double physical_mass = 0, added_mass = 0;

@@ -146,4 +146,26 @@ ImplicitGpuOps implicit_gpu_ops() {
     },[peak](){return *peak;}};
 }
 
+ImplicitGpuOps implicit_scalar_gpu_ops() {
+    // The load changes every drift. Constant dt, mesh and boundary masks
+    // often leave the entire diffusion matrix unchanged. Compare the actual
+    // coefficients as well: radiation, cutbacks and deletion invalidate it.
+    struct Cache {
+        CsrMatrix matrix;
+        ImplicitGpuProduct product;
+    };
+    const auto cache=std::make_shared<Cache>();
+    const auto ops=implicit_gpu_ops();
+    return {[cache,ops](const CsrMatrix& a) {
+        const auto& old=cache->matrix;
+        if (!cache->product || old.n!=a.n || old.row_ptr!=a.row_ptr ||
+            old.col_idx!=a.col_idx || old.values!=a.values) {
+            cache->product={};
+            cache->matrix=a;
+            cache->product=ops.prepare(a);
+        }
+        return cache->product;
+    },ops.device_bytes};
+}
+
 } // namespace fhy

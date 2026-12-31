@@ -193,7 +193,7 @@ class Input {
             {"*BEAM SECTION",{"ELSET","MATERIAL","SECTION"}},{"*MASS",{"ELSET","TYPE"}},
             {"*AMPLITUDE",{"NAME","DEFINITION","TIME"}},{"*BOUNDARY",{"TYPE","AMPLITUDE"}},
             {"*CLOAD",{"AMPLITUDE"}},{"*DLOAD",{"AMPLITUDE"}},{"*INITIAL CONDITIONS",{"TYPE"}},
-            {"*STEP",{"NAME","NLGEOM","INC","PERTURBATION"}},{"*STATIC",{"DIRECT"}},
+            {"*STEP",{"NAME","NLGEOM","INC","PERTURBATION"}},{"*STATIC",{"DIRECT","RIKS"}},
             {"*DYNAMIC",{"EXPLICIT","DIRECT USER CONTROL","DIRECT","ALPHA"}},
             {"*FREQUENCY",{"EIGENSOLVER","NORMALIZATION"}},{"*BUCKLE",{"EIGENSOLVER"}}
         };

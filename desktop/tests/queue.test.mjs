@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendEvents, createJob, deckFormat, formatLabel, metalGpus, nextJob, recheckJob, validConfig } from "../src/queue.ts";
+import { appendEvents, createJob, deckFormat, formatLabel, metalGpus, nextJob, recheckJob, subcycleHint, validConfig } from "../src/queue.ts";
 
 const settings = { sshHost: "" };
 const ready = name => ({...createJob(name), status: "ready"});
@@ -105,4 +105,18 @@ test("Metal scheduling requires a live device and explicit FP32 settings", () =>
   assert.equal(nextJob([job], "all", settings, {...hw, metal_available:false}), undefined);
   assert.ok(!validConfig(job.config, settings, {cuda_available:true, gpus:[{index:0}]}));
   assert.ok(!validConfig({...job.config, postModal:1}, settings, hw));
+});
+
+test("subcycling stays opt-in, validates CPU Gather tiers and shows the CFL ratio at 2x", () => {
+  const job = ready("graded.k");
+  assert.equal(job.config.subcycle, undefined);
+  for (const subcycle of [0, 2, 4, 8]) assert.ok(validConfig({...job.config, subcycle}, settings));
+  for (const subcycle of [1, 3, 16, "8"]) assert.ok(!validConfig({...job.config, subcycle}, settings));
+  for (const patch of [{backend:"gpu"}, {assembly:"atomic"}])
+    assert.ok(!validConfig({...job.config, subcycle:8, ...patch}, settings, {cuda_available:true}));
+  assert.equal(subcycleHint(job), undefined);
+  for (const ratio of [1.99, 2, 8.5]) {
+    job.quality = {status:"ready", result:{report:{cfl_ratio_median_to_min:ratio}}};
+    assert.equal(subcycleHint(job), ratio >= 2 ? ratio : undefined);
+  }
 });

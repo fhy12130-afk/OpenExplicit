@@ -5,7 +5,7 @@
 // C entry point and POD table. Solver objects travel by opaque address only.
 // Ship host and plugin from the same build (in particular the same C++ CRT,
 // STL and iterator debug mode). Bump the ABI for changes to object layouts.
-#define OPENEXPLICIT_CUDA_ABI_VERSION 1u
+#define OPENEXPLICIT_CUDA_ABI_VERSION 2u
 #define OPENEXPLICIT_CUDA_ERROR_SIZE 1024
 
 #ifdef __cplusplus

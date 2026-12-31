@@ -2,6 +2,19 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.3.0] - 2027-01-01
+
+### Added
+
+- [Crisfield continuation](STRUCTURAL.md#proportional-static-continuation) with NSOLVR 9 and 6, Abaqus `*STATIC, RIKS`, `--arc-length [DL0]`, `--max-load-factor LPF` and load-factor histories. The [M19 test](tests/test_m19_riks_subcycling_audit.cpp) follows the two folds of a Mises truss and post-peak softening of a J2 column.
+- [CPU Gather subcycling](STRUCTURAL.md#explicit-cpu-multi-rate-stepping) with `--subcycle [N]`, tier statistics and an optional [Desktop](desktop/README.md) control. Checkpoint v6 uses optional ARC1 and SUB1 records.
+- A [controlled Case 09 comparison](STRUCTURAL.md#m19-case-09-physical-audit) separates the effect of the contact formulation from mesh, rate and fracture-energy sensitivity. The R12 force time series remains unavailable.
+
+### Changed
+
+- [CUDA multiphysics](STRUCTURAL.md#explicit-cuda-coupling) uses persistent active scalar fields, device-side heat and Biot updates, batches of up to 64 local steps and cached diffusion matrix products. Rebuild the CLI and plugin together for ABI 2.
+- The [release job](.github/workflows/release.yml) builds `75-real;80-real;89` with two NVCC threads and two build jobs. CI compiles the M19 CUDA test branch on 12.1 and 12.8.
+
 ## [2.2.0] - 2027-01-01
 
 ### Added

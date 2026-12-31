@@ -19,6 +19,8 @@ struct ImplicitGpuOps {
 
 #ifdef FHY_HAS_CUDA
 ImplicitGpuOps implicit_gpu_ops();
+// One cache per scalar equation, owned by a single explicit trajectory.
+ImplicitGpuOps implicit_scalar_gpu_ops();
 #endif
 
 } // namespace fhy

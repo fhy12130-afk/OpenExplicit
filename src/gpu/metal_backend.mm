@@ -163,6 +163,7 @@ bool metal_supports_structural(const StructuralModel<float>& m,std::string* reas
         if (reason) *reason=std::string("Metal v1 does not support ")+feature;
         return false;
     };
+    if (m.cfg.subcycle_max_ratio>1) return reject("multi-rate subcycling");
     if (m.implicit.enabled || m.implicit.post_modal || m.implicit.neig || m.implicit.buckling_modes)
         return reject("implicit, modal or buckling analysis");
     if (m.multiphysics.thermal() || m.multiphysics.pore) return reject("multiphysics");

@@ -2,9 +2,11 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit Hex8 subset](#m17-apple-silicon-metal). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
+See [M19 continuation and multi-rate integration](#m19-arc-length-and-subcycling) and the [Case 09 audit](#m19-case-09-physical-audit).
+
 See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
 
-## v2.2.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.3.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -236,7 +238,7 @@ The backward-Euler step solves $(S+\Delta t H)p_{n+1}=S p_n-G\Delta u$, with Dar
 
 ### Execution, output and verification
 
-Mechanical-only runs retain their device view and allocate zero nodal scalar buffer bytes. Empty host containers still occupy descriptor space. In a CUDA coupled cycle the host assembles scalar systems from the active elements and the drift velocities, transfers interpolated fields for the CUDA stress update, and gathers plastic work. PCG can use CUDA matrix products. Direct factorization and nonlinear control run on the CPU.
+Mechanical-only runs retain their device view and allocate zero nodal scalar buffer bytes. Empty host containers still occupy descriptor space. See [M19 explicit CUDA coupling](#explicit-cuda-coupling) for the device-resident scalar updates, diffusion solves and output transfers.
 
 * VTU/PVD point arrays are `temperature_k` and `pore_pressure_pa`. Thermal d3plot writes IT=1 with nodal temperatures between coordinates and velocities. Coordinates use physical displacement at 1×. Cell stress output remains the skeleton stress.
 * `--db-dir` adds `thout.csv` and/or `poreout.csv` on the GLSTAT schedule. `--lsdyna-ascii-dir` adds `thout`. Temperature statistics include $\sum_i C_i T_i$ and cumulative plastic heat. Pore statistics include the minimum current-to-initial effective stress ratio, maximum $r_u=p/\sigma'_{v0}$ and a flag for $r_u\ge1$. The default denominator is the initial compressive Z stress projected by tributary volume. Without a positive reference, ratio and indicator columns are blank. The flag alone does not establish liquefaction.
@@ -466,7 +468,7 @@ Each row gives the first card in field order. The preflight recognizes these six
 |---|---|---|
 | `*CONTROL_IMPLICIT_GENERAL` | `IMFLAG,DT0,IFORM,NSBS,IGS,CNSTN,FORM` | 0 explicit, 1 implicit, 2 switch by curve 2, negative switch by curve ID −IMFLAG. DT0 sets the first implicit step. IFORM=1 uses linear geometry, 2 nonlinear. IGS controls initial-stress stiffness in nonlinear equilibrium and prestressed modes. |
 | `*CONTROL_IMPLICIT_AUTO` | `IAUTO,ITEOPT,ITEWIN,DTMIN,DTMAX,DTEXP,KFAIL,KCYCLE` | IAUTO=0 fixed. With 1 the default target is 11 iterations with a window of 5. Fast convergence grows the step by 1.5, slow convergence halves it. Up to five halvings retry a failed increment within the specified bounds. |
-| `*CONTROL_IMPLICIT_SOLUTION` | `NSOLVR,ILIMIT,MAXREF,DCTOL,ECTOL,RCTOL,LSTOL,ABSTOL` | 1 linear, 2 Newton, 12 BFGS (default). Defaults are 40 iterations, 15 tangent formations, relative displacement, energy and force tolerances of 0.001, 0.01 and 0.01, secant tolerance 0.9 and zero absolute force tolerance. |
+| `*CONTROL_IMPLICIT_SOLUTION` | `NSOLVR,ILIMIT,MAXREF,DCTOL,ECTOL,RCTOL,LSTOL,ABSTOL` | 1 linear, 2 Newton, 12 BFGS (default), [6 and 9 for arc length](#proportional-static-continuation). Defaults are 40 iterations, 15 tangent formations, relative displacement, energy and force tolerances of 0.001, 0.01 and 0.01, secant tolerance 0.9 and zero absolute force tolerance. |
 | `*CONTROL_IMPLICIT_DYNAMICS` | `IMASS,GAMMA,BETA,TDYBIR,TDYDTH,TDYBUR,IRATE,ALPHA` | 0 static, 1 dynamic. Newmark defaults to γ=0.5 and β=0.25. For −0.3 ≤ α < 0, omitted values become γ=0.5−α and β=(1−α)²/4. Birth and death delimit the dynamic interval. |
 | `*CONTROL_IMPLICIT_EIGENVALUE` | `NEIG,CENTER,LFLAG,LFTEND,RFLAG,RHTEND,EIGMTH,SHFSCL` | With IMFLAG=1 request NEIG modes near CENTER in Hz. Nonzero LFLAG and RFLAG enable the lower and upper frequency bounds. A loaded model with end time greater than DT0 first equilibrates the preload. |
 | `*CONTROL_IMPLICIT_BUCKLE` | `NMODE,BCKMTH` | With IMFLAG=1 request NMODE positive multipliers of the end-time reference load. Select one of buckling and vibration per run. |
@@ -1135,7 +1137,7 @@ int main() {
 }
 ```
 
-For CUDA include `gpu/structural_gpu.hpp` and call `solve_structural_gpu`. Reference preprocessing builds the CSR lists, masses, candidate faces and original CBIS hosts on the CPU. The GPU keeps all fields and histories resident throughout stepping. The host checks the clock and collects requested samples in batches of up to 128 steps. It downloads the full state once at the end.
+For CUDA include `gpu/structural_gpu.hpp` and call `solve_structural_gpu`. Reference preprocessing builds the CSR lists, masses, candidate faces and original CBIS hosts on the CPU. For mechanical-only solves the host checks the clock in batches of up to 128 steps. [Coupled solves](#explicit-cuda-coupling) use up to 64 steps. Output and control events can shorten a batch. The final state is downloaded at exit.
 
 ## Model conventions
 
@@ -1186,7 +1188,7 @@ ctest --test-dir portable -C Release -R test_m16_hardware_plugin --output-on-fai
 ./portable/openexplicit --peek-lines examples/m9_impact.k:42:2
 ```
 
-Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. Without the toolkit, dynamic builds for Linux and Windows can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. CTest registers 20 base tests, plus `cuda_smoke` on CUDA builds or `test_m17_metal_gpu` on Metal builds. Run the entire CUDA suite only with a usable device.
+Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. Without the toolkit, dynamic builds for Linux and Windows can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. CTest registers 22 base tests, plus `cuda_smoke` on CUDA builds or `test_m17_metal_gpu` on Metal builds. Run the entire CUDA suite only with a usable device.
 
 ### Loader and inventory
 
@@ -1311,7 +1313,7 @@ RECT takes width and height, CIRC takes radius, BOX takes width, height and left
 
 - `*BOUNDARY` accepts a node or set, DOFs 1–6, ENCASTRE, PINNED, XSYMM, YSYMM and ZSYMM. Nonzero displacement or velocity and `*CLOAD` use an optional `*AMPLITUDE`. TABULAR is linear between samples. SMOOTH STEP uses 128 linear segments per quintic span. `*INITIAL CONDITIONS, TYPE=VELOCITY` sets nodal rates.
 - `*DLOAD` accepts one GRAV vector (all elements or a selected region) and pressure with optional amplitude. Solid P defaults to P1. Use P1–P6 on hexes, P1–P4 on tets and P1–P5 on wedges. Positive solid pressure acts inward. Shell P and P1 follow the element normal, P2 reverses it.
-- One `*STEP` / `*END STEP` procedure is supported. `*STATIC` and implicit `*DYNAMIC` take initial increment, period, minimum and maximum increment. Implicit dynamics uses Newmark or HHT with ALPHA. `*DYNAMIC, EXPLICIT` takes `[fixed dt], period`. `*FREQUENCY` and `*BUCKLE` take a mode count. Solver-specific eigensolver selection and normalization use OpenExplicit defaults.
+- One `*STEP` / `*END STEP` procedure is supported. `*STATIC` and implicit `*DYNAMIC` take initial increment, period, minimum and maximum increment. [`*STATIC, RIKS`](#proportional-static-continuation) selects M19 arc length. Implicit dynamics uses Newmark or HHT with ALPHA. `*DYNAMIC, EXPLICIT` takes `[fixed dt], period`. `*FREQUENCY` and `*BUCKLE` take a mode count. Solver-specific eigensolver selection and normalization use OpenExplicit defaults.
 - `CompatIgnored` covers `*OUTPUT`, `*NODE OUTPUT`, `*ELEMENT OUTPUT`, `*HISTORY OUTPUT`, `*PREPRINT`, `*NODE PRINT`, `*EL PRINT`, `*FILE OUTPUT`, `*ENERGY OUTPUT`, restart output and empty `*SYSTEM`. Transformed systems, `*RESTART, READ`, unknown physics such as `*CONTACT PAIR`, `*HYPERELASTIC`, `*USER MATERIAL` and `*COHESIVE SECTION`, or unsupported types such as C3D20R and CPE4 block import.
 
 ### Gmsh and physical groups
@@ -1338,3 +1340,111 @@ The wave estimate is `dt = length / c`. Solids use the material dilatational spe
 For 1% and 5% budgets, bisection finds the largest feasible target from the minimum through the median step. Each positive-step cell contributes `m_e × max(0, (target / dt_e)² − 1)` to added mass. The denominator is their total physical mass, using density and volume, shell thickness × area or line section × length, with stored cable volume and restart inertia where applicable. The report gives `recommended_dt2ms_s = −target`, predicted speedup `target / min_dt_s`, number of scaled cells and actual added percentage. No input is modified. With no positive steps the summary uses zero and the ranking and recommendations are empty.
 
 [Regression tests](tests/test_m18_abaqus_gmsh_quality.cpp) compare the Abaqus example with the M12 eight-point cantilever and the Gmsh example with its one-point equivalent. The different formulations give about −2.755 mm and −3.643 mm respectively at node 95. The tests also compare four modal frequencies and a separate explicit plastic cube, check mixed assemblies, ASCII versions, blockers, a 10× bottleneck and inverted solids.
+
+## M19 arc length and subcycling
+
+### Proportional static continuation
+
+Run from the repository root. The two shallow-truss decks have matching controls. Use a separate output directory for each run.
+
+```sh
+./build/openexplicit --deck examples/m19_mises_truss_riks.k --sample-every 1 --db-dir truss --json truss.json
+./build/openexplicit --deck examples/m19_mises_truss_riks.inp --pvd path.pvd --plot-every 5 --json path.json
+./build/openexplicit --deck examples/m19_softening_column.inp --arc-length 0.0001 --max-load-factor 0.8 --json capped.json
+```
+
+- In `*CONTROL_IMPLICIT_SOLUTION`, NSOLVR 9 reforms the tangent at each corrector. NSOLVR 6 holds the predictor tangent through the increment. The optional continuation row is `ARCLEN,ARCMTH,ARCDMP,ARCPSI,ARCALF,ARCTIM,LSMTP`. Supply it after the reserved output row or directly after the solver row in up to seven fields. A lone eight-field row is treated as output controls. Other fields in the output row have no effect here.
+- ARCLEN sets the initial radius. Zero uses the norm of the first linear displacement predictor, scaled by DT0 divided by end time when DT0 is specified. ARCMTH 1 defaults to a sphere with ψ = 1. A zero weight or ARCMTH 3 gives a cylinder. For SI loads large compared to displacements choose a consistent displacement per force scale for ψ. ARCDMP is a positive upper bound on radius. DTMIN and DTMAX on `*CONTROL_IMPLICIT_AUTO` also bound the adaptive radius. The final increment can be shorter.
+- ARCALF stops at the first increasing crossing of a positive load factor. Leave this field zero to traverse the peak. ARCTIM starts continuation after a load-controlled proportional ramp. LSMTP limits cumulative increments including preload. Zero disables each optional limit. `--arc-length [DL0]` enables continuation, with automatic radius for the bare flag. `--max-load-factor LPF` overrides ARCALF.
+- `*STEP, NLGEOM=YES, INC=N` followed by `*STATIC, RIKS` maps to NSOLVR 9. The supported row is `initial arc, total arc, min arc, max arc, optional max LPF`. INC supplies the step limit. This subset has no displacement-based stop or second Abaqus step.
+- The [continuation solver](src/implicit/arc_length.hpp) freezes the nodal, surface and body load vector at the deck end-time ordinate in the initial geometry. The path is static, with fixed homogeneous constraints. Time-dependent prescribed motion, blast, thermal and pore-fluid evolution are outside this method. A face load retains its initial direction. A nonproportional force history cannot be reconstructed from one load parameter. Use the ordinary time-domain modes for physical rates.
+
+The predictor sign follows the previous converged increment in the metric $||Δu||² + ψ² ||f_\mathrm{ref}||² Δλ²$. The symmetric LDLᵀ solver retains negative pivots across a fold. Each correction uses the same factors for the residual and reference-load solves. Of the two quadratic roots the one most closely aligned with the trial increment is retained. A non-real intersection, invalid geometry or iteration exhaustion discards trial histories and halves the radius. KFAIL, or MAXREF when KFAIL is unset, limits retries. The next accepted radius scales by $\sqrt{\mathrm{ITEOPT}/I}$. The residual reported in JSON is normalized by $||f_\mathrm{ref}||\max(1,|λ|)$ on the free rows. LDLᵀ is used on the continuation path even with a PCG preference.
+
+For time-controlled runs the end time is the total pseudo-arc budget. The reported `time_s` advances by accepted radius, including during unloading. Plot frames use that monotone coordinate. Plot force against displacement with `load_factor` in `glstat.csv`, `spcforc.csv` and `nodout.csv`. For the truss take node 2, $w=-u_y$, and signed apex force $-0.006λ$ N. JSON includes the current run's `load_factors` and the `arc_length` summary. `post_peak_steps` counts accepted steps below the running maximum. Checkpoint v6 ARC1 carries the reference vector, prior increment, signed load increment, peak, counts and available nodal and line work. Continuation restarts retain the same metric.
+
+**Analytical comparison.** Let $S$ denote the physical section of each of the two identical bars. Put $y=h-w$, $L=\sqrt{1+y^2}$ and $L_0=\sqrt{1+h^2}$. The [existing axial law](src/common/beam_hl.hpp) uses engineering strain, giving signed vertical force $2ESy(1/L_0-1/L)$. The shallow Green-strain formula is $ESy(w^2-2hw)/L_0^3$. The factor ½ in Green strain cancels the two bars. In the form $2EAy(w^2-2hw)/L_0^3$ the equivalent area parameter is $A=S/2$. Substituting the full member area for A in that expression doubles the predicted peak to 0.01037829 N, giving about 50% discrepancy. The tests leave the member law and applied load unchanged and check both formulas.
+
+With $h=0.03$ m, $E=500$ Pa and $S=1$ m², the two input formats produced identical FP64 histories over 691 steps. The force peak was 0.00519143 N, compared with 0.00518915 N in the shallow approximation. Its sampled displacement was 12.7265 mm, compared with $h(1-1/\sqrt{3})=12.6795$ mm. The later zero crossing was 59.99994 mm and the trace ended on the rising branch at 63.1060 mm. Maximum absolute force error divided by the analytical peak was 0.05018% for the shallow expression and below 0.000001% for the engineering law. Peak normalization keeps the comparison finite at zero load. Load-controlled Newton with 20 equal load increments and ten iterations converged at λ = 0.85 and failed at 0.90. The [full-integration Hex8 column](examples/m19_softening_column.inp) uses a descending J2 yield table in tension. LPF fell from 0.996708 to 0.754166 over 82 post-peak steps with maximum relative residual 2.31 × 10⁻¹⁰.
+
+### Explicit CPU multi-rate stepping
+
+```sh
+./build/openexplicit --deck examples/m19_graded_subcycle.k --subcycle 8 --threads 4 --json graded.json
+ctest --test-dir build -R test_m19_riks_subcycling_audit -V
+```
+
+`--subcycle` or `--subcycle auto` requests 8×. Explicit caps are 2, 4, 8 and 16. Zero or omission uses the original single-rate loop. The CLI option applies to structural models with CPU Gather. Automatic backend selection uses CPU for this request. Explicit CUDA and Metal requests are incompatible. Contact, CBIS, line or shell nodes, springs, point masses, implicit or modal analysis, multiphysics and Atomic assembly report a single-rate fallback. The [CPU implementation](src/common/subcycling.hpp) reuses solid material returns, erosion, SPCs, prescribed motion, loads and damping on Hex8, Tet4 and Wedge6 meshes. Incident cells at loaded faces and rigid attachments stay on the fine grid. All projected Tet4 elements share a synchronized rate.
+
+At each macro boundary the solver classifies live cells using current wave speeds. A coarser ratio $k$ requires $k\max(Δt_\min,Δt_\mathrm{tick})≤0.9Δt_e$. The shortest-step cell stays at 1×. A node takes the finest incident rate and neighboring levels differ by at most a factor of two. Coarse corner forces persist between updates. Interface velocity uses the mean of the two fine drifts. A final half-kick correction gives the same integrated coarse impulse to every corner. CSR Gather order is independent of worker count.
+
+Step numbers count fine ticks. A macro interval ends on synchronized output, motion and termination boundaries. Requesting every tick as an output can eliminate all savings. Restart at a macro boundary with the same cap to reproduce uninterrupted steps. The v6 SUB1 block stores corner forces and per-element CFL values. JSON `subcycling` reports the actual maximum, the last tier counts at that maximum, total element evaluations, savings versus updating every cell every tick and a fallback diagnostic. A 10× median/minimum CFL ratio alone does not predict the speedup.
+
+**Measured graded bar.** The small CLI deck illustrates the option. The [timed test](tests/m19_subcycling.hpp) constructs 200 thin (5 mm) and 20,000 coarse (50 mm) Hex8 cells. It compares the same ramp over 256 ticks of 2.5 µs, one CPU thread, FP64 Release. A local Apple Silicon run including setup took 1.111 s single-rate and 0.152 s at cap 8 (7.31×). Timing varies by machine. The four active levels carried 200, 100, 100 and 19,800 cells. There were 704,000 force evaluations instead of 5,171,200, a reduction of 86.386%.
+
+| Final quantity | Single rate | 8× cap | Absolute relative difference |
+|---|---:|---:|---:|
+| Displacement at y = 0.11 m (µm) | 28.004052 | 28.002474 | 0.00564% |
+| Actuator reaction (N) | 25032.099 | 25038.293 | 0.02475% |
+| Internal energy (J) | 0.41873729 | 0.41873537 | 0.00046% |
+
+The loaded energy imbalance was −0.04518%. A separate free wave changed momentum by 3.73 × 10⁻¹⁴ kg·m/s from 6.25151 kg·m/s and energy by +0.05489%. The test compares state arrays byte for byte between one and four threads and across a tick-128 checkpoint. These accuracy numbers describe this pulse and mesh. Check temporal resolution for each new load history.
+
+### Explicit CUDA coupling
+
+[Device tables and kernels](src/gpu/coupled_fields.hpp) allocate scalar arrays only for active physics. The [CUDA driver loop](src/gpu/structural_gpu.cu) batches up to 64 adiabatic, prescribed-temperature and undrained cycles between clock checks. It computes the previous temperature, material factors, expansion, Biot projection and plastic heat on device. Each node gathers heat in CSR order. There is no per-cycle download of velocities, the full deletion mask or element plastic work, and no per-cycle upload of interpolated element fields.
+
+Conduction, thermal surface exchange, adaptive heat sources and free-field Darcy diffusion retain the M15 scalar integration cadence. Where a scalar solve is needed, the CPU assembles it using nodal temperatures or the projected pressure RHS and any newly deleted cell IDs. PCG uses [CUDA sparse products](src/gpu/implicit_gpu.cu), retaining unchanged matrices for each field. Direct factorization stays on CPU. Scheduled snapshots, control requests and final output still read the fields they require. Mechanical-only runs retain the original device allocations. The CLI and plugin must be rebuilt together for ABI 2.
+
+[Coupling tests](tests/m19_gpu.hpp) compare the shared device formulas against CPU coupling on distorted elements and exercise deletion. CUDA builds add 73-step runtime comparisons with and without diffusion, including restart after 65 steps, when a device is available. A host formula pass alone provides no GPU timing or bitwise parity evidence.
+
+## M19 Case 09 physical audit
+
+**The contact convention explains nearly all of the sampled force gap in this comparison. The midspan discrepancy remains open.** The original [M10 deck](tools/gen_v1_validation_matrix.py) omits optional contact Card A. [ANSYS describes SOFT=0 as the default penalty formulation](https://lsdyna.ansys.com/wp-content/uploads/2025/04/LS-DYNA_Manual_Theory_R16.pdf#page=663). OpenExplicit has a [documented automatic choice](#formulation-and-limits) when the card is absent. For this pair the [contact law](src/common/contact_3d.hpp) scales the bulk penalty by $2\sqrt{K_1 K_2}/(K_1+K_2)=0.521759$ for the dissimilar moduli. Explicit `SOFT=0` removes that reduction. The measured 20 µs force peak rises by 127.620 kN, closing 99.95% of the 127.682 kN gap. The displacement magnitude rises by just 0.109 mm, closing 4.49% of its 2.415 mm gap. The final hammer speed moves further from R12. This agreement in one peak cannot establish equality of the contact histories. The existing solver defaults, deck and validation tolerances are unchanged.
+
+### Controlled comparisons
+
+[The observer](tests/m19_audit.hpp) ran nine 6 ms trajectories in about 11 s total on Apple Silicon, AppleClang Release FP64, four CPU threads and Gather. Each run took 4,500 cycles. It retained the original 301 database samples including zero and inspected every completed cycle without inserting time boundaries. Each row changes only the listed setting on a fresh model. The first two result columns use the original database grid, matching the [SCNet R12 reference](tests/data/scnet_r12_12cases.json). The remaining OpenExplicit measurements use all cycles. Positive force and impulse act upward on the hammer, opposite the reported beam-side interface resultant.
+
+| Variant | Min midspan uz (mm) | Peak Fz (kN) | Cycle peak (kN) | Min gap (mm) | Σk at cycle peak (GN/m) | End vz (m/s) | Integrated impulse (N·s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| R12.1-190 | −9.02945 | 653.959 | — | — | — | +1.18860 | unavailable |
+| Original, SOFT omitted, IRATE=1 | −6.61492 | 526.277 | 526.651 | −0.79268 | 0.69816 | +1.04838 | 352.41911 |
+| SOFT=0 | −6.72344 | 653.897 | 654.945 | −0.53180 | 1.33809 | +1.54296 | 377.14794 |
+| SOFT=1 | −6.56454 | 1040.541 | 1136.058 | −0.02199 | 48.75105 | +1.54954 | 377.47698 |
+| CSCM IRATE=0 | −7.05885 | 513.740 | 513.857 | −0.77441 | 0.69816 | +1.31950 | 365.97521 |
+| Gft × 0.5 | −6.68062 | 525.737 | 526.119 | −0.79176 | 0.69816 | +1.72333 | 386.16623 |
+| Gft × 2 | −6.67522 | 526.627 | 527.002 | −0.79323 | 0.69816 | +0.96317 | 348.15865 |
+| SFS=SFM=0.5 | −6.86747 | 406.300 | 406.349 | −1.19863 | 0.34908 | +1.39345 | 369.36928 |
+| SFS=SFM=2 | −6.56358 | 664.750 | 665.078 | −0.51898 | 1.39632 | +1.08517 | 354.25829 |
+| 8 concrete layers | −7.19714 | 536.467 | 536.959 | −0.78605 | 0.74412 | +1.60529 | 380.26469 |
+
+- **Contact.** The gap is the hammer bottom Z minus the highest current Z among the 12 beam-top nodes under the original footprint. Negative values indicate geometric overlap. Σk reconstructs the [facet penalty](src/common/contact_setup.hpp) for each retained spring in both passes, with the half weights, current projection and unclipped CFL step. All nine peaks had 24 springs and zero stiffness caps. The force also depends on the individual projected depths, velocities, damping and friction. The unilateral force can reach zero on unloading while a small geometric overlap remains.
+- **Material.** At the cycle force peak the maximum tensile damage is 0.33464 in the baseline and 0.79493 with rate effects disabled. Switching IRATE off increases the deflection magnitude by 0.444 mm and lowers the sampled peak by 12.537 kN. Changing only [Gft](src/common/cscm.hpp) from 76.15551 J/m² to 38.07776 or 152.31102 J/m² holds Gfs and Gfc fixed. The two cases differ by 38.008 N·s in impulse while their sampled peaks differ by 0.891 kN.
+- **Mesh.** Doubling the concrete thickness resolution from four to eight layers changes 288 Hex8 cells to 576, preserving geometry, support locations, in-plane contact grid and 96 embedded beams. The bottom probe at (0.60, −0.02, 0) m moves from external ID 246 to 442. The [CSCM regularization length](src/common/cscm.hpp) ∛V₀ drops from 44.814 to 35.569 mm. Both the discretization and the facet volume in the penalty law change. The resulting 0.582 mm increase in deflection magnitude accounts for 24.1% of the original discrepancy. This two-mesh check cannot establish mesh convergence.
+
+### Penetration history and impulse balance
+
+| Baseline event | Time (µs) | Gap (mm) | Σk (GN/m) | Hammer Fz (kN) | Cumulative J (N·s) |
+|---|---:|---:|---:|---:|---:|
+| Release | 0 | +0.50000 | 0 | 0 | 0 |
+| First force | 84.065 | −0.00439 | 0.69816 | 75.388 | 0.05108 |
+| Maximum force | 325.420 | −0.78852 | 0.69816 | 526.651 | 89.47219 |
+| Deepest overlap | 344.065 | −0.79268 | 0.69816 | 523.161 | 99.26950 |
+| First zero after impact | 722.710 | −0.03104 | 0.46544 | 0 | 205.28405 |
+| Recontact | 2396.261 | −0.00176 | 0.05435 | 1.388 | 205.28499 |
+| Largest midspan deflection | 3345.420 | +0.15474 | 0 | 0 | 335.18997 |
+| End | 6000 | +0.52786 | 0 | 0 | 352.41911 |
+
+The hammer is free along Z with no gravity or other Z load. The two [rigid half kicks](src/common/rigid_body.hpp) give the trapezoidal impulse $J=\sum_i(F_{i-1}+F_i)\Delta t_i/2$. Integrating the opposite of the signed midspan `rcforc` resultant gives **352.419109962 N·s**. Separately, the deck mass 49.9999968 kg times the velocity change from −6 to +1.04838265033 m/s gives **352.419109962 N·s**. The largest absolute imbalance over all cycles of all runs was 1.31 × 10⁻¹² N·s. Integrating only the 20 µs baseline samples gives 351.883188 N·s.
+
+The [R12 fixture](tests/data/scnet_r12_12cases.json) supplies extrema and end velocity only. Its reported velocity implies a nominal momentum change of **359.43 N·s** from 50 × (1.1886 + 6). The baseline impulse is 1.95% lower, while its peak force is 19.52% lower. A direct R12 force integral needs the missing signed `rcforc` time series. Matching penetration and material-point histories would also be needed to identify the remaining deflection discrepancy. No sign, unit or missing physics term was established by these comparisons.
+
+With Python available at configure time, CMake generates the original matrix and a separate `case09_z8.k`. The normal M19 test runs the comparisons. To keep all nine per-cycle histories, run
+
+```sh
+cmake --build build_m19 --target test_m19_riks_subcycling_audit --parallel 4
+OE_M19_AUDIT_DIR=build_m19/case09_histories build_m19/test_m19_riks_subcycling_audit
+```
+
+The CSVs record SI units, database flags, spring counts, summed stiffness, hammer and beam positions, signed force, cumulative impulse, momentum change and tensile damage. To reproduce either explicit SOFT choice in a deck copy, insert a line containing `0` or `1` after the contact SFS/SFM card and before `*DATABASE_GLSTAT`. In separate CLI runs with `--threads 4 --db-dir`, all 301 samples of node 246 uz and sign-reversed slave-side Fz matched the observer exactly for each choice. Select just one side of `rcforc.csv` when integrating the signed force.

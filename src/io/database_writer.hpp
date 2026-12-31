@@ -49,14 +49,20 @@ inline void fields(std::ostream& out,V v) {
 
 struct Csv {
     std::ofstream out;
-    void open(const std::filesystem::path& path,const char* columns) {
+    bool arc=false;
+    void open(const std::filesystem::path& path,const char* columns,bool with_load=false) {
+        arc=with_load;
         out.exceptions(std::ios::badbit|std::ios::failbit);
         out.imbue(std::locale::classic());
         out.open(path);
         out << std::setprecision(std::numeric_limits<double>::max_digits10)
-            << "step,time_s," << columns << '\n';
+            << "step,time_s," << (arc?"load_factor,":"") << columns << '\n';
     }
-    std::ostream& row(const Step& s) { return out << s.step << ',' << s.time << ','; }
+    std::ostream& row(const Step& s,double factor=0) {
+        out << s.step << ',' << s.time << ',';
+        if (arc) out << factor << ',';
+        return out;
+    }
 };
 
 struct Probe {
@@ -71,7 +77,7 @@ inline int id(const std::vector<int>& ids,std::size_t i,int base=1) {
 struct Energy {
     std::map<int,Part> parts;
     Part all;
-    double added=0, spring=0, slide=0, work=0, total=0;
+    double added=0, spring=0, slide=0, work=0, total=0, arc_initial=0;
 };
 
 // IDs, selections and energy accounting are common to CSV, LSDA, ASCII
@@ -136,6 +142,11 @@ protected:
             if (i==0) fallback.push_back(nid);
         }
         const auto& db=m.database;
+        if (m.implicit.arc_length() && db.nodes.empty()) {
+            for (const auto& load:m.applied.nodes)
+                fallback.push_back(load.node<ns?id(m.solid_node_ids,load.node):
+                    id(m.beam_node_ids,load.node-ns,ns+1));
+        }
         std::set<int> used;
         for (int nid : db.nodes.empty() ? fallback : db.nodes) {
             if (!nodes.count(nid))
@@ -168,7 +179,10 @@ protected:
     }
 
     double energy_ratio(const Energy& en) {
-        if (!started) { e0=en.total-en.work; started=true; }
+        if (!started) {
+            e0=m.implicit.arc_length()?en.arc_initial:en.total-en.work;
+            started=true;
+        }
         return e0+en.work!=0 ? en.total/(e0+en.work) : (en.total==0 ? 1. : 0.);
     }
 
@@ -193,6 +207,7 @@ public:
 
     Energy energy(const StateType& s) const {
         Energy en;
+        en.arc_initial=s.unified.arc_initial_energy;
         auto& parts=en.parts;
         const auto& db=s.dynamics;
         auto& added=en.added;
@@ -308,7 +323,7 @@ class DatabaseWriter : private database_detail::Samples<T> {
             }
         }
         if (!(mask&OutputSchedule::glstat)) return;
-        csv[0].row(s.step) << s.step.dt << ',' << en.all.ke << ',' << en.all.ie << ',' << en.all.hg << ','
+        csv[0].row(s.step,s.unified.load_factor) << s.step.dt << ',' << en.all.ke << ',' << en.all.ie << ',' << en.all.hg << ','
             << en.spring << ',' << en.slide << ',' << en.work << ',' << en.total << ','
             << this->energy_ratio(en) << ',' << en.added << '\n';
         if (thout) {
@@ -348,7 +363,7 @@ class DatabaseWriter : private database_detail::Samples<T> {
                 force=force+df;
                 moment=moment+dm+cross(x,df);
             }
-            auto& out=csv[2].row(s.step);
+            auto& out=csv[2].row(s.step,s.unified.load_factor);
             out << group.first;
             fields(out,force); fields(out,moment); out << '\n';
         }
@@ -404,7 +419,7 @@ class DatabaseWriter : private database_detail::Samples<T> {
             else if (p.domain==-2) motion={fp64(s.beam_u[j]),fp64(s.beam_v[j])};
             else if (p.domain==-3) motion=plate_point_motion(m,s,m.plate_mesh.points[j]);
             else motion=rigid_point_motion(m,s,p.domain,m.rigid_bodies[p.domain].points[j].x);
-            auto& out=csv[5].row(s.step);
+            auto& out=csv[5].row(s.step,s.unified.load_factor);
             out << p.nid;
             fields(out,motion.u); fields(out,motion.v); out << '\n';
         }
@@ -474,14 +489,14 @@ public:
     DatabaseWriter(const std::filesystem::path& dir,const StructuralModel<T>& model) : Base(model) {
         std::filesystem::create_directories(dir);
         csv[0].open(dir/"glstat.csv","dt_s,kinetic_energy_j,internal_energy_j,hourglass_energy_j,"
-            "spring_damper_energy_j,contact_sliding_energy_j,external_work_j,total_energy_j,energy_ratio,added_mass_kg");
+            "spring_damper_energy_j,contact_sliding_energy_j,external_work_j,total_energy_j,energy_ratio,added_mass_kg",model.implicit.arc_length());
         csv[1].open(dir/"matsum.csv","part_id,kinetic_energy_j,internal_energy_j,hourglass_energy_j,"
             "px_ns,py_ns,pz_ns,eroded_count");
-        csv[2].open(dir/"spcforc.csv","set_id,fx_n,fy_n,fz_n,mx_nm,my_nm,mz_nm");
+        csv[2].open(dir/"spcforc.csv","set_id,fx_n,fy_n,fz_n,mx_nm,my_nm,mz_nm",model.implicit.arc_length());
         csv[3].open(dir/"rcforc.csv","contact_id,side,fx_n,fy_n,fz_n,fn_n,ft_n");
         csv[4].open(dir/"rbdout.csv","rigid_pid,ux_m,uy_m,uz_m,vx_ms,vy_ms,vz_ms,rx_rad,ry_rad,rz_rad,"
             "wx_rads,wy_rads,wz_rads,fx_n,fy_n,fz_n,mx_nm,my_nm,mz_nm");
-        csv[5].open(dir/"nodout.csv","nid,ux_m,uy_m,uz_m,vx_ms,vy_ms,vz_ms");
+        csv[5].open(dir/"nodout.csv","nid,ux_m,uy_m,uz_m,vx_ms,vy_ms,vz_ms",model.implicit.arc_length());
         csv[6].open(dir/"secforc.csv","secid,fx_n,fy_n,fz_n,normal_force_n,concrete_axial_n,rebar_axial_n");
         csv[7].open(dir/"elout.csv","eid,domain,sxx_pa,syy_pa,szz_pa,sxy_pa,syz_pa,szx_pa,epsp_or_dmg,axial_force_n");
         if (model.multiphysics.thermal()) {
