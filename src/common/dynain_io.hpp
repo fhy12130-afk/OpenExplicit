@@ -1,6 +1,7 @@
 #pragma once
 
 #include "checkpoint.hpp"
+#include <cmath>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -78,6 +79,7 @@ inline void write_value(std::ostream& out, double value) {
 // forces without changing the material history or advancing the clock.
 template<class T>
 void refresh_kc_resistance(Checkpoint<T>& s, const Mesh<T>& m, const SolverConfig& c) {
+    m.require_one_point_hex();
     const Material<T> mat(c);
     auto a = s.host_fields(m,nullptr);
     std::fill(s.f.begin(),s.f.end(),T(0));
@@ -96,24 +98,20 @@ void refresh_kc_resistance(Checkpoint<T>& s, const Mesh<T>& m, const SolverConfi
     s.validate(a.nn,a.ne);
 }
 
-} // namespace dynain_detail
-
 // A stress card has no nodal coordinates, velocities or clock. Overlay a
 // matching checkpoint to retain these, or start at t=0 on the supplied mesh.
 // Require one record per element (EID = internal index + 1), in any order.
 template<class T>
-void apply_dynain_solid_state(Checkpoint<T>& state, const Mesh<T>& mesh,
+void read_solid_history(Checkpoint<T>& next, const Mesh<T>& mesh,
                               const SolverConfig& cfg, const std::string& path) {
     mesh.validate();
     cfg.validate();
-    const bool fresh = !state.step.step && !state.topology_hash && !state.setup_hash;
-    if (cfg.material != MaterialModel::KCConcrete || (!fresh && state.material != cfg.material))
+    const bool fresh = !next.step.step && !next.topology_hash && !next.setup_hash;
+    if (cfg.material != MaterialModel::KCConcrete || (!fresh && next.material != cfg.material))
         throw std::invalid_argument("dynain requires K&C concrete");
     std::ifstream in(path);
     if (!in) throw std::runtime_error("Cannot open dynain: " + path);
     const int ne = mesh.element_count();
-    // Parse into a temporary so a bad card cannot partially replace a restart.
-    Checkpoint<T> next = state;
     if (fresh) {
         next.material = cfg.material;
         next.assembly = cfg.assembly;
@@ -187,8 +185,17 @@ void apply_dynain_solid_state(Checkpoint<T>& state, const Mesh<T>& mesh,
     if (in.bad() || e >= 0 || eroded_id || std::find(seen.begin(),seen.end(),0) != seen.end())
         throw invalid("Incomplete *INITIAL_STRESS_SOLID data");
     if (!fresh) next.check_inputs(mesh,cfg);
+}
+
+} // namespace dynain_detail
+
+template<class T>
+void apply_dynain_solid_state(Checkpoint<T>& state, const Mesh<T>& mesh,
+                              const SolverConfig& cfg, const std::string& path) {
+    Checkpoint<T> next=state;
+    dynain_detail::read_solid_history(next,mesh,cfg,path);
     dynain_detail::refresh_kc_resistance(next,mesh,cfg);
-    state = std::move(next);
+    state=std::move(next);
 }
 
 template<class T>

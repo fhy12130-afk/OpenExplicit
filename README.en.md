@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.4.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -29,11 +29,11 @@ High-fidelity explicit structural simulations — impact, post-blast residual ca
 
 - **Compute Anywhere**: Zero mandatory external dependencies (pure `C++17`, with optional `CUDA 17` — no MPI, Boost, Eigen, or proprietary runtime required). Laptop and desktop CPUs (`x86_64` or Apple Silicon `ARM64`) saturate all cores via a built-in `C++17` thread pool; machines with an NVIDIA GPU switch seamlessly to a full device-resident CUDA backend.
 - **Single Mathematical Source of Truth**: Multi-threaded CPU and CUDA backends share the exact same element kinematics, objective stress rates, constitutive laws, contact/coupling kernels, and `FP64` step clock ([`src/common/`](src/common/)). In deterministic `Gather` mode, `1..N` CPU threads and CUDA match to machine precision with **`0.0` bit-exact** cross-thread checkpoint/restart.
-- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` exporter. Every physical feature is verified against analytical solutions, CPU↔GPU parity, and LS-DYNA R12 reference runs.
+- **Open Deck I/O & Physics-First Verification**: Includes a single-pass streaming LS-DYNA `.k` + `dynain` unstructured deck reader (loading a `589 MB`, `1.20M`-element blast-damaged bridge pier in `13.0 s`) and a strict **`1×` true physical deformation scale** `.vtk` exporter. See [M5 regression cases](STRUCTURAL.md#m5-regression-cases) for the assumptions and limits of the numerical comparisons.
 
 ---
 
-## Architecture & Features (v0.4.0)
+## Architecture & Features (v0.5.0)
 
 ```mermaid
 flowchart LR
@@ -121,6 +121,7 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 
 # Generate an LS-DYNA .k deck (intact | pre_damaged | crater) and run it on GPU or multi-core CPU
 python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
+./build/openexplicit --check-deck rc_predamaged.k --json compatibility.json
 ./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
 # Stream a million-element engineering .k + dynain deck directly onto GPU with binary checkpointing
@@ -137,6 +138,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M2**: Mixed-hardening J2 elastoplasticity, objective Jaumann integration, bit-exact binary checkpoint/restart.
 - [x] **M3**: K&C three-surface concrete damage + tabulated compaction EOS + erosion + 15-slot `dynain`, 6-DOF 4-IP Hughes-Liu rebar beams + `CBIS` coupling, `RZ` rigid-plate frictional contact, R12-verified RC column presets, and `1.20M`-element production bridge-pier GPU validation.
 - [x] **M4**: Zero-dependency `C++17` multi-threaded CPU pool (`0.0` bit-exact `Gather` across thread counts), single-pass streaming `.k` / `dynain` unstructured reader, and strict `1×` true-deformation-scale `.vtk` exporter.
+- [x] **M5** adds [deck checks](STRUCTURAL.md#m5-input-and-compatibility), per-part materials, mixed Hex8 / Wedge6 / Tet4, selective loads, section planes and six-DOF rigid bodies.
 
 ---
 

@@ -1,4 +1,5 @@
 #include "structural_cpu.hpp"
+#include <algorithm>
 #include "thread_pool.hpp"
 #include "common/structural_setup.hpp"
 #include <chrono>

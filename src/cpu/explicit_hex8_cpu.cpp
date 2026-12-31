@@ -1,4 +1,6 @@
 #include "explicit_hex8_cpu.hpp"
+#include <algorithm>
+#include <cmath>
 #include "thread_pool.hpp"
 #include "common/fields.hpp"
 #include <chrono>
@@ -13,6 +15,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     cfg.validate();
+    m.require_one_point_hex();
     const Material<T> mat(cfg);
     const int nn = m.node_count(), ne = m.element_count();
     const bool gather = cfg.assembly == AssemblyMode::Gather;

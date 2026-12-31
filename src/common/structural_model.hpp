@@ -4,11 +4,16 @@
 #include "cbis.hpp"
 #include "rigid_contact.hpp"
 #include "dynain_io.hpp"
+#include "rigid_body.hpp"
+#include <cstdint>
+#include <unordered_map>
 
 namespace fhy {
 
-struct TimePoint { double time, value; };
-using TimeCurve = std::vector<TimePoint>;
+struct SectionPlane {
+    Vec<double> point, normal;
+    int psid = 0;
+};
 
 enum StructuralBC : unsigned char {
     FixX = 1, FixY = 2, FixZ = 4, FixRX = 8, FixRY = 16, FixRZ = 32
@@ -49,6 +54,26 @@ struct StructuralModel {
     std::vector<State<T>> initial_solid_data;
     std::vector<unsigned char> initial_solid_alive;
     std::vector<BeamState<T>> initial_beam_data;
+    // Empty tables use cfg for all elements. Otherwise IDs index the table.
+    std::vector<SolverConfig> solid_materials;
+    std::vector<int> solid_material_id, solid_ids;
+    TimeCurve load_body_x, load_body_z;
+    int load_body_psid = 0;
+    std::unordered_map<int,std::vector<int>> part_sets;
+    std::vector<SectionPlane> section_planes;
+    std::vector<RigidBodySpec> rigid_bodies;
+    int contact_body = -1; // optional index into rigid_bodies, otherwise the M3 plate
+
+    const SolverConfig& material(int e) const {
+        if (solid_materials.empty()) return cfg;
+        return solid_materials.at(solid_material_id.empty() ? 0 : solid_material_id.at(e));
+    }
+    bool has_concrete() const {
+        if (solid_materials.empty()) return cfg.material==MaterialModel::KCConcrete;
+        for (const auto& c : solid_materials)
+            if (c.material==MaterialModel::KCConcrete) return true;
+        return false;
+    }
 };
 
 template<class T>
@@ -63,6 +88,8 @@ struct StructuralState {
     // Effective / physical mass per element. Retained on erosion and restart.
     std::vector<double> solid_scale, beam_scale;
     ContactHistory<T> contact;
+    std::vector<State<T>> solid_ip_state; // compact, only multi-point elements
+    std::vector<RigidBodyState> rigid_bodies;
 };
 
 struct SectionForce {
@@ -75,6 +102,7 @@ struct StructuralSample {
     Vec<double> beam_u, beam_force, beam_moment;
     PlateState<T> plate;
     std::vector<SectionForce> sections;
+    std::vector<RigidBodyState> rigid_bodies;
 };
 
 template<class T>

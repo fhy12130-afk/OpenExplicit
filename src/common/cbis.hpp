@@ -3,9 +3,12 @@
 #include "beam_hl.hpp"
 #include "mesh.hpp"
 #include "structural_atomic.hpp"
+#include <algorithm>
 #include <array>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 
 namespace fhy {
@@ -15,6 +18,7 @@ struct CBISPoint {
     int host_eid = -1, nodes[8]{};
     int a, b;
     T s, mass, N[8]{};
+    int corners = 8;
 };
 
 // A point at a junction is shared. Deleting one incident beam removes
@@ -56,7 +60,7 @@ struct CBISView {
         const Vec<T> v = beam_v[p.a]*(1-p.s) + beam_v[p.b]*p.s;
         work[q] = v;
         if (atomic) {
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < p.corners; ++j) {
                 const T w = p.N[j]*m;
                 structural_add(solid_added+p.nodes[j], w);
                 structural_add(solid_momentum+p.nodes[j], v*w);
@@ -87,7 +91,7 @@ struct CBISView {
         if (!active_mass[q]) return;
         const auto& p = points[q];
         Vec<T> v{};
-        for (int j = 0; j < 8; ++j) v = v + solid_v[p.nodes[j]]*p.N[j];
+        for (int j = 0; j < p.corners; ++j) v = v + solid_v[p.nodes[j]]*p.N[j];
         const Vec<T> dp = (v - work[q])*active_mass[q];
         work[q] = dp;
         if (atomic) {
@@ -131,7 +135,20 @@ struct CBIS {
 
 namespace cbis_detail {
 
-inline Vec<double> shape(int j, Vec<double> r, double& N) {
+inline Vec<double> shape(int j, Vec<double> r, double& N, int count=8) {
+    if (count==4) {
+        N = j==0 ? 1-r.x-r.y-r.z : j==1 ? r.x : j==2 ? r.y : r.z;
+        if (j==0) return {-1,-1,-1};
+        return {double(j==1),double(j==2),double(j==3)};
+    }
+    if (count==6) {
+        const int i = j%3;
+        const double h = j<3 ? -.5 : .5, axial = .5+h*r.z;
+        const double bary = i==0 ? 1-r.x-r.y : i==1 ? r.x : r.y;
+        N = bary*axial;
+        return {i==0 ? -axial : i==1 ? axial : 0.,
+                i==0 ? -axial : i==2 ? axial : 0.,h*bary};
+    }
     const double x = (j == 1 || j == 2 || j == 5 || j == 6) ? 1 : -1;
     const double y = (j & 2) ? 1 : -1, z = (j & 4) ? 1 : -1;
     const double u = 1+x*r.x, v = 1+y*r.y, w = 1+z*r.z;
@@ -144,18 +161,20 @@ bool bind(const Mesh<T>& mesh, int e, Vec<double> target, CBISPoint<T>& p) {
     // Solve in double precision relative to the first corner to keep a
     // common translation from degrading the Newton residual or Jacobian.
     Vec<double> x[8];
-    for (int j = 0; j < 8; ++j) {
+    const int count = mesh.corners(e);
+    for (int j = 0; j < count; ++j) {
         const int n = mesh.nodes[j*mesh.element_count()+e];
         x[j] = {mesh.X0[n], mesh.Y0[n], mesh.Z0[n]};
     }
     target = target - x[0];
-    for (int j = 1; j < 8; ++j) x[j] = x[j] - x[0];
+    for (int j = 1; j < count; ++j) x[j] = x[j] - x[0];
     Vec<double> r{};
+    if (count==6) r = {1./3,1./3,0};
     for (int iter = 0; iter < 24; ++iter) {
         Vec<double> res = target, dx{}, dy{}, dz{};
-        for (int j = 1; j < 8; ++j) {
+        for (int j = 1; j < count; ++j) {
             double N;
-            const auto d = shape(j,r,N);
+            const auto d = shape(j,r,N,count);
             res = res - x[j]*N;
             dx = dx + x[j]*d.x;
             dy = dy + x[j]*d.y;
@@ -167,17 +186,33 @@ bool bind(const Mesh<T>& mesh, int e, Vec<double> target, CBISPoint<T>& p) {
                              dot(res,cross(dx,dy))/det};
         r = r + dr;
         if (dot(dr,dr) > 1e-28) continue;
-        const double tol = 1 + 32*std::numeric_limits<T>::epsilon();
-        if (!(std::abs(r.x) <= tol && std::abs(r.y) <= tol && std::abs(r.z) <= tol))
-            return false;
-        r = {std::clamp(r.x,-1.,1.), std::clamp(r.y,-1.,1.), std::clamp(r.z,-1.,1.)};
+        const double eps = 32*std::numeric_limits<T>::epsilon(), tol = 1+eps;
+        if (count==8) {
+            if (!(std::abs(r.x) <= tol && std::abs(r.y) <= tol && std::abs(r.z) <= tol))
+                return false;
+            r = {std::clamp(r.x,-1.,1.),std::clamp(r.y,-1.,1.),std::clamp(r.z,-1.,1.)};
+        } else {
+            // Check the simplex, not just its bounding box. Project only
+            // round-off excursions on shared edges back onto the simplex.
+            if (!(r.x>=-eps && r.y>=-eps && (count==4 ? r.z>=-eps : std::abs(r.z)<=tol) &&
+                  r.x+r.y+(count==4 ? r.z : 0.)<=tol)) return false;
+            r = {std::max(0.,r.x),std::max(0.,r.y),std::clamp(r.z,count==4 ? 0. : -1.,1.)};
+            const double sum = r.x+r.y+(count==4 ? r.z : 0.);
+            if (sum>1) {
+                r.x /= sum;
+                r.y /= sum;
+                if (count==4) r.z /= sum;
+            }
+        }
         p.host_eid = e;
-        for (int j = 0; j < 8; ++j) {
+        p.corners = count;
+        for (int j = 0; j < count; ++j) {
             double N;
-            shape(j,r,N);
-            p.N[j] = T(N);
+            shape(j,r,N,count);
+            p.N[j] = T(std::max(0.,N));
             p.nodes[j] = mesh.nodes[j*mesh.element_count()+e];
         }
+        for (int j=count; j<8; ++j) { p.nodes[j]=0; p.N[j]=0; }
         return true;
     }
     return false;
@@ -195,7 +230,7 @@ void bind_points(const Mesh<T>& mesh, const std::vector<Vec<T>>& x,
     Coord origin{DBL_MAX,DBL_MAX,DBL_MAX}, h{};
     for (int e = 0; e < mesh.element_count(); ++e) {
         auto& b = boxes[e];
-        for (int j = 0; j < 8; ++j) {
+        for (int j = 0; j < mesh.corners(e); ++j) {
             const int n = mesh.nodes[j*mesh.element_count()+e];
             if (n < 0 || n >= mesh.node_count()) throw std::invalid_argument("CBIS solid index");
             const Coord a{mesh.X0[n],mesh.Y0[n],mesh.Z0[n]};
@@ -319,7 +354,7 @@ CBIS<T> make_cbis(const Mesh<T>& mesh, const std::vector<Vec<T>>& x,
     const int nq = int(c.points.size());
     cbis_detail::csr(mesh.node_count(),8*nq,[&](int s) {
         const auto& p = c.points[s/8];
-        return p.host_eid < 0 ? -1 : p.nodes[s%8];
+        return p.host_eid < 0 || s%8>=p.corners ? -1 : p.nodes[s%8];
     },c.solid_ptr,c.solid_idx);
     cbis_detail::csr(int(x.size()),2*nq,[&](int s) {
         const auto& p = c.points[s/2];

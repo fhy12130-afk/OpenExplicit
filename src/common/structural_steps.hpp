@@ -2,46 +2,12 @@
 
 #include "structural_model.hpp"
 #include "structural_atomic.hpp"
+#include "nodal_pressure.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace fhy {
 namespace structural_detail {
-
-struct Curve {
-    int begin = 0, end = 0;
-
-    FHY_HD double value(const TimePoint* p, double t, double fallback=0) const {
-        if (begin == end) return fallback;
-        if (t <= p[begin].time) return p[begin].value;
-        if (t >= p[end-1].time) return p[end-1].value;
-        int a = begin, b = end-1;
-        while (a+1 < b) {
-            const int k = a+(b-a)/2;
-            if (t < p[k].time) b = k;
-            else a = k;
-        }
-        const double r = (t-p[a].time)/(p[b].time-p[a].time);
-        return p[a].value + r*(p[b].value-p[a].value);
-    }
-
-    double initial_rate(const TimePoint* p) const {
-        for (int i=begin+1; i<end; ++i)
-            if (p[i-1].time<=0 && p[i].time>0)
-                return (p[i].value-p[i-1].value)/(p[i].time-p[i-1].time);
-        return 0;
-    }
-
-    FHY_HD double integral(const TimePoint* p, double a, double b, double fallback=0) const {
-        if (begin == end) return (b-a)*fallback;
-        double sum = 0, v = value(p,a);
-        for (int i = begin; i < end && p[i].time < b; ++i) {
-            if (p[i].time <= a) continue;
-            sum += .5*(p[i].time-a)*(v+p[i].value);
-            v = p[i].value;
-            a = p[i].time;
-        }
-        return sum + .5*(b-a)*(v+value(p,b));
-    }
-};
 
 struct Dofs {
     unsigned char mask = 0, velocity = 0;
@@ -49,7 +15,8 @@ struct Dofs {
 };
 
 struct Kick {
-    double decay, impulse, gravity;
+    double decay, impulse;
+    Vec<double> gravity;
 };
 
 struct Control {
@@ -110,13 +77,20 @@ struct Cut {
 enum class Phase {
     Plan, KickFirst, KickSecond, ClearProjection, Predict, ProjectSolid, Impulse, ProjectBeam,
     Drift, ClearAssembly, Solids, Beams, Assemble, RestoreMass, BinClear, BinBuild, Contact, ContactApply,
-    PartialPlate, PlateResult, Record
+    PartialPlate, PlateResult, Record, ClearPressure, ProjectPressure, FinishPressure,
+    RigidFirst, RigidDrift, RigidSecond
 };
 
 template<class T>
 struct View {
     SolverInputs cfg;
-    Material<T> mat;
+    const Material<T>* materials;
+    const int* material_id;
+    const SolidForm* forms;
+    const int* ip_offset;
+    State<T>* ip;
+    PressureView pressure;
+    RigidView rigid;
     Control* clock;
     double floor_dt;
     bool atomic;
@@ -125,7 +99,7 @@ struct View {
     const int* corners;
     const BeamElement<T>* elements;
     const TimePoint* curves;
-    Curve damping, gravity, uy, vy;
+    Curve damping, gravity_x, gravity_y, gravity_z, uy, vy;
     const T *solid_part, *beam_part;
     T* inertia;
     const Vec<T>* torque;
@@ -139,6 +113,7 @@ struct View {
     CBISView<T> coupling;
     ContactView<T> contact;
     int nplanes;
+    const Vec<double>* normals;
     const Cut* cuts;
     const int* cut_ptr;
     Frame<T>* output;
@@ -148,7 +123,9 @@ struct View {
         const double d = damping.integral(curves,a,b,cfg.damping);
         // Exact exponential for the homogeneous damping term. The source
         // acceleration is held at its interval average on each half step.
-        return {exp(-d), (b-a)*(d > 0 ? -expm1(-d)/d : 1.), gravity.integral(curves,a,b)/(b-a)};
+        return {exp(-d), (b-a)*(d > 0 ? -expm1(-d)/d : 1.), {
+                gravity_x.integral(curves,a,b)/(b-a),gravity_y.integral(curves,a,b)/(b-a),
+                gravity_z.integral(curves,a,b)/(b-a)}};
     }
 
     FHY_HD void plan(bool reset) const {
@@ -165,6 +142,7 @@ struct View {
             if (end != cfg.tend) s.dt = cfg.tend-s.time;
             end = cfg.tend;
         }
+        if (rigid.count) rigid.clip(s.time,end,s.dt);
         const double mid = s.time + .5*s.dt;
         if (!(s.dt > 0 && s.time < mid && mid < end && end <= DBL_MAX)) {
             c.failed = 1; c.active = 0;
@@ -177,7 +155,7 @@ struct View {
         ++s.step;
         c.slot = ((cfg.sample_every && int(s.step)%cfg.sample_every==0) || s.finished(cfg))
                  ? c.count++ : -1;
-        if (contact.plate) {
+        if (contact.plate && !contact.body) {
             const double old = contact.plate->uy;
             const double u = uy.begin != uy.end ? uy.value(curves,end)
                                : old+vy.integral(curves,c.start,end);
@@ -194,7 +172,9 @@ struct View {
         const auto& n = is_bar ? beam : solid;
         Vec<T> f = (n.load ? n.load[i] : Vec<T>{}) - n.force[i];
         if (!is_bar && external) f = f+external[i];
-        f.y += T(k.gravity)*n.physical[i];
+        f.x += T(k.gravity.x)*n.physical[i];
+        f.y += T(k.gravity.y)*n.physical[i];
+        f.z += T(k.gravity.z)*n.physical[i];
         n.v[i] = n.v[i]*T(k.decay) + f*(T(k.impulse)/n.mass[i]);
         n.constrain(i,n.v[i],0,curves,*clock);
         if (is_bar) {
@@ -216,10 +196,17 @@ struct View {
         return dt < floor_dt ? floor_dt : dt;
     }
 
+    FHY_HD SolidForm form(int e) const {
+        return forms ? forms[e] : SolidForm::Hex8_1Pt;
+    }
+
     FHY_HD void evaluate_solid(int e) const {
+        const auto& mat=materials[material_id ? material_id[e] : 0];
+        const auto kind=form(e);
+        const int count=solid_corners(kind);
         Vec<T> x[8], v[8], f[8]{};
         const int r = corners[e];
-        for (int a=0; a<8; ++a) {
+        for (int a=0; a<count; ++a) {
             const int i = corners[a*es+e];
             x[a] = (solid.x[i]-solid.x[r]) + (solid.u[i]-solid.u[r]);
             v[a] = solid.v[i];
@@ -227,11 +214,11 @@ struct View {
         double dt = DBL_MAX;
         auto& h = hex[e];
         if (alive[e]) {
-            const auto g = geometry(x);
+            const auto g = solid_geometry(kind,x);
             if (mat.enable_erosion) {
                 Vec<T> ref[8];
-                for (int a=0; a<8; ++a) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
-                if (kc_detail::erodes(x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
+                for (int a=0; a<count; ++a) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
+                if (solid_erodes(kind,x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
                     alive[e] = 0;
                     for (int k=0; k<6; ++k) h.stress[k] = 0;
                     h.kc.visc_p = 0;
@@ -240,18 +227,16 @@ struct View {
             if (alive[e]) {
                 dt = 0;
                 if (g.length > 0) {
-                    const double hdt = clock->step.dt;
-                    const double speed = mat.model == MaterialModel::KCConcrete
-                        ? advance_element<false,true>(x,v,g,mat,hdt,h,f)
-                        : mat.model == MaterialModel::J2Plastic
-                          ? advance_element<true>(x,v,g,mat,hdt,h,f)
-                          : advance_element<false>(x,v,g,mat,hdt,h,f);
-                    dt = double(g.length)/speed;
+                    const Vec<double> projected = kind==SolidForm::Tet4_NodalPressure ?
+                        pressure.average(e,es) : Vec<double>{};
+                    const double speed = advance_solid(kind,x,v,g,mat,clock->step.dt,h,f,
+                        ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y);
+                    if (speed>0) dt=double(g.length)/speed;
                 }
             }
         }
         stable[e] = scaled(dt,solid_scale[e]);
-        for (int a=0; a<8; ++a) {
+        for (int a=0; a<count; ++a) {
             const int slot = a*es+e;
             if (corner_force) corner_force[slot] = f[a];
             if (atomic) structural_add(solid.force+corners[slot],f[a]);
@@ -292,7 +277,8 @@ struct View {
                 rot += part*beam_gyration2(elements[e].mat);
             } else {
                 if (!atomic && !restore) f = f+corner_force[slot];
-                mass += T(.125*solid_part[slot%es]*solid_scale[slot%es]);
+                const int e=slot%es;
+                mass += T((double(solid_part[e])/solid_corners(form(e)))*solid_scale[e]);
             }
         }
         if (!atomic && !restore) {
@@ -317,16 +303,21 @@ struct View {
             }
             if (contact.plate) out.plate = *contact.plate;
         }
+        if (i<rigid.count) rigid.record(i,slot);
         if (i >= nplanes) return;
+        const auto normal=normals[i];
         SectionForce sum{};
         for (int j=cut_ptr[i]; j<cut_ptr[i+1]; ++j) {
             const auto cut = cuts[j];
             if (cut.e < es) {
-                for (int a=0; a<8; ++a)
-                    if (cut.upper & (1<<a))
-                        sum.concrete_axial_force -= corner_force[a*es+cut.e].y;
+                for (int a=0; a<solid_corners(form(cut.e)); ++a) {
+                    if (!(cut.upper & (1<<a))) continue;
+                    const auto f=corner_force[a*es+cut.e];
+                    sum.concrete_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
+                }
             } else {
-                sum.rebar_axial_force -= end_force[cut.e-es].force[cut.upper==2].y;
+                const auto f=end_force[cut.e-es].force[cut.upper==2];
+                sum.rebar_axial_force -= f.x*normal.x+f.y*normal.y+f.z*normal.z;
             }
         }
         sections[std::size_t(slot)*nplanes+i] = sum;
@@ -341,7 +332,17 @@ struct View {
             if constexpr (P==Phase::KickFirst || P==Phase::KickSecond) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
-                kick(n,is_bar,P==Phase::KickFirst ? clock->first : clock->second);
+                if (!rigid.member(i)) kick(n,is_bar,P==Phase::KickFirst ? clock->first : clock->second);
+            } else if constexpr (P==Phase::RigidFirst || P==Phase::RigidSecond) {
+                rigid.kick(*this,i,P==Phase::RigidFirst);
+            } else if constexpr (P==Phase::RigidDrift) {
+                rigid.drift(*this,i);
+            } else if constexpr (P==Phase::ClearPressure) {
+                pressure.nodal[i]={};
+            } else if constexpr (P==Phase::ProjectPressure) {
+                pressure.project(i,corners,es,solid.x,solid.u,solid.v,alive,atomic);
+            } else if constexpr (P==Phase::FinishPressure) {
+                pressure.finish(i,atomic);
             } else if constexpr (P==Phase::ClearProjection) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
@@ -360,7 +361,7 @@ struct View {
             } else if constexpr (P==Phase::Drift) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
-                (is_bar ? beam : solid).drift(n,curves,*clock);
+                if (!rigid.member(i)) (is_bar ? beam : solid).drift(n,curves,*clock);
             } else if constexpr (P==Phase::ClearAssembly) {
                 const bool is_bar = i>=ns;
                 const int n = is_bar ? i-ns : i;
@@ -403,10 +404,11 @@ struct View {
 // assembly also prepares the first kick for imported and prestressed models.
 template<class Backend, class T>
 void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
-    const int nn = v.ns+v.nb, nq = v.coupling.nq;
+    const int nn = v.ns+v.nb, nq = v.coupling.nq, nr=v.rigid.count;
     if (!initial) {
         b.template launch<Phase::Plan>(1,reset);
         b.template launch<Phase::KickFirst>(nn);
+        if (nr) b.template launch<Phase::RigidFirst>(nr);
         if (nq) {
             if (v.atomic) b.template launch<Phase::ClearProjection>(nn);
             b.template launch<Phase::Predict>(nq);
@@ -415,11 +417,17 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
             b.template launch<Phase::ProjectBeam>(v.nb);
         }
         b.template launch<Phase::Drift>(nn);
+        if (nr) b.template launch<Phase::RigidDrift>(nr);
+    }
+    if (v.pressure.ntet) {
+        if (v.atomic) b.template launch<Phase::ClearPressure>(v.pressure.ndof);
+        b.template launch<Phase::ProjectPressure>(v.pressure.ntet);
+        b.template launch<Phase::FinishPressure>(v.pressure.ndof);
     }
     if (v.atomic) b.template launch<Phase::ClearAssembly>(nn);
     if (v.es) b.template launch<Phase::Solids>(v.es);
     if (v.eb) b.template launch<Phase::Beams>(v.eb);
-    b.minimum(v.es+v.eb);
+    if (v.es || v.eb) b.minimum(v.es+v.eb);
     b.template launch<Phase::Assemble>(nn);
     const auto& c = v.contact;
     if (c.plate) {
@@ -432,7 +440,8 @@ void cycle(Backend& b, const View<T>& v, bool initial, bool reset) {
     }
     if (!initial) {
         b.template launch<Phase::KickSecond>(nn);
-        b.template launch<Phase::Record>(std::max(1,v.nplanes));
+        if (nr) b.template launch<Phase::RigidSecond>(nr);
+        b.template launch<Phase::Record>(std::max(1,std::max(nr,v.nplanes)));
     }
 }
 

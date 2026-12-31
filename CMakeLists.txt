@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 0.4.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,7 +47,8 @@ endif()
 add_executable(openexplicit apps/fhy_gpufem_bench.cpp)
 add_executable(fhy_gpufem_bench apps/fhy_gpufem_bench.cpp)
 set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
-              test_m3b_beam_cbis test_m3c_contact_controls test_m3d_rc_column test_m4_io_threads)
+              test_m3b_beam_cbis test_m3c_contact_controls test_m3d_rc_column test_m4_io_threads
+              test_m5_frontend_multimat_rigid_tet)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})

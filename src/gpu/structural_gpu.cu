@@ -1,5 +1,7 @@
 #include <cuda_runtime.h>
 #include <chrono>
+#include <algorithm>
+#include <cmath>
 #include "structural_gpu.hpp"
 #include "common/structural_setup.hpp"
 
@@ -101,6 +103,7 @@ void download_state(StructuralResult<T>& r, const View<T>& v) {
     read(s.solid_u,v.solid.u); read(s.solid_v,v.solid.v); read(s.solid_force,v.solid.force);
     read(s.beam_u,v.beam.u); read(s.beam_v,v.beam.v); read(s.beam_force,v.beam.force);
     read(s.beam_omega,v.omega); read(s.beam_moment,v.moment);
+    read(s.solid_ip_state,v.ip); read(s.rigid_bodies,v.rigid.state);
     read(s.solid_state,v.hex); read(s.beam_state,v.bar);
     read(s.solid_alive,v.alive); read(s.beam_alive,v.bar_alive);
     read(s.solid_scale,v.solid_scale); read(s.beam_scale,v.beam_scale);
@@ -141,6 +144,7 @@ StructuralResult<T> solve_structural_gpu(const StructuralModel<T>& m,
         if (w.clock.count) {
             read(w.frames.data(),v.output,w.clock.count);
             read(w.sections.data(),v.sections,std::size_t(w.clock.count)*v.nplanes);
+            read(w.rigid.samples.data(),v.rigid.samples,std::size_t(w.clock.count)*v.rigid.count);
             w.collect();
         }
     }

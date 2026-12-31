@@ -14,8 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux (GCC · C++17 Multi-Thread CPU)
-            os: ubuntu-latest
+          - name: Linux (GCC 13 · C++17 Multi-Thread CPU)
+            os: ubuntu-24.04
+            compiler: -DCMAKE_CXX_COMPILER=g++-13
           - name: macOS (Apple Silicon · Clang C++17 Multi-Thread CPU)
             os: macos-latest
           - name: Windows (MSVC · C++17 Multi-Thread CPU)
@@ -26,12 +27,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Configure CMake (CPU-only zero-dependency build)
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=OFF ${{ matrix.compiler }}
 
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run CTest physics, structural coupling, I/O & thread verification suite (8/8)
+      - name: Run CTest physics, structural coupling, I/O & thread verification suite (9/9)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI end-to-end smoke test (multi-thread CPU, RC column, .k deck, 1x VTK & checkpoint restart)
@@ -49,5 +50,11 @@ jobs:
           "$BIN" --mesh custom --nx 4 --ny 20 --nz 4 --threads 2 --material kc --delta 0.002 --tend 0.010 --save-ckpt ci_half.bin
           "$BIN" --mesh custom --nx 4 --ny 20 --nz 4 --threads 4 --material kc --delta 0.002 --load-ckpt ci_half.bin --tend 0.020 --vtk ci_bar.vtk --json ci_final.json
           "$PY" tools/gen_m3d_rc_column_deck.py --preset crater --out ci_crater.k
+          "$BIN" --check-deck ci_crater.k --json ci_check.json
+          printf '*KEYWORD\n*MAT_999\n1\n*END\n' > ci_blocked.k
+          status=0
+          "$BIN" --check-deck ci_blocked.k --json ci_blocked.json || status=$?
+          test "$status" -eq 2
+          "$PY" -c 'import json; assert not json.load(open("ci_check.json"))["unsupported_blockers"]; assert json.load(open("ci_blocked.json"))["unsupported_blockers"][0]["line"] == 2'
           "$BIN" --deck ci_crater.k --threads 2 --steps 400 --save-ckpt ci_rc.bin
           "$BIN" --deck ci_crater.k --threads 4 --steps 800 --load-ckpt ci_rc.bin --vtk ci_crater.vtk --json ci_crater.json

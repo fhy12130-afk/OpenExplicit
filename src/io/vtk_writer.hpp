@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common/structural_model.hpp"
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <locale>
 
@@ -60,15 +62,20 @@ void write(const std::string& path, const Mesh<T>& mesh, const std::vector<Vec<T
         const auto u = node(i,false);
         out << double(x.x)+u.x << ' ' << mesh.origin_y+x.y+u.y << ' ' << double(x.z)+u.z << '\n';
     }
-    out << "CELLS " << ne << ' ' << 9*es+3*beams.size() << '\n';
+    out << "CELLS " << ne << ' ' << es+mesh.node_corner_idx.size()+3*beams.size() << '\n';
     for (std::size_t e=0; e<es; ++e) {
-        out << '8';
-        for (int a=0; a<8; ++a) out << ' ' << mesh.nodes[a*es+e];
+        const int count=mesh.corners(int(e));
+        out << count;
+        for (int a=0; a<count; ++a) out << ' ' << mesh.nodes[a*es+e];
         out << '\n';
     }
     for (const auto& b : beams) out << "2 " << ns+b.a << ' ' << ns+b.b << '\n';
     out << "CELL_TYPES " << ne << '\n';
-    for (std::size_t i=0; i<ne; ++i) out << (i<es ? "12\n" : "3\n");
+    for (std::size_t i=0; i<es; ++i) {
+        const int count=mesh.corners(int(i));
+        out << (count==4 ? 10 : count==6 ? 13 : 12) << '\n';
+    }
+    for (std::size_t i=es; i<ne; ++i) out << "3\n";
     out << "POINT_DATA " << nn << '\n';
     for (int v=0; v<2; ++v) {
         out << "VECTORS " << (v ? "velocity_m_s" : "displacement_m") << " double\n";
@@ -109,7 +116,7 @@ void write_vtk_unstructured(const std::string& path, const StructuralModel<T>& m
     auto cell = [&](std::size_t e) {
         if (e<es) {
             const auto& h = s.solid_state[e];
-            return vtk_detail::hex(m.cfg,m.solid_part_id.empty()?1:m.solid_part_id[e],
+            return vtk_detail::hex(m.material(int(e)),m.solid_part_id.empty()?1:m.solid_part_id[e],
                                    s.solid_alive[e]!=0,h.stress,h.kc.lam,h.epsp);
         }
         e -= es;

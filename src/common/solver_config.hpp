@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kc_concrete.hpp"
+#include <cmath>
 #include <cfloat>
 #include <stdexcept>
 

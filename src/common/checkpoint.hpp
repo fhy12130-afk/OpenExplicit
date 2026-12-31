@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fields.hpp"
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>

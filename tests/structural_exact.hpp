@@ -32,6 +32,8 @@ void exact_state(const StructuralState<T>& a, const StructuralState<T>& b) {
     exact(a.beam_scale,b.beam_scale,"restart beam scaling");
     exact(a.beam_state,b.beam_state,"restart beam history");
     exact(a.solid_state,b.solid_state,"restart solid history");
+    exact(a.solid_ip_state,b.solid_ip_state,"restart integration points");
+    exact(a.rigid_bodies,b.rigid_bodies,"restart rigid state");
     exact(a.contact.friction,b.contact.friction,"restart tangential spring");
     exact(a.contact.reverse_host,b.contact.reverse_host,"restart reverse host");
     require(!std::memcmp(&a.contact.plate,&b.contact.plate,sizeof(a.contact.plate)),

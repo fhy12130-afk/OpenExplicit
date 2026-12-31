@@ -1,6 +1,7 @@
 #pragma once
 
 #include "j2.hpp"
+#include <cmath>
 
 namespace fhy {
 
@@ -106,6 +107,64 @@ FHY_HD inline double advance_kc(State<T>& s, const KCParams& k, T volume, double
     return speed;
 }
 
+// Point constitutive update shared by the reduced and mixed formulations.
+// volume drives the EOS and characteristic damage length; weight is det(J)
+// times the quadrature weight used for the work integral.
+template<bool Plastic, bool Concrete, bool ExactSpin, class T>
+FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
+                                    T volume, T length, T weight, const Material<T>& m,
+                                    double dt, State<T>& s, T& q) {
+    const T tr = lx.x + ly.y + lz.z;
+    const T xy = lx.y + ly.x, yz = ly.z + lz.y, zx = lz.x + lx.z;
+    const T xx0 = s.stress[0], yy0 = s.stress[1], zz0 = s.stress[2];
+    const T xy0 = s.stress[3], yz0 = s.stress[4], zx0 = s.stress[5];
+
+    double speed = m.cp;
+    if constexpr (Concrete) {
+        speed = advance_kc(s,*m.kc,volume,dt,lx,ly,lz);
+    } else {
+        const T h = T(dt), G = m.shear;
+        const T a = (lx.y - ly.x) * T(0.5);
+        const T b = (ly.z - lz.y) * T(0.5);
+        const T c = (lz.x - lx.z) * T(0.5);
+        const T p = m.lambda * tr;
+        // W*sigma + sigma*W^T with (Wxy, Wyz, Wzx) = (a, b, c).
+        s.stress[0] = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
+        s.stress[1] = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
+        s.stress[2] = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
+        s.stress[3] = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
+        s.stress[4] = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
+        s.stress[5] = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
+
+        if constexpr (Plastic || ExactSpin) {
+            const T spin2 = a*a + b*b + c*c;
+            const T strain2 = lx.x*lx.x + ly.y*ly.y + lz.z*lz.z + xy*xy + yz*yz + zx*zx;
+            constexpr T tol = T(32) * (sizeof(T) == 4 ? T(FLT_EPSILON) : T(DBL_EPSILON));
+            if (spin2 > 0 && strain2 <= tol*tol*spin2) {
+                s.stress[0] = xx0; s.stress[1] = yy0; s.stress[2] = zz0;
+                s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
+                rigid_spin(s.stress,s.back,h,a,b,c,spin2);
+            } else if constexpr (Plastic) {
+                radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
+            }
+        }
+    }
+    const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
+    const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
+
+    q = m.rho * length * tr *
+        ((tr < 0 ? m.q1 * length * tr : T(0)) - m.q2 * T(speed));
+    if constexpr (Concrete) {
+        if (dt == 0) q = s.kc.visc_p;
+        else s.kc.visc_p = q;
+    }
+    const T power2 = (xx0 + xx1 - T(2)*q)*lx.x + (yy0 + yy1 - T(2)*q)*ly.y
+                   + (zz0 + zz1 - T(2)*q)*lz.z + (xy0 + xy1)*xy
+                   + (yz0 + yz1)*yz + (zx0 + zx1)*zx;
+    s.ie += 0.5 * double(power2) * double(weight) * dt;
+    return speed;
+}
+
 // x is always relative to corner zero. The output is the resisting force
 // on the left of M*a + f = f_external. Both paths use the same local law.
 template<bool Plastic, bool Concrete = false, class T>
@@ -123,55 +182,11 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
         grad2 += dot(b, b);
     }
 
-    const T tr = lx.x + ly.y + lz.z;
-    const T xy = lx.y + ly.x, yz = ly.z + lz.y, zx = lz.x + lx.z;
-    const T h = T(dt);
-    const T G = m.shear;
-    const T xx0 = s.stress[0], yy0 = s.stress[1], zz0 = s.stress[2];
-    const T xy0 = s.stress[3], yz0 = s.stress[4], zx0 = s.stress[5];
-
-    double speed = m.cp;
-    if constexpr (Concrete) {
-        speed = advance_kc(s,*m.kc,g.volume,dt,lx,ly,lz);
-    } else {
-        const T a = (lx.y - ly.x) * T(0.5);
-        const T b = (ly.z - lz.y) * T(0.5);
-        const T c = (lz.x - lx.z) * T(0.5);
-        const T p = m.lambda * tr;
-        // W*sigma + sigma*W^T with (Wxy, Wyz, Wzx) = (a, b, c).
-        s.stress[0] = xx0 + h*(p + T(2)*(G*lx.x + a*xy0 - c*zx0));
-        s.stress[1] = yy0 + h*(p + T(2)*(G*ly.y + b*yz0 - a*xy0));
-        s.stress[2] = zz0 + h*(p + T(2)*(G*lz.z + c*zx0 - b*yz0));
-        s.stress[3] = xy0 + h*(G*xy + a*(yy0-xx0) - c*yz0 + b*zx0);
-        s.stress[4] = yz0 + h*(G*yz + b*(zz0-yy0) - a*zx0 + c*xy0);
-        s.stress[5] = zx0 + h*(G*zx + c*(xx0-zz0) - b*xy0 + a*yz0);
-
-        if constexpr (Plastic) {
-            const T spin2 = a*a + b*b + c*c;
-            const T strain2 = lx.x*lx.x + ly.y*ly.y + lz.z*lz.z + xy*xy + yz*yz + zx*zx;
-            constexpr T tol = T(32) * (sizeof(T) == 4 ? T(FLT_EPSILON) : T(DBL_EPSILON));
-            if (spin2 > 0 && strain2 <= tol*tol*spin2) {
-                s.stress[0] = xx0; s.stress[1] = yy0; s.stress[2] = zz0;
-                s.stress[3] = xy0; s.stress[4] = yz0; s.stress[5] = zx0;
-                rigid_spin(s.stress,s.back,h,a,b,c,spin2);
-            } else {
-                radial_return(s.stress,s.back,s.epsp,m,h,a,b,c);
-            }
-        }
-    }
+    T q;
+    const double speed = advance_point<Plastic,Concrete,false>(
+        lx,ly,lz,g.volume,g.length,g.volume,m,dt,s,q);
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
-
-    T q = m.rho * g.length * tr *
-        ((tr < 0 ? m.q1 * g.length * tr : T(0)) - m.q2 * T(speed));
-    if constexpr (Concrete) {
-        if (dt == 0) q = s.kc.visc_p;
-        else s.kc.visc_p = q;
-    }
-    const T power2 = (xx0 + xx1 - T(2)*q)*lx.x + (yy0 + yy1 - T(2)*q)*ly.y
-                   + (zz0 + zz1 - T(2)*q)*lz.z + (xy0 + xy1)*xy
-                   + (yz0 + yz1)*yz + (zx0 + zx1)*zx;
-    s.ie += 0.5 * double(power2) * double(g.volume) * dt;
     const Vec<T> sx{xx1-q, xy1, zx1}, sy{xy1, yy1-q, yz1}, sz{zx1, yz1, zz1-q};
     for (int i = 0; i < 8; ++i) {
         const Vec<T> bi = g.grad[i] * g.volume;
@@ -180,6 +195,7 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
 
     // Gamma/8 is dual to the unscaled velocity mode. A cube of edge h
     // has modal stiffness 6*QM*(lambda+2G)*h, nodal stiffness k/8.
+    const T G = m.shear, h = T(dt);
     const T k = T(4) * m.qm * (m.lambda + T(2)*G) * g.volume * grad2;
     for (int mode = 0; mode < 4; ++mode) {
         Vec<T> projection{};

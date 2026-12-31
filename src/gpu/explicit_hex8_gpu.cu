@@ -1,6 +1,8 @@
 #include "explicit_hex8_gpu.hpp"
 #include "common/fields.hpp"
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cfloat>
 #include <string>
@@ -402,6 +404,7 @@ Result solve_gpu(const Mesh<T>& mesh, const SolverConfig& cfg,
     const auto start = Clock::now();
     cfg.validate();
     mesh.validate();
+    mesh.require_one_point_hex();
     if (initial_state) {
         initial_state->check_inputs(mesh,cfg);
         if (initial_state->step.finished(cfg)) throw std::invalid_argument("Restart target already reached");

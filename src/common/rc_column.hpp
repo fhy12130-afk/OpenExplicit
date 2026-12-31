@@ -1,6 +1,7 @@
 #pragma once
 
 #include "structural_model.hpp"
+#include <cmath>
 
 namespace fhy {
 

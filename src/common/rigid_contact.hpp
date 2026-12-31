@@ -1,8 +1,12 @@
 #pragma once
 
 #include "mesh.hpp"
+#include "rigid_body.hpp"
 #include "structural_atomic.hpp"
+#include <algorithm>
 #include <climits>
+#include <cmath>
+#include <limits>
 
 namespace fhy {
 
@@ -15,9 +19,12 @@ struct RigidPlate {
     bool free_rz = true;
     T sofscl = T(.1), mu = T(.3), vdc = 20;
     int nx = 4, nz = 4;
+    // Retain the deck's lower coordinate directly. Subtracting two rounded
+    // FP32 values (center minus half-thickness) can create a false overlap.
+    T bottom_y = std::numeric_limits<T>::max();
 
     void validate() const {
-        const T vals[] = {center.x,center.y,center.z,half.x,half.y,half.z,mass,Izz,sofscl,mu,vdc};
+        const T vals[] = {center.x,center.y,center.z,half.x,half.y,half.z,mass,Izz,sofscl,mu,vdc,bottom_y};
         for (T x : vals)
             if (!std::isfinite(x)) throw std::invalid_argument("Nonfinite plate input");
         if (!(half.x > 0 && half.y > 0 && half.z > 0 && mass > 0 && Izz > 0 &&
@@ -50,6 +57,8 @@ namespace contact_detail {
 
 struct Quad {
     int e, n[4], above = -1;
+    // Triangles repeat their final vertex to retain four-slot indexing.
+    FHY_HD int count() const { return n[2]==n[3] ? 3 : 4; }
     FHY_HD bool exposed(const unsigned char* alive) const {
         return alive[e] && (above < 0 || !alive[above]);
     }
@@ -65,19 +74,30 @@ struct Bucket {
     }
 };
 
-template<class T> struct Resultant { Vec<T> force{}; T moment{}; };
+template<class T> struct Resultant { Vec<T> force{}, moment{}; };
 
 template<class T> struct Hit {
     Vec<T> force{}; // plate force
-    T moment{}, w[4]{};
+    Vec<T> moment{};
+    T w[4]{};
     int quad = -1;
 };
 
 template<class T> struct Frame {
     T c, s;
     FHY_HD explicit Frame(T theta) : c(T(cos(double(theta)))), s(T(sin(double(theta)))) {}
-    FHY_HD Vec<T> local(Vec<T> p) const { return {c*p.x+s*p.y,c*p.y-s*p.x,p.z}; }
-    FHY_HD Vec<T> global(Vec<T> p) const { return {c*p.x-s*p.y,c*p.y+s*p.x,p.z}; }
+    const double* q=nullptr;
+    FHY_HD explicit Frame(const RigidBodyState& state) : c(0), s(0), q(state.q) {}
+    FHY_HD Vec<T> local(Vec<T> p) const {
+        using namespace structural_detail::rigid_detail;
+        if (q) return cast<T>(rotate(q,fp64(p),true));
+        return {c*p.x+s*p.y,c*p.y-s*p.x,p.z};
+    }
+    FHY_HD Vec<T> global(Vec<T> p) const {
+        using namespace structural_detail::rigid_detail;
+        if (q) return cast<T>(rotate(q,fp64(p)));
+        return {c*p.x-s*p.y,c*p.y+s*p.x,p.z};
+    }
 };
 
 // The projected bilinear quad is generally not a parallelogram. Solve for
@@ -106,6 +126,24 @@ FHY_HD bool project(const Vec<T>* p, Vec<T> sample, T* w, T& area) {
     return false;
 }
 
+template<class T>
+FHY_HD bool project_triangle(const Vec<T>* p, Vec<T> sample, T* w, T& area) {
+    const auto a = p[1]-p[0], b = p[2]-p[0], r = sample-p[0];
+    const T det = a.z*b.x-a.x*b.z;
+    if (!(det>0)) return false;
+    const T u = (r.z*b.x-r.x*b.z)/det, v = (a.z*r.x-a.x*r.z)/det;
+    constexpr T tol = T(32)*std::numeric_limits<T>::epsilon();
+    if (!(u>=-tol && v>=-tol && u+v<=T(1)+tol)) return false;
+    w[1] = u<0 ? T(0) : u;
+    w[2] = v<0 ? T(0) : v;
+    const T sum = w[1]+w[2];
+    if (sum>T(1)) { w[1]/=sum; w[2]/=sum; w[0]=0; }
+    else w[0]=T(1)-sum;
+    w[3]=0;
+    area = det*T(.5);
+    return true;
+}
+
 } // namespace contact_detail
 
 // Each method operates on one work item. CPU loops and CUDA launches use
@@ -124,12 +162,43 @@ struct ContactView {
     int* reverse_host{};
     int npartial{};
     contact_detail::Resultant<T>* partial{};
+    int body_index=-1;
+    RigidBodyState* body=nullptr;
+    const structural_detail::rigid_detail::Properties* properties=nullptr;
 
-    FHY_HD Vec<T> local(int n, const Vec<T>* X, const Vec<T>* u,
+    FHY_HD contact_detail::Frame<T> orientation() const {
+        return body ? contact_detail::Frame<T>(*body) : contact_detail::Frame<T>(plate->theta_z);
+    }
+    FHY_HD Vec<double> face_origin() const {
+        const auto y=config.bottom_y==std::numeric_limits<T>::max() ?
+            double(config.center.y)-config.half.y : double(config.bottom_y);
+        return {config.center.x,y,config.center.z};
+    }
+
+    FHY_HD void sync_plate() const {
+        using namespace structural_detail::rigid_detail;
+        const auto r0=fp64(config.center)-properties->center;
+        const auto r=rotate(body->q,r0);
+        plate->uy=T(body->u_cm.y+r.y-r0.y);
+        plate->vy=T(body->v_cm.y+cross(body->omega,r).y);
+        plate->theta_z=T(body->angle.z);
+        plate->omega_z=T(body->omega.z);
+    }
+
+    template<class U=T>
+    FHY_HD Vec<U> local(int n, const Vec<T>* X, const Vec<T>* u,
                         contact_detail::Frame<T> f) const {
+        if (body) {
+            using namespace structural_detail::rigid_detail;
+            const auto r=fp64(X[n])-properties->center+(fp64(u[n])-body->u_cm);
+            // In the coupled frame Y is the gap itself. Cast only after
+            // subtracting the face coordinate in the FP64 body frame.
+            return cast<U>(rotate(body->q,r,true)-(face_origin()-properties->center));
+        }
         Vec<T> r = (X[n]-config.center)+u[n];
         r.y -= plate->uy;
-        return f.local(r);
+        const auto p=f.local(r);
+        return {U(p.x),U(p.y),U(p.z)};
     }
 
     FHY_HD void clear_bucket(int i) const { buckets[i].count = 0; }
@@ -137,7 +206,7 @@ struct ContactView {
     FHY_HD void bin(int q, const Vec<T>* X, const Vec<T>* u, const unsigned char* alive) const {
         range[q] = {0,-1,0,-1};
         if (!quad[q].exposed(alive)) return;
-        const contact_detail::Frame<T> f(plate->theta_z);
+        const auto f=orientation();
         const auto h = config.half;
         const auto first = local(quad[q].n[0],X,u,f);
         T x0 = first.x, x1 = first.x, y0 = first.y, y1 = first.y, z0 = first.z, z1 = first.z;
@@ -152,7 +221,7 @@ struct ContactView {
         }
         // Bilinear interpolation stays inside [y0, y1], so faces strictly
         // below the bottom plane or above the top plane cannot penetrate.
-        if (!(y1 > -h.y && y0 <= h.y)) return;
+        if (!(y1 > (body ? T(0) : -h.y) && y0 <= (body ? T(2)*h.y : h.y))) return;
         if (x0 < -h.x) x0 = -h.x;
         if (z0 < -h.z) z0 = -h.z;
         if (x1 > h.x) x1 = h.x;
@@ -176,11 +245,21 @@ struct ContactView {
     // between passes, with a tributary area correction for refined sampling.
     FHY_HD void penalty(int i, contact_detail::Frame<T> f, Vec<T> r, T gap,
                         Vec<T> vel, T inverse_mass, T fraction, T dt, T slip_dt) const {
-        const T rot = config.free_rz ? plate->omega_z : T(0);
-        const Vec<T> rate = f.local(vel-Vec<T>{0,plate->vy,0}) +
-                            Vec<T>{rot*r.y,-rot*r.x,0};
-        inverse_mass += T(1)/config.mass;
-        if (config.free_rz) inverse_mass += r.x*r.x/config.Izz;
+        Vec<T> rate{}, arm{};
+        if (body) {
+            using namespace structural_detail::rigid_detail;
+            const auto lever=fp64(r)+(face_origin()-properties->center);
+            const auto global=rotate(body->q,lever);
+            arm=cast<T>(global);
+            rate=cast<T>(rotate(body->q,fp64(vel)-body->v_cm-cross(body->omega,global),true));
+            const auto axis=cross(lever,V{0,1,0});
+            inverse_mass+=T(1./properties->mass+dot(axis,properties->inv.apply(axis)));
+        } else {
+            const T rot=config.free_rz ? plate->omega_z : T(0);
+            rate=f.local(vel-Vec<T>{0,plate->vy,0})+Vec<T>{rot*r.y,-rot*r.x,0};
+            inverse_mass+=T(1)/config.mass;
+            if (config.free_rz) inverse_mass+=r.x*r.x/config.Izz;
+        }
         const T m = T(.5)*fraction/inverse_mass;
         const T k = config.sofscl*m/(dt*dt);
         const T fn = k*gap + T(.02)*config.vdc*root(k*m)*rate.y;
@@ -196,24 +275,36 @@ struct ContactView {
         }
         const Vec<T> force{k*stick.x,fn,k*stick.z};
         hits[i].force = f.global(force);
-        hits[i].moment = r.x*fn-r.y*force.x;
+        if (body) hits[i].moment=cross(arm,hits[i].force);
+        else hits[i].moment.z=r.x*fn-r.y*force.x;
     }
 
     FHY_HD void evaluate(int i, const Vec<T>* X, const Vec<T>* u, const Vec<T>* v,
                          const T* mass, const unsigned char* alive,
                          double dt, double slip_dt) const {
+        // Keep the footprint tests in the body's precision. Rounding a
+        // rotating edge to FP32 can change which samples carry a reaction.
+        if (body) evaluate_face<double>(i,X,u,v,mass,alive,dt,slip_dt);
+        else evaluate_face<T>(i,X,u,v,mass,alive,dt,slip_dt);
+    }
+
+    template<class U>
+    FHY_HD void evaluate_face(int i, const Vec<T>* X, const Vec<T>* u, const Vec<T>* v,
+                              const T* mass, const unsigned char* alive,
+                              double dt, double slip_dt) const {
         auto& hit = hits[i];
         hit = {};
-        const contact_detail::Frame<T> f(plate->theta_z);
+        const auto f=orientation();
         const Vec<T> h = config.half;
+        const U lower=body ? U(0) : -U(h.y), upper=body ? U(2)*h.y : h.y;
         if (i < nforward) {
             const int n = node[i];
-            const auto p = local(n,X,u,f);
+            const auto p = local<U>(n,X,u,f);
             if (p.x >= -h.x && p.x <= h.x && p.z >= -h.z && p.z <= h.z &&
-                p.y > -h.y && p.y <= h.y) {
+                p.y > lower && p.y <= upper) {
                 for (int j = ptr[i]; j < ptr[i+1]; ++j) {
                     if (!quad[corner[j]/4].exposed(alive)) continue;
-                    penalty(i,f,p,p.y+h.y,v[n],T(1)/mass[n],T(1),T(dt),T(slip_dt));
+                    penalty(i,f,{T(p.x),T(p.y),T(p.z)},T(p.y-lower),v[n],T(1)/mass[n],T(1),T(dt),T(slip_dt));
                     return;
                 }
             }
@@ -222,10 +313,10 @@ struct ContactView {
         }
 
         const int b = i-nforward, ix = b%(config.nx+1), iz = b/(config.nx+1);
-        const Vec<T> p{h.x*(T(2)*ix/config.nx-1),-h.y,h.z*(T(2)*iz/config.nz-1)};
+        const Vec<U> p{h.x*(U(2)*ix/config.nx-1),lower,h.z*(U(2)*iz/config.nz-1)};
         const auto& bucket = buckets[b];
         const bool overflow = bucket.count > contact_detail::Bucket::capacity;
-        T gap = 0, area = 0;
+        U gap = 0, area = 0;
         for (int j = 0; j < (overflow ? nquad : bucket.count); ++j) {
             const int q = overflow ? j : bucket.ids[j];
             if (overflow) {
@@ -233,19 +324,21 @@ struct ContactView {
                 if (ix<r.x0 || ix>r.x1 || iz<r.z0 || iz>r.z1) continue;
             }
             if (!quad[q].exposed(alive)) continue;
-            Vec<T> x[4];
-            for (int a = 0; a < 4; ++a) x[a] = local(quad[q].n[a],X,u,f);
-            T w[4], jac;
-            if (!contact_detail::project(x,p,w,jac)) continue;
-            T y = 0;
+            Vec<U> x[4];
+            for (int a = 0; a < 4; ++a) x[a] = local<U>(quad[q].n[a],X,u,f);
+            U w[4], jac;
+            const bool inside = quad[q].count()==3 ? contact_detail::project_triangle(x,p,w,jac)
+                                                   : contact_detail::project(x,p,w,jac);
+            if (!inside) continue;
+            U y = 0;
             for (int a = 0; a < 4; ++a) y += w[a]*x[a].y;
-            const T d = y+h.y;
+            const U d = y-lower;
             // A sample belongs to exactly one quad. Ties use the face index
             // irrespective of the order of concurrent bucket insertions.
-            if (!(d > 0 && y <= h.y) || d < gap || (d == gap && q >= hit.quad)) continue;
+            if (!(d > 0 && y <= upper) || d < gap || (d == gap && q >= hit.quad)) continue;
             gap = d; area = jac;
             hit.quad = q;
-            for (int a = 0; a < 4; ++a) hit.w[a] = w[a];
+            for (int a = 0; a < 4; ++a) hit.w[a] = T(w[a]);
         }
         // A reverse sample may cross an edge while sticking. Retain the
         // shear spring across live faces, but release it on host erosion.
@@ -263,12 +356,12 @@ struct ContactView {
         }
         const T dx = (ix == 0 || ix == config.nx ? h.x : 2*h.x)/config.nx;
         const T dz = (iz == 0 || iz == config.nz ? h.z : 2*h.z)/config.nz;
-        const T fraction = dx*dz*w2/area;
+        const T fraction = T(dx*dz*w2/area);
         // Use a common application point for action and reaction. Using
         // the undeformed sample lever for friction would leave a gap*Ft
         // couple and a spurious tangential slip during common rigid spin.
-        const Vec<T> r{p.x,p.y+gap,p.z};
-        penalty(i,f,r,gap,vel,inv,fraction < 1 ? fraction : 1,T(dt),T(slip_dt));
+        const Vec<T> r{T(p.x),T(p.y+gap),T(p.z)};
+        penalty(i,f,r,T(gap),vel,inv,fraction < 1 ? fraction : 1,T(dt),T(slip_dt));
     }
 
     FHY_HD int gather_node(int i) const { return node[i]; }
@@ -290,7 +383,7 @@ struct ContactView {
         const auto& h = hits[i];
         if (i < nforward) structural_add(applied+node[i],h.force*T(-1));
         else if (h.quad >= 0)
-            for (int a = 0; a < 4; ++a)
+            for (int a = 0; a < quad[h.quad].count(); ++a)
                 structural_add(applied+quad[h.quad].n[a],h.force*(-h.w[a]));
     }
     // Fixed ordering on both backends. Even the potential interior faces
@@ -299,18 +392,20 @@ struct ContactView {
         contact_detail::Resultant<T> r{};
         for (int i=k; i<npoint; i+=npartial) {
             r.force = r.force+hits[i].force;
-            r.moment += hits[i].moment;
+            r.moment = r.moment+hits[i].moment;
         }
         partial[k] = r;
     }
     FHY_HD void finish_resultant() const {
         plate->force = {};
-        plate->moment_z = 0;
+        Vec<T> moment{};
         for (int k=0; k<npartial; ++k) {
             plate->force = plate->force+partial[k].force;
-            plate->moment_z += partial[k].moment;
+            moment = moment+partial[k].moment;
         }
-        const contact_detail::Frame<T> frame(plate->theta_z);
+        plate->moment_z=moment.z;
+        if (body) body->contact_moment=structural_detail::rigid_detail::fp64(moment);
+        const auto frame=orientation();
         const Vec<T> local_force = frame.local(plate->force);
         plate->normal_force = local_force.y;
         plate->friction_force = frame.global({local_force.x,0,local_force.z});
@@ -362,35 +457,69 @@ ContactData<T> make_contact(const Mesh<T>& mesh, const RigidPlate<T>& config,
     config.validate();
     mesh.validate();
     const int ne = mesh.element_count(), nn = mesh.node_count();
-    const int faces[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},
-                             {3,7,6,2},{0,4,7,3},{1,2,6,5}};
+    const int hex[6][4] = {{0,3,2,1},{4,5,6,7},{0,1,5,4},
+                           {3,7,6,2},{0,4,7,3},{1,2,6,5}};
+    const int prism[5][4] = {{0,2,1,1},{3,4,5,5},{0,1,4,3},{1,2,5,4},{2,0,3,5}};
+    const int tet[4][4] = {{0,2,1,1},{0,1,3,3},{0,3,2,2},{1,2,3,3}};
+    const bool triangles = std::any_of(mesh.forms.begin(),mesh.forms.end(),
+        [](SolidForm form) { return solid_corners(form)<8; });
     ContactData<T> d;
     d.config = config;
     std::vector<int> degree(nn);
     auto position = [&](int n) { return Vec<T>{mesh.X0[n],mesh.Y0[n],mesh.Z0[n]}; };
+    auto neighbor = [&](const contact_detail::Quad& q, bool triangle_only=false) {
+        const int n = q.n[0];
+        for (int j = mesh.node_corner_ptr[n]; j < mesh.node_corner_ptr[n+1]; ++j) {
+            const int slot = mesh.node_corner_idx[j], other = slot%ne;
+            if (other==q.e) continue;
+            const int count = mesh.corners(other);
+            if (triangle_only && count==8) continue;
+            int shared = 1;
+            for (int k = 0; k < count; ++k) {
+                // Only an end triangle, never three vertices of a side
+                // quad, can cover half of a neighboring rectangular face.
+                if (triangle_only && count==6 && k/3!=(slot/ne)/3) continue;
+                const int m = mesh.nodes[k*ne+other];
+                if (m==q.n[1] || m==q.n[2] || m==q.n[3]) ++shared;
+            }
+            if (shared==q.count()) return other;
+        }
+        return -1;
+    };
+    auto store = [&](const contact_detail::Quad& q) {
+        if (q.above>=0 && !erosion) return;
+        if (d.quad.size()>=INT_MAX/4) throw std::length_error("Too many contact faces");
+        d.quad.push_back(q);
+        for (int a=0; a<q.count(); ++a) ++degree[q.n[a]];
+    };
     for (int e = 0; e < ne; ++e) {
-        for (const auto& face : faces) {
+        const int nc = mesh.corners(e);
+        const auto* faces = nc==8 ? hex : nc==6 ? prism : tet;
+        const int nf = nc==8 ? 6 : nc==6 ? 5 : 4;
+        for (int i=0; i<nf; ++i) {
             contact_detail::Quad q{e,{}};
-            for (int a = 0; a < 4; ++a) q.n[a] = mesh.nodes[face[a]*ne+e];
+            for (int a = 0; a < 4; ++a) q.n[a] = mesh.nodes[faces[i][a]*ne+e];
             const auto a = position(q.n[2])-position(q.n[0]);
             const auto b = position(q.n[3])-position(q.n[1]);
             if (cross(a,b).y <= 0) continue;
-            const int n = q.n[0];
-            for (int j = mesh.node_corner_ptr[n]; j < mesh.node_corner_ptr[n+1]; ++j) {
-                const int other = mesh.node_corner_idx[j]%ne;
-                if (other == e) continue;
-                int count = 0;
-                for (int k = 0; k < 8; ++k) {
-                    const int m = mesh.nodes[k*ne+other];
-                    if (m == q.n[1] || m == q.n[2] || m == q.n[3]) ++count;
+            q.above = neighbor(q);
+            bool split = false;
+            if (triangles && q.count()==4 && q.above<0) {
+                // A brick can abut two tets. Track each half independently
+                // to expose only the correct triangle following erosion.
+                for (int j=0; j<2; ++j) {
+                    const int u=q.n[j], v=q.n[j+1], w=q.n[j+2], t=q.n[(j+3)%4];
+                    contact_detail::Quad first{e,{u,v,w,w}}, second{e,{u,w,t,t}};
+                    first.above = neighbor(first,true);
+                    second.above = neighbor(second,true);
+                    if (first.above<0 && second.above<0) continue;
+                    store(first);
+                    store(second);
+                    split = true;
+                    break;
                 }
-                if (count == 3) { q.above = other; break; }
             }
-            if (q.above < 0 || erosion) {
-                if (d.quad.size() >= INT_MAX/4) throw std::length_error("Too many contact faces");
-                d.quad.push_back(q);
-                for (int m : q.n) ++degree[m];
-            }
+            if (!split) store(q);
         }
     }
     d.ptr.push_back(0);
@@ -401,7 +530,7 @@ ContactData<T> make_contact(const Mesh<T>& mesh, const RigidPlate<T>& config,
     }
     d.corner.resize(d.ptr.back());
     for (int q = 0; q < int(d.quad.size()); ++q)
-        for (int a = 0; a < 4; ++a)
+        for (int a = 0; a < d.quad[q].count(); ++a)
             d.corner[degree[d.quad[q].n[a]]++] = 4*q+a;
     const int nb = (config.nx+1)*(config.nz+1);
     if (d.node.size()+nb > INT_MAX) throw std::length_error("Too many contact points");

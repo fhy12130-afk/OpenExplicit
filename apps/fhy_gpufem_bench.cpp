@@ -9,6 +9,7 @@
 #include "gpu/structural_gpu.hpp"
 #endif
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -27,6 +28,7 @@ namespace {
 using namespace fhy;
 
 constexpr char usage_body[] = R"( [options]
+  --check-deck PATH.k          Check syntax and keyword support; exit 2 for blockers
   --deck PATH.k                Structural run from a supported LS-DYNA keyword deck
   --rc-column PRESET           intact, pre_damaged or crater (4 mm stroke in 0.015 s)
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
@@ -55,7 +57,7 @@ constexpr char usage_body[] = R"( [options]
   --save-dynain PATH           Export K&C *INITIAL_STRESS_SOLID with one-based element IDs
   --vtk PATH                   Final unstructured grid at true 1x deformation
   --csv PATH                   Sample history, always including the final step
-  --json PATH                  Run parameters, final state and timing summary
+  --json PATH                  Run summary or structured --check-deck report
 )";
 
 struct Options {
@@ -63,7 +65,7 @@ struct Options {
     SolverConfig config;
     std::string mesh = "s", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
-    std::string deck, rc_column, vtk;
+    std::string deck, check_deck, rc_column, vtk;
     std::set<std::string> supplied;
     bool has(const char* flag) const { return supplied.count(flag)!=0; }
     bool structural() const { return !deck.empty() || !rc_column.empty(); }
@@ -115,6 +117,7 @@ Options parse(int argc, char** argv) {
         };
         if (key == "--mesh" && (value == "s" || value == "l" || value == "custom")) o.mesh = value;
         else if (key == "--deck") o.deck = value;
+        else if (key == "--check-deck") o.check_deck = value;
         else if (key == "--rc-column" &&
                  (value == "intact" || value == "pre_damaged" || value == "crater")) o.rc_column = value;
         else if (key == "--vtk") o.vtk = value;
@@ -158,6 +161,12 @@ Options parse(int argc, char** argv) {
         else if (key == "--load-dynain") o.load_dynain = value;
         else if (key == "--save-dynain") o.save_dynain = value;
         else throw invalid();
+    }
+    if (!o.check_deck.empty()) {
+        for (const auto& flag : o.supplied)
+            if (flag!="--check-deck" && flag!="--json")
+                throw std::invalid_argument("--check-deck accepts only --json as an additional option");
+        return o;
     }
     if (o.structural()) {
         if (!o.rc_column.empty() && !o.deck.empty())
@@ -368,6 +377,60 @@ std::string json_string(const std::string& s) {
     return out+'"';
 }
 
+int report_deck(const Options& o) {
+    const auto report = check_k_deck(o.check_deck);
+    const auto& supported = report.supported;
+    const auto& ignored = report.compat_ignored;
+    const auto& blockers = report.unsupported_blockers;
+    std::cout << o.check_deck << (blockers.empty() ? "  OK\n" : "  BLOCKED\n")
+              << "| Raw nodes | Solids | Beams | Parts | Curves | Blockers |\n"
+              << "|----------:|-------:|------:|------:|-------:|---------:|\n"
+              << "| " << report.raw_node_count << " | " << report.raw_solid_count
+              << " | " << report.raw_beam_count << " | " << report.part_count
+              << " | " << report.curve_count << " | " << blockers.size() << " |\n"
+              << "| Support | Keyword | Count or location |\n|:---|:---|:---|\n";
+    for (const auto& k : supported)
+        std::cout << "| Supported | " << k.first << " | " << k.second << " |\n";
+    for (const auto& k : ignored)
+        std::cout << "| CompatIgnored | " << k.first << " | " << k.second << " |\n";
+    for (const auto& k : blockers)
+        std::cout << "| UnsupportedBlocker | " << k.keyword << ' ' << k.reason
+                  << " | " << k.file << ':' << k.line << " |\n";
+    if (!o.json.empty()) {
+        for (const auto& path : report.files)
+            if (same_path(o.json,path)) throw std::invalid_argument("Cannot overwrite an input deck");
+        auto out = output_file(o.json);
+        out << "{\n  \"deck\": " << json_string(o.check_deck)
+            << ",\n  \"raw_node_count\": " << report.raw_node_count
+            << ",\n  \"raw_element_count\": " << report.raw_element_count
+            << ",\n  \"raw_solid_count\": " << report.raw_solid_count
+            << ",\n  \"raw_beam_count\": " << report.raw_beam_count
+            << ",\n  \"part_count\": " << report.part_count
+            << ",\n  \"curve_count\": " << report.curve_count;
+        const auto counts = [&](const char* label, const auto& group) {
+            out << ",\n  \"" << label << "\": {";
+            bool first = true;
+            for (const auto& k : group) {
+                out << (first ? "" : ", ") << json_string(k.first) << ": " << k.second;
+                first = false;
+            }
+            out << '}';
+        };
+        counts("supported",supported);
+        counts("compat_ignored",ignored);
+        out << ",\n  \"unsupported_blockers\": [";
+        for (std::size_t i=0; i<blockers.size(); ++i) {
+            const auto& k = blockers[i];
+            out << (i ? "," : "") << "\n    {\"keyword\": " << json_string(k.keyword)
+                << ", \"file\": " << json_string(k.file) << ", \"line\": " << k.line
+                << ", \"reason\": " << json_string(k.reason) << '}';
+        }
+        out << "]\n}\n";
+        out.close();
+    }
+    return blockers.empty() ? 0 : 2;
+}
+
 template<class T, class Emit>
 void structural_fields(const StructuralSample<T>& s, Emit emit) {
     const auto& p = s.plate;
@@ -398,10 +461,12 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     const auto eroded = std::count(a.solid_alive.begin(),a.solid_alive.end(),0);
     const auto failed = std::count(a.beam_alive.begin(),a.beam_alive.end(),0);
     const auto assembly = c.assembly==AssemblyMode::Gather ? "gather" : "atomic";
-    const auto material = c.material==MaterialModel::KCConcrete ? "kc" :
+    const auto material = m.solid_materials.size()>1 ? "mixed" :
+                          c.material==MaterialModel::KCConcrete ? "kc" :
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
-    const double ns = r.loop_seconds*1e9 / (double(es+m.beams.size())*executed);
+    const auto count = std::size_t(es)+m.beams.size();
+    const double ns = count ? r.loop_seconds*1e9 / (double(count)*executed) : 0;
     for (const auto& sample : r.samples)
         structural_fields(sample,[](const char* name, double value) {
             if (!std::isfinite(value)) throw std::runtime_error(std::string("Non-finite result for ")+name);
@@ -410,6 +475,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     std::cout << std::setprecision(10) << o.backend << ' ' << o.precision << ' ' << assembly
               << " | " << (o.deck.empty()?o.rc_column:o.deck) << " | " << es << " solids, "
               << m.beams.size() << " beams";
+    if (!m.rigid_bodies.empty()) std::cout << ", " << m.rigid_bodies.size() << " rigid bodies";
     if (o.backend=="cpu") std::cout << " | " << ThreadPool::resolve(c.threads) << " threads";
     std::cout << "\n| steps | t (s) | plate_uy (mm) | plate_rz (rad) | plate_Fn (kN) | peak_Fn (kN) "
                  "| conc_mid (kN) | rebar_mid (kN) | eroded_solids | failed_beams | added_mass (kg) "
@@ -462,6 +528,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         emit("title",json_string(info.title));
         emit("raw_node_count",info.raw_node_count);
         emit("rigid_solid_count",info.rigid_solid_count);
+        emit("rigid_beam_count",info.rigid_beam_count);
         emit("imported_solid_stress_count",info.imported_solid_stress_count);
         emit("imported_beam_stress_count",info.imported_beam_stress_count);
     }
@@ -510,7 +577,21 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         out << ']';
     };
     curve("plate_uy",m.plate_uy); curve("plate_vy",m.plate_vy);
-    curve("damping_global",m.damping_global); curve("load_body_y",m.load_body_y);
+    curve("damping_global",m.damping_global);
+    curve("load_body_x",m.load_body_x); curve("load_body_y",m.load_body_y); curve("load_body_z",m.load_body_z);
+    emit("load_body_psid",m.load_body_psid);
+    emit("rigid_bodies","[");
+    for (std::size_t i=0; i<a.rigid_bodies.size(); ++i) {
+        const auto& b = a.rigid_bodies[i];
+        out << (i ? "," : "") << "{\"pid\":" << m.rigid_bodies[i].pid;
+        const auto vector = [&](const char* name, Vec<double> v) {
+            out << ",\"" << name << "\":[" << v.x << ',' << v.y << ',' << v.z << ']';
+        };
+        vector("u_cm_m",b.u_cm); vector("v_cm_m_s",b.v_cm); vector("omega_rad_s",b.omega);
+        vector("force_n",b.force); vector("moment_nm",b.moment);
+        out << ",\"q_wxyz\":[" << b.q[0] << ',' << b.q[1] << ',' << b.q[2] << ',' << b.q[3] << "]}";
+    }
+    out << ']';
     emit("section_y_m","[");
     for (std::size_t i=0; i<m.section_y.size(); ++i) out << (i?",":"") << m.section_y[i];
     out << ']';
@@ -553,12 +634,16 @@ void run_structural(const Options& o) {
     if (o.has("--threads")) c.threads = a.threads;
     if (o.has("--assembly")) c.assembly = a.assembly;
     if (o.has("--sample-every") || !o.csv.empty()) c.sample_every = a.sample_every;
-    if (o.has("--no-erosion")) c.enable_erosion = a.enable_erosion;
-    if (o.has("--mxeps")) c.mxeps = a.mxeps;
-    if (o.has("--voleps")) c.voleps = a.voleps;
-    if (o.has("--qm")) c.qm = a.qm;
-    if (o.has("--q1")) c.q1 = a.q1;
-    if (o.has("--q2")) c.q2 = a.q2;
+    const auto apply_material_overrides = [&](SolverConfig& cfg) {
+        if (o.has("--no-erosion")) cfg.enable_erosion = a.enable_erosion;
+        if (o.has("--mxeps")) cfg.mxeps = a.mxeps;
+        if (o.has("--voleps")) cfg.voleps = a.voleps;
+        if (o.has("--qm")) cfg.qm = a.qm;
+        if (o.has("--q1")) cfg.q1 = a.q1;
+        if (o.has("--q2")) cfg.q2 = a.q2;
+    };
+    apply_material_overrides(c);
+    for (auto& cfg : m.solid_materials) apply_material_overrides(cfg);
     if (o.has("--damping")) { m.damping_global.clear(); c.damping = a.damping; }
     c.validate();
 
@@ -585,6 +670,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto options = parse(argc, argv);
+        if (!options.check_deck.empty()) return report_deck(options);
         if (options.structural()) {
             if (options.precision=="fp32") run_structural<float>(options);
             else run_structural<double>(options);

@@ -39,7 +39,15 @@ OpenExplicit 坚持**“物理逐项对标、CPU/GPU 同源内核、零第三方
   - `src/io/k_reader.hpp`：高速单遍解析自由逗号格式与无空格紧贴定宽格式（`10I8` / `I8+3F16` / `8F10` / `5F16`）LS-DYNA `.k` + `dynain` 耦合输入卡（`589 MB` 百万单元实产文件解析仅需 `~13 s`）。
   - `src/io/vtk_writer.hpp`：零依赖导出包含六面体实体（`VTK_HEXAHEDRON`）与钢筋梁（`VTK_LINE`）的 VTK 非结构网格场文件，**严格锁定 `1×` 真实物理变形尺度（`X0 + u`）**。
 
-## 后续长期拓展方向（Future Extensions）
-- [ ] 更多开放网格与二进制场格式（Abaqus `.inp`、Gmsh `.msh`、二进制 VTU / HDF5 时间序列）。
-- [ ] 更多工程结构单元与率相关本构（Belytschko-Tsay 壳单元、离散索/桁架单元、应变率效应 `LCRATE` 与超弹性材料）。
-- [ ] 多 GPU 区域分解并行与接触面自动自接触扩展。
+## M5 · 通用 `.k` 预处理器、多部件多材料、6-DOF 多刚体与混合抗锁定实体（已完成 · `v0.5.0`）
+- [x] 递归 `*INCLUDE` / `*INCLUDE_PATH[_RELATIVE]`、`*PARAMETER[_LOCAL]` 与 `*PARAMETER_EXPRESSION[_LOCAL]` 表达式引擎、`*DELETE_PART` / `*DELETE_ELEMENT_*` 及 `--check-deck` 严格 Fail-Closed 兼容性预检报告。
+- [x] 多部件异质材料表（弹性 / J2 / 多强度等级 K&C 混凝土混编）、三向选择性体载荷（`*LOAD_BODY_{X,Y,Z,PARTS}`）、任意法向空间截面力（`*DATABASE_CROSS_SECTION_PLANE`）。
+- [x] 混合三维实体拓扑：`Hex8`（`ELFORM=1` 单点沙漏 / `ELFORM=2` 8 点选择减缩积分）、`Wedge6`（`ELFORM=15` 退化五面体）、`Tet4`（`ELFORM=10` 单点 / `ELFORM=13` 按材料隔离的节点压力平均抗体积锁定四面体，锁死剪力下降 `61.6%`）及原生混合单元 VTK 导出。
+- [x] 6-DOF 四元数多刚体动力学（能量与空间角动量精确守恒隐式中点旋转积分）：统一支持 `*MAT_RIGID`、`*CONSTRAINED_RIGID_BODIES`、`*CONSTRAINED_EXTRA_NODES_*`、`*CONSTRAINED_NODAL_RIGID_BODY[_SPC]`、`*BOUNDARY_PRESCRIBED_MOTION_RIGID` 与 `*LOAD_RIGID_BODY`，含 v2 多高斯点与刚体无损断点续算。
+
+## v0.6 – v1.0 · 通用结构与冲击抗爆 LS-DYNA 显式全子集演进计划
+- [ ] **M6 (`v0.6.0`) · 动态冲击抗爆层**：`*MAT_024` 分段线性弹塑性 + Cowper-Symonds 率效应、`*MAT_159 (CSCM)` 混凝土连续盖帽损伤模型 + Duvaut-Lions 粘塑性率效应、`*LOAD_BLAST_ENHANCED` ConWep 经验空爆/地爆冲击波、`*LOAD_SEGMENT[_SET]`、`*INITIAL_VELOCITY[_GENERATION]`、`*BOUNDARY_NON_REFLECTING` 无反射透射边界与多准则 `*MAT_ADD_EROSION`。
+- [ ] **M7 (`v0.7.0`) · 工程结构单元层**：4 节点 Belytschko-Tsay 壳（`ELFORM=2`）与 `C0` 三角壳（`ELFORM=4`）、通用矩形/箱形/工字钢截面 Hughes-Liu 梁与桁架（`ELFORM=3`）、只拉预应力钢束索（`ELFORM=6` + `*MAT_071`）及离散弹簧/粘滞阻尼器（`*ELEMENT_DISCRETE`）。
+- [ ] **M8 (`v0.8.0`) · GPU `LBVH` 通用三维多体接触层**：可变形体-可变形体 / 刚体-可变形体 `*CONTACT_AUTOMATIC_SURFACE_TO_SURFACE`、`NODES_TO_SURFACE`、`AUTOMATIC_SINGLE_SURFACE` 自接触、`ERODING_SURFACE_TO_SURFACE` 侵蚀实时外表面重构与 `TIED` 异构网格绑定接触。
+- [ ] **M9 (`v0.9.0`) · 现代二进制场与双向重启动生态**：零依赖二进制 XML `.vtu` + `.pvd` 严格 `1×` 真实变形尺度时间序列动画、LS-DYNA 兼容 `glstat/matsum/spcforc/rcforc/rbdout/nodout/secforc/elout` 时程 CSV 与完整双向 `dynain` 导出接棒。
+- [ ] **M10 (`v1.0.0`) · 12 工况跨领域工程盲测验证矩阵与 `v1.0.0` 正式版发布**。

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "types.hpp"
+#include <cmath>
 #include <stdexcept>
 
 namespace fhy {
@@ -238,9 +239,7 @@ FHY_HD inline CenterJacobian center(const Vec<T>* x) {
 
 // F = J J0^-1 = sum_a x_a (x) grad0_a. Cardano's largest eigenvalue of
 // C = F^T F gives the maximum logarithmic principal strain.
-template<class T>
-FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref, double min_trace = 0.) {
-    const auto j0 = center(ref), j = center(x);
+FHY_HD inline double principal_strain(CenterJacobian j, CenterJacobian j0, double min_trace = 0.) {
     const auto vw = cross(j0.v,j0.w);
     const double inv = 1./dot(j0.u,vw);
     const auto u = vw*inv, v = cross(j0.w,j0.u)*inv, w = cross(j0.u,j0.v)*inv;
@@ -257,7 +256,12 @@ FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref, double
 }
 
 template<class T>
-FHY_HD inline bool erodes(const Vec<T>* x, const Vec<T>* ref, double volume,
+FHY_HD inline double principal_strain(const Vec<T>* x, const Vec<T>* ref, double min_trace = 0.) {
+    return principal_strain(center(x),center(ref),min_trace);
+}
+
+template<class Positions>
+FHY_HD inline bool erodes_impl(Positions x, Positions ref, double volume,
                           double V0, double voleps, double mxeps) {
     if (volume <= 0) return true;
     // Strict Taylor lower bounds on exp(voleps) and exp(2*mxeps) for positive thresholds.
@@ -266,6 +270,12 @@ FHY_HD inline bool erodes(const Vec<T>* x, const Vec<T>* ref, double volume,
     const double s = 2.*mxeps;
     const double c_lb = s > 0 ? (1. + s*(1. + s*(.5 + s/6.))) : 0.;
     return principal_strain(x,ref,c_lb) >= mxeps;
+}
+
+template<class T>
+FHY_HD inline bool erodes(const Vec<T>* x, const Vec<T>* ref, double volume,
+                           double V0, double voleps, double mxeps) {
+    return erodes_impl(x,ref,volume,V0,voleps,mxeps);
 }
 
 } // namespace kc_detail

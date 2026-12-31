@@ -48,6 +48,15 @@ FHY_HD inline Vec<T> cross(Vec<T> a, Vec<T> b) {
 }
 
 enum class AssemblyMode { Gather, Atomic };
+enum class SolidForm : unsigned char {
+    Hex8_1Pt=1, Hex8_8Pt=2, Tet4_1Pt=10, Tet4_NodalPressure=13, Wedge6_2Pt=15
+};
+
+FHY_HD inline int solid_corners(SolidForm form) {
+    return form==SolidForm::Tet4_1Pt || form==SolidForm::Tet4_NodalPressure ? 4 :
+           form==SolidForm::Wedge6_2Pt ? 6 :
+           form==SolidForm::Hex8_1Pt || form==SolidForm::Hex8_8Pt ? 8 : 0;
+}
 enum class MaterialModel { Elastic, J2Plastic, KCConcrete };
 enum class LoadProfile { Monotonic, Cyclic };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "j2.hpp"
+#include <cmath>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "solver_config.hpp"
+#include <cmath>
 
 namespace fhy {
 

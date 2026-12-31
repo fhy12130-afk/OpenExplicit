@@ -1,7 +1,8 @@
 #pragma once
 
-#include "hex8.hpp"
+#include "mixed_solid.hpp"
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 namespace fhy {
@@ -22,14 +23,18 @@ template<class T>
 struct Mesh {
     // Global Y = origin_y + Y0. Factor out the common translation BEFORE
     // rounding the lattice to T, including for non-binary spacings like .02.
-    double origin_y;
+    double origin_y = 0;
     std::vector<T> X0, Y0, Z0;
     std::vector<unsigned char> bc;
     std::vector<int> nodes; // corner * num_elements + element
     std::vector<int> node_corner_ptr, node_corner_idx;
-    Probes probes;
+    Probes probes{};
     // Optional time-independent nodal loads, empty for displacement control.
     std::vector<T> load_x, load_y, load_z;
+    std::vector<SolidForm> forms; // Empty is the legacy one-point Hex8 mesh.
+
+    SolidForm form(int e) const { return forms.empty() ? SolidForm::Hex8_1Pt : forms[e]; }
+    int corners(int e) const { return solid_corners(form(e)); }
 
     int node_count() const { return int(X0.size()); }
     int element_count() const { return int(nodes.size()/8); }
@@ -37,35 +42,58 @@ struct Mesh {
     // Invert corner-major connectivity in element order. The per-node
     // order also fixes the floating-point reduction order in Gather.
     void build_adjacency() {
-        constexpr auto limit = std::numeric_limits<int>::max();
-        if (X0.size()>=limit || nodes.size()>limit || nodes.size()%8)
-            throw std::invalid_argument("Invalid Hex8 connectivity size");
+        constexpr auto max_index = std::numeric_limits<int>::max();
+        if (X0.size()>=max_index || nodes.size()>max_index || nodes.size()%8 ||
+            (!forms.empty() && forms.size()!=nodes.size()/8))
+            throw std::invalid_argument("Invalid solid connectivity size");
         const int nn=node_count(), ne=element_count();
         node_corner_ptr.assign(X0.size()+1,0);
-        for (int n : nodes) {
-            if (n<0 || n>=nn) throw std::invalid_argument("Invalid Hex8 node index");
-            ++node_corner_ptr[n+1];
+        for (int e=0; e<ne; ++e) {
+            const int count=corners(e);
+            if (!count) throw std::invalid_argument("Unknown solid formulation");
+            for (int a=0; a<count; ++a) {
+                const int n=nodes[a*ne+e];
+                if (n<0 || n>=nn) throw std::invalid_argument("Invalid solid node index");
+                ++node_corner_ptr[n+1];
+            }
+            for (int a=count; a<8; ++a) nodes[a*ne+e]=-1;
         }
         for (int n=0; n<nn; ++n) node_corner_ptr[n+1] += node_corner_ptr[n];
         auto cursor = node_corner_ptr;
-        node_corner_idx.resize(nodes.size());
+        node_corner_idx.resize(node_corner_ptr.back());
         for (int e=0; e<ne; ++e) {
-            for (int a=0; a<8; ++a) {
+            for (int a=0; a<corners(e); ++a) {
                 const int slot = a*ne+e;
                 node_corner_idx[cursor[nodes[slot]]++] = slot;
             }
         }
     }
 
+    void require_one_point_hex() const {
+        for (auto f : forms)
+            if (f!=SolidForm::Hex8_1Pt)
+                throw std::invalid_argument("Mixed solids require the structural solver");
+    }
+
     void validate() const {
         const auto nn = X0.size();
         if (!nn || Y0.size() != nn || Z0.size() != nn || bc.size() != nn ||
             nodes.empty() || nodes.size()%8 || node_corner_ptr.size() != nn+1 ||
-            node_corner_idx.size() != nodes.size() ||
+            (!forms.empty() && forms.size()!=nodes.size()/8) ||
             (!load_x.empty() && load_x.size() != nn) ||
             (!load_y.empty() && load_y.size() != nn) ||
             (!load_z.empty() && load_z.size() != nn))
             throw std::invalid_argument("Empty mesh or inconsistent field sizes");
+        std::size_t active=nodes.size();
+        if (!forms.empty()) {
+            active=0;
+            for (auto f : forms) {
+                if (!solid_corners(f)) throw std::invalid_argument("Unknown solid formulation");
+                active+=solid_corners(f);
+            }
+        }
+        if (node_corner_idx.size()!=active)
+            throw std::invalid_argument("Incorrect active solid corner count");
     }
 };
 
@@ -132,18 +160,18 @@ std::vector<T> lump_mass(const Mesh<T>& m, const Material<T>& mat, double& stabl
     stable_dt = std::numeric_limits<double>::max();
     for (int e = 0; e < ne; ++e) {
         Vec<T> x[8];
-        const int r = m.nodes[e];
-        for (int a = 0; a < 8; ++a) {
+        const int r = m.nodes[e], count = m.corners(e);
+        for (int a = 0; a < count; ++a) {
             const int n = m.nodes[a*ne + e];
             x[a] = {m.X0[n] - m.X0[r], m.Y0[n] - m.Y0[r], m.Z0[n] - m.Z0[r]};
         }
-        const auto g = geometry(x);
+        const auto g = solid_geometry(m.form(e),x);
         if (reference_volumes) reference_volumes[e] = g.volume;
-        const T part = mat.rho * g.volume * T(0.125);
+        const T part = mat.rho * g.volume / T(count);
         if (!(part > 0 && g.length > 0 && mat.cp > 0) ||
             !std::isfinite(part) || !std::isfinite(g.length) || !std::isfinite(mat.cp))
             throw std::runtime_error("Invalid initial element geometry or material");
-        for (int a = 0; a < 8; ++a) mass[m.nodes[a*ne + e]] += part;
+        for (int a = 0; a < count; ++a) mass[m.nodes[a*ne + e]] += part;
         stable_dt = std::min(stable_dt, double(g.length)/double(mat.cp));
     }
     return mass;

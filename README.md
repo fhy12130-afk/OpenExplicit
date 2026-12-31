@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v0.4.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v0.5.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -29,11 +29,11 @@
 
 - **有算力就能跑**：零第三方强制依赖（纯标准 `C++17` + 可选 `CUDA 17`，无需 MPI、Boost、Eigen 或任何商业运行时）。没有独显的轻薄本（x86_64 或 Apple Silicon ARM64）可直接用内置 `C++17` 多线程后端吃满多核 CPU；插上任意 NVIDIA 消费级或数据中心显卡，无需改动一行物理输入即可切换到全显存驻留 CUDA 后端。
 - **CPU 与 GPU 同源数学内核**：多线程 CPU 与 CUDA 后端共享同一套单元运动学、客观旋率、非线性本构、接触耦合与双精度步进时钟（[`src/common/`](src/common/)）。在确定性 `Gather` 模式下，`1~N` 线程 CPU 与 CUDA GPU 可达机器精度一致，跨线程/重启断点续算逐比特零误差（`0.0` bit-exact）。
-- **开放输入输出、物理诚实对标**：支持单遍流式读取工业界通用 LS-DYNA `.k` 非结构网格与 `dynain` 残余应力历史（`589 MB` 百万单元实产桥墩模型 `13 s` 直接解析开跑），并导出严格 **`1×` 真实物理变形尺度** 的标准 `.vtk` 非结构网格场文件；每一项本构与耦合机制均经解析解、CPU↔GPU 双后端及 LS-DYNA R12 同网格四方对账。
+- **开放输入输出、物理诚实对标**：支持单遍流式读取工业界通用 LS-DYNA `.k` 非结构网格与 `dynain` 残余应力历史（`589 MB` 百万单元实产桥墩模型 `13 s` 直接解析开跑），并导出严格 **`1×` 真实物理变形尺度** 的标准 `.vtk` 非结构网格场文件。M5 的[验证说明](STRUCTURAL.md#m5-regression-cases)列出了对照数据、重建假设和参数敏感性。
 
 ---
 
-## 核心架构与已落地特性（v0.4.0）
+## 核心架构与已落地特性（v0.5.0）
 
 ```mermaid
 flowchart LR
@@ -162,6 +162,7 @@ Windows 用户可在仓库根目录直接运行 `check.cmd`：脚本自动探测
 
 # 生成标准定宽 LS-DYNA .k 输入卡（可选 intact | pre_damaged | crater），再用 CPU 或 GPU 直接读取求解
 python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged.k
+./build/openexplicit --check-deck rc_predamaged.k --json compatibility.json
 ./build/openexplicit --deck rc_predamaged.k --backend gpu --prec fp32 --assembly atomic --vtk predamaged_1x.vtk
 
 # 直接加载含百万单元与 dynain 初态的真实工程 .k 模型在 GPU 上高速推覆，并支持中途存盘续算
@@ -186,6 +187,7 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | :--- | :--- | :--- |
 | `--backend cpu\|gpu` | `cpu` | 选择多线程纯 CPU 后端或全显存驻留 CUDA GPU 后端 |
 | `--threads N\|auto` | `1` | CPU 工作线程数（`0` 或 `auto` 自动使用全部硬件并发线程；`Gather` 跨线程严格 `0.0` bit-exact） |
+| `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2，可加 `--json PATH` |
 | `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联 `*INITIAL_STRESS_{SOLID,BEAM}` 初态） |
 | `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
 | `--vtk PATH.vtk` | 空 | 导出终态实体（`VTK_HEXAHEDRON`）与钢筋梁（`VTK_LINE`）非结构网格，严格固定 **`1×` 真实变形尺度** |
@@ -216,6 +218,9 @@ OpenExplicit/
 │   │   ├── mesh.hpp                 # X0+u 分离网格、静定边界与 Node-to-Corner CSR 构建
 │   │   ├── solver_config.hpp        # 物理参数校验、五次平滑加载与 FP64 步进时钟
 │   │   ├── hex8.hpp                 # 双线性面精确体积单点 Hex8、应变率、4 模态刚度沙漏与粘性
+│   │   ├── mixed_solid.hpp          # 多积分点 Hex8(ELFORM=2)、Wedge6(ELFORM=15) 与 Tet4(ELFORM=10/13)
+│   │   ├── nodal_pressure.hpp       # 按材料隔离的节点压力平均抗体积锁定四面体投影 (ELFORM=13)
+│   │   ├── rigid_body.hpp           # 能量/空间角动量精确守恒的 6-DOF 四元数多刚体与 CNRB 内核
 │   │   ├── j2.hpp                   # Jaumann 客观旋率、纯旋率精确有限转动与混合硬化 J2 径向返回
 │   │   ├── kc_concrete.hpp          # K&C 三强度面混凝土损伤、Willam-Warnke、10 点压实 EOS 与侵蚀
 │   │   ├── dynain_io.hpp            # 15 槽 *INITIAL_STRESS_SOLID ASCII 初态场双向无损读写
@@ -226,11 +231,12 @@ OpenExplicit/
 │   │   ├── checkpoint.hpp           # 连续体二进制无损快照 (64-bit FNV-1a 校验)
 │   │   └── structural_*.hpp         # 耦合结构模型、原子原语、分阶段核函数视图与耦合二进制快照
 │   ├── io/
+│   │   ├── k_preprocessor.hpp       # 递归 *INCLUDE、参数表达式引擎与 Fail-Closed 兼容性预检
 │   │   ├── k_reader.hpp             # 单遍流式自由/紧贴定宽 LS-DYNA .k + dynain 解析器
-│   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度 VTK 非结构网格导出器
+│   │   └── vtk_writer.hpp           # 严格 1x 真实物理变形尺度混合拓扑 VTK 非结构网格导出器
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
 │   └── gpu/                         # 全显存驻留 CUDA 显式求解器（直杆与耦合结构双引擎）
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 8项 / CUDA 9项)
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 9项 / CUDA 10项)
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -247,6 +253,7 @@ OpenExplicit/
 - [x] **M2 · 非线性历史状态与无损断点续算**：混合硬化 J2 弹塑性、客观 Jaumann 率与背应力张量、逐比特无损二进制 Checkpoint/Restart。
 - [x] **M3 · 钢筋混凝土非线性损伤、梁固耦合与百万单元结构推覆**：K&C 三强度面混凝土 + 压实 EOS + 侵蚀 + 15 槽 `dynain`、6-DOF 4-IP Hughes-Liu 钢筋梁 + `CBIS` 浸入动量耦合、`RZ` 自由刚性加载板双向摩擦接触、三工况受损 RC 柱与 `120 万` 单元实产爆后桥墩 GPU 验证。
 - [x] **M4 · 开放网格生态与多核 CPU 算力普惠**：零依赖 `C++17` 多线程 CPU 后端（跨线程 `0.0` bit-exact）、单遍流式 `.k` / `dynain` 非结构网格读取器与严格 `1×` 真实变形尺度 VTK 场导出。
+- [x] **M5** 支持[输入检查](STRUCTURAL.md#m5-input-and-compatibility)、分部件材料、混合 Hex8 / Wedge6 / Tet4、选择性体载荷、空间截面与六自由度多刚体。参见[重建算例与对照限制](STRUCTURAL.md#m5-regression-cases)。
 
 ---
 

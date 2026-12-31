@@ -2,6 +2,14 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **Recursive Deck Preprocessor & Fail-Closed Preflight (`--check-deck`, `src/io/k_preprocessor.hpp`, `src/io/k_reader.hpp`)**: Supports nested `*INCLUDE`, `*INCLUDE_PATH`, `*INCLUDE_PATH_RELATIVE` (with include-cycle rejection), global and file-scoped `*PARAMETER[_LOCAL]` and `*PARAMETER_EXPRESSION[_LOCAL]` (`+ - * / ** ^`, trig, `atan2`, `sqrt`, `abs`, `exp`, `log`, `min`, `max`, and fixed-width `&name` / `&-name` column substitution), `*DELETE_PART`, `*DELETE_ELEMENT_SOLID`, and `*DELETE_ELEMENT_BEAM`. `openexplicit --check-deck PATH [--json REPORT.json]` audits every keyword and `ELFORM` (`0` = supported, `2` = unsupported physics blocker with exact file/line/reason, `1` = syntax/I/O error); `load_k_deck` enforces fail-closed rejection on any unsupported physics card.
+- **Multi-Part / Multi-Material Solid Domain, Mixed Topologies & Anti-Locking `Tet4` (`src/common/mixed_solid.hpp`, `src/common/nodal_pressure.hpp`)**: Per-element material table (`solid_materials` + `solid_material_id`) mixing `*MAT_ELASTIC`, `*MAT_PLASTIC_KINEMATIC`, and arbitrary-strength `*MAT_CONCRETE_DAMAGE_REL3` parts in one model; full support for `ELFORM=1` (`Hex8_1Pt` + stiffness hourglass), `ELFORM=2` (`Hex8_8Pt` selective-reduced center dilatation), `ELFORM=15` (`Wedge6_2Pt` degenerate pentahedron), `ELFORM=10` (`Tet4_1Pt`), and `ELFORM=13` (`Tet4_NodalPressure` material-scoped nodal volume/pressure averaging, cutting J2 cantilever locking shear by `61.6%` to within `0.38%` of LS-DYNA R12); native mixed VTK topology export (`VTK_HEXAHEDRON`, `VTK_WEDGE`, `VTK_TETRA`).
+- **General 6-DOF Multi-Rigid Bodies, `CNRB` & Oblique Section Cuts (`src/common/rigid_body.hpp`, `src/common/rigid_setup.hpp`)**: Unified 6-DOF quaternion rigid-body dynamics with energy- and angular-momentum-conserving implicit-midpoint Euler spin integration (`< 1e-10` drift) for `*MAT_RIGID`, `*CONSTRAINED_RIGID_BODIES`, `*CONSTRAINED_EXTRA_NODES_{NODE,SET}`, `*CONSTRAINED_NODAL_RIGID_BODY[_SPC]`, `*BOUNDARY_PRESCRIBED_MOTION_RIGID` (with `BIRTH`/`DEATH` step clipping), and `*LOAD_RIGID_BODY`, plus `*LOAD_BODY_{X,Y,Z,PARTS}` and arbitrary-normal `*DATABASE_CROSS_SECTION_PLANE` cuts.
+- **Structural Checkpoint v2 & Verification (`test_m5_frontend_multimat_rigid_tet`)**: Saves multi-IP histories (`solid_ip_state`) and 6-DOF rigid-body states with backward compatibility for v0.4.0 v1 checkpoints; verified bit-exact across `1..N` CPU threads, mid-run restarts, and CUDA GPU ([M5 verification notes](STRUCTURAL.md#m5-regression-cases)).
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

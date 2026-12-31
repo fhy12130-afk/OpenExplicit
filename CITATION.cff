@@ -7,8 +7,8 @@ authors:
     given-names: Hanyu
     affiliation: Nanjing Tech University
 license: MIT
-version: 0.4.0
-date-released: "2026-12-30"
+version: 0.5.0
+date-released: "2026-12-31"
 repository-code: "https://github.com/fhy12130-afk/OpenExplicit"
 keywords:
   - explicit-finite-element
