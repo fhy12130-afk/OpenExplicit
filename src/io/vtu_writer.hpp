@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vtk_writer.hpp"
+#include "common/mesh_quality.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -42,7 +43,7 @@ struct Block {
 template<class T>
 struct GridData {
     using V=Vec<double>;
-    std::vector<double> points;
+    std::vector<double> points, cfl_dt, jacobian, aspect;
     std::vector<T> displacement, velocity, pressure, mises, damage, axial;
     std::vector<std::int32_t> connectivity, offsets, part, eid, kind;
     std::vector<std::uint8_t> types, alive;
@@ -145,6 +146,11 @@ struct GridData {
         array("von_mises_pa",real,mises);
         array("damage_or_epsp",real,damage);
         array("axial_force_n",real,axial);
+        if (!cfl_dt.empty()) {
+            array("cfl_dt_s","Float64",cfl_dt);
+            array("min_jacobian","Float64",jacobian);
+            array("aspect_ratio","Float64",aspect);
+        }
         out << "      </CellData>\n      <Points>\n";
         array("Points","Float64",points,3);
         out << "      </Points>\n      <Cells>\n";
@@ -198,47 +204,60 @@ void write_vtu(const std::string& path,const Mesh<T>& m,const SolverConfig& cfg,
 }
 
 template<class T>
-void write_vtu(const std::string& path,const StructuralModel<T>& m,const StructuralState<T>& s) {
+void write_structural_vtu(const std::string& path,const StructuralModel<T>& m,const StructuralState<T>& s,
+                          const MeshQuality* initial) {
     using structural_detail::rigid_detail::fp64;
     using vtu_detail::external_id;
     const auto& mesh=m.solid;
     const auto ns=mesh.X0.size(), nb=m.beam_x.size(), es=mesh.nodes.size()/8, eb=m.beams.size();
-    if (s.solid_u.size()!=ns || s.solid_v.size()!=ns || s.beam_u.size()!=nb || s.beam_v.size()!=nb ||
+    if (!initial && (s.solid_u.size()!=ns || s.solid_v.size()!=ns || s.beam_u.size()!=nb || s.beam_v.size()!=nb ||
         s.node_temp.size()!=(m.multiphysics.thermal() ? ns : 0) ||
         s.node_pore_pressure.size()!=(m.multiphysics.pore ? ns : 0) ||
         s.solid_state.size()!=es || s.solid_alive.size()!=es ||
         s.beam_state.size()!=eb || s.beam_alive.size()!=eb ||
         s.shell_state.size()!=m.shells.size() || s.shell_alive.size()!=m.shells.size() ||
-        s.discrete_state.size()!=m.discrete.size() || s.rigid_bodies.size()!=m.rigid_bodies.size())
+        s.discrete_state.size()!=m.discrete.size() || s.rigid_bodies.size()!=m.rigid_bodies.size()))
         throw std::invalid_argument("Inconsistent structural fields for VTU");
     vtu_detail::GridData<T> grid(mesh,nb);
+    const auto field=[&](const auto& values,std::size_t i) {
+        return initial ? Vec<double>{} : fp64(values[i]);
+    };
     for (std::size_t i=0; i<ns; ++i)
-        grid.add_point({mesh.X0[i],mesh.Y0[i],mesh.Z0[i]},fp64(s.solid_u[i]),fp64(s.solid_v[i]));
+        grid.add_point({mesh.X0[i],mesh.Y0[i],mesh.Z0[i]},field(s.solid_u,i),field(s.solid_v,i));
     std::vector<int> beam_index(nb,-1);
     for (const auto n : m.shared_nodes) beam_index.at(n.beam)=n.solid;
     for (std::size_t i=0; i<nb; ++i)
         if (beam_index[i]<0)
-            beam_index[i]=grid.add_point(fp64(m.beam_x[i]),fp64(s.beam_u[i]),fp64(s.beam_v[i]));
+            beam_index[i]=grid.add_point(fp64(m.beam_x[i]),field(s.beam_u,i),field(s.beam_v,i));
 
     for (int e=0; e<mesh.element_count(); ++e) {
-        const auto& h=s.solid_state[e];
         const int pid=m.solid_part_id.empty() ? 1 : m.solid_part_id.at(e);
+        if (initial) {
+            grid.add_solid(mesh,e,external_id(m.solid_ids,e),{pid,1,0,0,0});
+            continue;
+        }
+        const auto& h=s.solid_state[e];
         grid.add_solid(mesh,e,external_id(m.solid_ids,e),vtk_detail::hex(m.material(e),pid,
                        s.solid_alive[e]!=0,h.stress,h.kc.lam,solid_scalar(m,s,e),h.cscm.damage));
     }
     for (std::size_t e=0; e<eb; ++e) {
         const auto& b=m.beams[e];
         const auto& mat=b.mat;
-        const auto& h=s.beam_state[e];
         const int pid=m.beam_part_id.empty() ? 2 : m.beam_part_id.at(e);
         grid.connectivity.push_back(beam_index.at(b.a));
         grid.connectivity.push_back(beam_index.at(b.b));
+        const auto kind=mat.elform==6 ? vtu_detail::Cable : vtu_detail::Beam;
+        if (initial) {
+            grid.finish_cell(3,external_id(m.beam_ids,e),kind,{pid,1,0,0,0});
+            continue;
+        }
+        const auto& h=s.beam_state[e];
         double axial=0;
         for (int j=0; j<mat.fiber_count(); ++j) {
             const double area=mat.nfiber ? mat.fibers[j].x : double(mat.area())/mat.fiber_count();
             axial+=area*h.point(j).stress.x;
         }
-        grid.finish_cell(3,external_id(m.beam_ids,e),mat.elform==6 ? vtu_detail::Cable : vtu_detail::Beam,
+        grid.finish_cell(3,external_id(m.beam_ids,e),kind,
                          vtk_detail::line(pid,s.beam_alive[e]!=0,h,mat),axial);
         const auto law=m.beam_jc.find(int(e));
         if (law!=m.beam_jc.end() && law->second.deletable())
@@ -249,14 +268,15 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         grid.connectivity.push_back(beam_index.at(m.discrete[e].a));
         grid.connectivity.push_back(beam_index.at(m.discrete[e].b));
         grid.finish_cell(3,external_id(m.discrete_ids,e),vtu_detail::Discrete,
-                         {pid,1,0,0,0},s.discrete_state[e].force);
+                         {pid,1,0,0,0},initial ? 0 : s.discrete_state[e].force);
     }
     for (std::size_t e=0; e<m.shells.size(); ++e) {
         const auto& h=m.shells[e];
         const int pid=m.shell_part_id.empty() ? 3 : m.shell_part_id.at(e);
         for (int j=0; j<h.count; ++j) grid.connectivity.push_back(beam_index.at(h.node[j]));
         grid.finish_cell(h.count==3 ? 5 : 9,external_id(m.shell_ids,e),vtu_detail::Shell,
-                         vtk_detail::shell(pid,m,s,int(e)));
+                         initial ? vtk_detail::Cell{pid,1,0,0,0} : vtk_detail::shell(pid,m,s,int(e)));
+        if (initial) continue;
         const auto law=m.shell_jc.find(int(e));
         if (law!=m.shell_jc.end() && law->second.deletable())
             grid.damage.back()=jc_peak(s,int(es+eb+e),h.nip);
@@ -302,6 +322,10 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
                 continue;
             }
             const auto x=body.points[j].x;
+            if (initial) {
+                index.push_back(grid.add_point(x,{},{}));
+                continue;
+            }
             const auto motion=rigid_point_motion(m,s,i,x);
             index.push_back(grid.add_point(x,motion.u,motion.v));
         }
@@ -310,12 +334,48 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
     if (m.plate_mesh.pid>0) {
         std::vector<int> index;
         for (const auto x : m.plate_mesh.points) {
+            if (initial) {
+                index.push_back(grid.add_point(x,{},{}));
+                continue;
+            }
             const auto motion=plate_point_motion(m,s,x);
             index.push_back(grid.add_point(x,motion.u,motion.v));
         }
         add_rigid_cells(m.plate_mesh,index,m.plate_mesh.pid);
     }
-    grid.write(path,&s);
+    if (initial) {
+        // Raw point groups need no fictitious stiffness or inertia. Preserve
+        // unattached Gmsh anchors as VTK vertices, even in a point-only mesh.
+        if (m.reference_steel) for (const auto& node:m.extra_nodes) {
+            grid.connectivity.push_back(grid.add_point(node.second,{},{}));
+            grid.finish_cell(1,0,vtu_detail::Discrete,{0,1,0,0,0});
+        }
+        // Index by domain order, since external EIDs can overlap between domains.
+        grid.cfl_dt.resize(grid.kind.size());
+        grid.jacobian.resize(grid.kind.size());
+        grid.aspect.resize(grid.kind.size());
+        std::size_t next=0;
+        for (std::size_t i=0;i<grid.kind.size();++i) {
+            if (grid.kind[i]==vtu_detail::Discrete || grid.kind[i]==vtu_detail::Rigid) continue;
+            const auto& e=initial->elements.at(next++);
+            if (grid.eid[i]!=e.eid || grid.part[i]!=e.part_id)
+                throw std::invalid_argument("Initial VTU quality order mismatch");
+            grid.cfl_dt[i]=e.dt_cfl_s;
+            grid.jacobian[i]=e.min_jacobian;
+            grid.aspect[i]=e.aspect_ratio;
+        }
+        if (next!=initial->elements.size()) throw std::invalid_argument("Initial VTU quality count mismatch");
+    }
+    grid.write(path,initial ? nullptr : &s);
+}
+
+template<class T>
+void write_vtu(const std::string& path,const StructuralModel<T>& m,const StructuralState<T>& s) {
+    write_structural_vtu(path,m,s,nullptr);
+}
+
+inline void write_initial_vtu(const std::string& path,const StructuralModel<double>& m,const MeshQuality& q) {
+    write_structural_vtu(path,m,StructuralState<double>{},&q);
 }
 
 // Keep a readable collection after every complete frame, including during

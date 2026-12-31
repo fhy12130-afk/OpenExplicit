@@ -114,3 +114,9 @@
 - [x] CLI 与[桌面工作站](desktop/README.md)识别 Apple GPU。指定 Metal 时检查精度与模型，`--backend auto` 可回退多线程 CPU。
 - [x] [M17 测试](tests/test_m17_metal_gpu.cpp)加入 CPU 对照、平移、检查点续算、模型适用范围检查和十万单元基准。无设备时明确标记跳过实机计算。
 - [ ] 在 Apple Silicon 实机上用 `OPENEXPLICIT_REQUIRE_METAL=1` 记录数值误差与耗时，按材料和装配方式报告 `ns/zone-cycle`。
+
+## M18 · 多格式输入与求解前网格体检（`v2.2.0`）
+
+- [x] 原生读取 [Abaqus 单步模型](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)与 [Gmsh ASCII 2.2 / 4.1](GMSH.md)，保留物理组与实例集合。Gmsh 使用 JSON 绑定分析条件。
+- [x] `--mesh-quality` 给出翻转、形状、CFL 分布、前十个瓶颈及两档增质量预算对应的 DT2MS 建议。[桌面端](desktop/README.md)在初始 VTU 上按 EID 标红。
+- [x] [回归测试](tests/test_m18_abaqus_gmsh_quality.cpp)核对静力挠度、前四阶频率、显式塑性响应、混合单元和增质量解析值。

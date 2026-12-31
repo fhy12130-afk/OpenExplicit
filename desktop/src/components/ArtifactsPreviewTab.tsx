@@ -48,9 +48,9 @@ export default function ArtifactsPreviewTab({job, settings, enqueue}: {
       <button disabled={!dir} onClick={() => open("folder")}><FolderOpen/>{t("打开目录", "Reveal folder")}</button>
       <button disabled={!targets.paraview} title={targets.paraview} onClick={() => open("paraview")}>ParaView</button>
       <button disabled={!targets.lsprepost} title={targets.lsprepost} onClick={() => open("lsprepost")}>LS-PrePost</button>
-      <button disabled={!next} onClick={() => api.chain(job.deck, next!).then(enqueue, e => setError(String(e)))}>
+      {job.format === "lsdyna" && <button disabled={!next} onClick={() => api.chain(job.deck, next!).then(enqueue, e => setError(String(e)))}>
         <ArrowRight/>{t("串联下一阶段", "Chain next stage")} · dynain
-      </button>
+      </button>}
       <button className="icon ml-auto" disabled={!dir || loading} title={t("刷新", "Refresh")} onClick={() => refresh(n => n + 1)}><RefreshCw/></button>
     </div>
     {error && <p className="error">{error}</p>}

@@ -1,7 +1,11 @@
 //! Reader for the raw little-endian UInt64-prefixed blocks in src/io/vtu_writer.hpp.
 //! Points already contain X0 + u, including the translated Y datum.
 use serde::Serialize;
-use std::{collections::HashMap, fs::File, io::Read};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+};
 
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_FACES: usize = 18000;
@@ -162,7 +166,7 @@ fn extend(range: &mut [f64; 2], value: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn parse(bytes: &[u8]) -> Result<Preview, String> {
+fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Preview, String> {
     let v = Vtu::open(bytes)?;
     let np = number(v.header, "NumberOfPoints")?;
     let nc = number(v.header, "NumberOfCells")?;
@@ -201,6 +205,8 @@ fn parse(bytes: &[u8]) -> Result<Preview, String> {
     volumes
         .try_reserve_exact(volume_faces)
         .map_err(|e| e.to_string())?;
+    let priority: HashSet<_> = priority_elements.iter().copied().collect();
+    let mut pinned = Vec::new();
     let mut surface = Vec::new();
     let mut start = 0;
     for (i, &kind) in kinds.iter().enumerate() {
@@ -214,6 +220,14 @@ fn parse(bytes: &[u8]) -> Result<Preview, String> {
         }
         extend(&mut ranges[0], vm.real(i))?;
         extend(&mut ranges[1], damage.real(i))?;
+        // Preserve every side of a requested cell even if it is wholly
+        // interior. Still use its keys for culling the neighboring faces.
+        if priority.contains(&ids.index(i)) {
+            pinned.extend((0..faces.len()).map(|j| (i as u32, j as u8, false)));
+            if pinned.len() > max_faces {
+                return Err("Too many priority element faces for the preview".into());
+            }
+        }
         if kind < 10 {
             surface.push((i as u32, 0u8, false));
         } else {
@@ -248,19 +262,22 @@ fn parse(bytes: &[u8]) -> Result<Preview, String> {
         }
     }
     drop(volumes);
+    if !pinned.is_empty() {
+        surface.retain(|&(i, _, _)| !priority.contains(&ids.index(i as usize)));
+    }
+    let remaining = surface.len().min(max_faces - pinned.len());
     let mut result = Preview {
         point_count: np,
         cell_count: nc,
-        face_count: surface.len(),
-        sampled_count: surface.len().min(MAX_FACES),
+        face_count: surface.len() + pinned.len(),
+        sampled_count: remaining + pinned.len(),
         points: vec![],
         faces: vec![],
         ranges,
     };
     let mut remap = HashMap::new();
-    let n = result.sampled_count;
-    for sample in 0..n {
-        let (cell, side, exposed) = surface[sample * surface.len() / n];
+    let samples = (0..remaining).map(|sample| surface[sample * surface.len() / remaining]);
+    for (cell, side, exposed) in samples.chain(pinned) {
         let c = cell as usize;
         let (size, faces) = topology(kinds[c])?;
         let base = offsets.index(c) as usize - size;
@@ -300,7 +317,10 @@ fn parse(bytes: &[u8]) -> Result<Preview, String> {
 }
 
 #[tauri::command]
-pub async fn read_vtu_preview(path: String) -> Result<Preview, String> {
+pub async fn read_vtu_preview(
+    path: String,
+    priority_elements: Option<Vec<u32>>,
+) -> Result<Preview, String> {
     // Switching frames rapidly must not load several large arrays at once.
     static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let _permit = PREVIEWS.acquire().await.map_err(|e| e.to_string())?;
@@ -314,7 +334,7 @@ pub async fn read_vtu_preview(path: String) -> Result<Preview, String> {
         file.take(len)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        parse(&bytes)
+        parse(&bytes, &priority_elements.unwrap_or_default(), MAX_FACES)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -327,7 +347,7 @@ mod tests {
     const IMPACT: &[u8] = include_bytes!("../tests/fixtures/m9_impact_120.vtu");
     #[test]
     fn mixed_impact_true_coordinates_and_full_ranges() {
-        let p = parse(IMPACT).unwrap();
+        let p = parse(IMPACT, &[], MAX_FACES).unwrap();
         assert_eq!((p.point_count, p.cell_count), (21, 8));
         assert_eq!(p.face_count, 3 * 6 + 4 + 3 + 1 - 2);
         assert_eq!(p.faces.iter().filter(|f| f.half_quad).count(), 34);
@@ -347,9 +367,28 @@ mod tests {
         let mask = v.array("alive", "UInt8", 8).unwrap();
         let offset = mask.data.as_ptr() as usize - data.as_ptr() as usize;
         data[offset + 7] = 0;
-        let p = parse(&data).unwrap();
+        let p = parse(&data, &[], MAX_FACES).unwrap();
         assert_eq!(p.faces.iter().filter(|f| f.exposed && f.alive).count(), 2);
         assert_eq!(p.faces.iter().filter(|f| !f.alive).count(), 10);
+    }
+    #[test]
+    fn priority_elements_survive_sampling_and_shared_faces() {
+        // EIDs 2 and 3 share one face, 60 is a line and 50 a shell.
+        // Exercise the same sampling path as the 18,000-face limit at a
+        // budget just large enough for those four elements.
+        let p = parse(IMPACT, &[2, 3, 60, 50, 3], 14).unwrap();
+        assert_eq!(p.sampled_count, 14);
+        assert!(p.face_count > p.sampled_count);
+        for (eid, primitives) in [(2, 12), (3, 12), (60, 1), (50, 2)] {
+            assert_eq!(
+                p.faces.iter().filter(|f| f.element == eid).count(),
+                primitives
+            );
+        }
+        let p = parse(IMPACT, &[2], 10).unwrap();
+        assert_eq!(p.sampled_count, 10);
+        assert_eq!(p.faces.iter().filter(|f| f.element == 2).count(), 12);
+        assert!(p.faces.iter().any(|f| f.element != 2));
     }
     #[test]
     fn fp32_sidecar_fields_use_double_precision_points() -> Result<(), String> {
@@ -387,7 +426,7 @@ mod tests {
         );
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         std::fs::remove_dir_all(&temp).map_err(|e| e.to_string())?;
-        let preview = parse(&bytes)?;
+        let preview = parse(&bytes, &[], MAX_FACES)?;
         assert_eq!(
             (preview.cell_count, preview.point_count, preview.face_count),
             (2, 12, 10)
@@ -400,7 +439,7 @@ mod tests {
     #[test]
     fn invalid_input_is_an_error() {
         for n in [0, 128, IMPACT.len() / 2, IMPACT.len() - 70] {
-            assert!(parse(&IMPACT[..n]).is_err());
+            assert!(parse(&IMPACT[..n], &[], MAX_FACES).is_err());
         }
     }
 }

@@ -1,13 +1,38 @@
 import {
   AlertTriangle, CheckCircle2, ChevronRight, CircleSlash, Cpu, Database, FileSearch,
-  Gauge, Layers3, Network, RefreshCw, Settings2, SlidersHorizontal,
+  FolderOpen, Gauge, Layers3, Network, RefreshCw, Settings2, SlidersHorizontal, X,
 } from "lucide-react";
 import { useState } from "react";
 import { metalGpus, validConfig } from "../queue";
-import { peekLines } from "../api/tauri";
+import { peekLines, pick } from "../api/tauri";
 import { memory, metalLabel, useText } from "../locale";
 import { basename, busy, formats, type Blocker, type Config, type HardwareInfo, type Job, type Settings, type Snippet } from "../types";
 import { Modal, PathField } from "./Shared";
+import MeshQualityPanel from "./MeshQualityPanel";
+
+function GmshConfig({file, select}: {file?: string; select: (file?: string) => void}) {
+  const t = useText();
+  const [error, warn] = useState("");
+  async function browse() {
+    try {
+      warn("");
+      const [path] = await pick("gmsh");
+      if (path) select(path);
+    } catch (e) { warn(String(e)); }
+  }
+  return <div className="field">
+    <span>{t("Gmsh 求解配置", "Gmsh solve configuration")} · JSON</span>
+    <div className="row">
+      <button className="flex-1" title={file} onClick={browse}><FolderOpen/>
+        <span className="truncate">{file ? basename(file) : t("选择配置文件", "Choose configuration")}</span>
+      </button>
+      {file && <button className="icon" title={t("清除配置", "Clear configuration")} onClick={() => select()}><X/></button>}
+    </div>
+    {!file && <p className="warning small">{t("可直接体检原始网格。求解前请指定材料、边界和分析配置。",
+      "Raw mesh inspection is available. To solve, supply materials, boundaries and analysis settings.")}</p>}
+    {error && <p className="error">{error}</p>}
+  </div>;
+}
 
 function Usage({label, estimate, free, total, recommended}: {
   label: string; estimate: number; free?: number; total?: number; recommended?: number;
@@ -66,9 +91,9 @@ function Choice<T extends string>({label, options, value, change, lockReason}: {
   </div>;
 }
 
-export default function PreflightConfigTab({job, hardware, settings, update, check, refresh, configure}: {
+export default function PreflightConfigTab({job, hardware, settings, update, check, refresh, configure, inspectQuality}: {
   job: Job; hardware?: HardwareInfo; settings: Settings; update: (cfg: Config) => void;
-  check: () => void; refresh: () => void; configure: () => void;
+  check: () => void; refresh: () => void; configure: () => void; inspectQuality: () => void;
 }) {
   const t = useText();
   const [source, setSource] = useState<{blocker: Blocker; snippet?: Snippet; error?: string}>();
@@ -104,6 +129,8 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
           {([["solids", t("实体", "Solid")], ["shells", t("壳", "Shell")], ["beams", t("梁", "Beam")], ["discretes", t("离散", "Discrete")], ["masses", t("质量", "Mass")]] as const)
             .map(([key, title]) => <span key={key}>{title} <b>{r.counts[key].toLocaleString("en")}</b></span>)}
         </div>
+        <MeshQualityPanel quality={job.quality} disabled={busy(job) || !!blockers.length}
+          inspect={inspectQuality} lang={settings.lang}/>
         <div className="card">
           <div className={"row blocker-title " + (blockers.length ? "error" : "")}>
             <AlertTriangle/>{t("阻止运行", "UnsupportedBlocker")}<span className="count ml-auto">{blockers.length}</span>
@@ -132,6 +159,7 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
     <section className="scroll stack pane config">
       <div className="row"><SlidersHorizontal/><h2>{t("求解配置", "Solver configuration")}</h2></div>
       <fieldset disabled={busy(job)} className="stack">
+        {job.format === "gmsh" && <GmshConfig file={c.gmshConfig} select={gmshConfig => set({gmshConfig})}/>}
         <div className="field">
           <span>{t("计算设备", "Compute device")}</span>
           <div className="segments devices">
@@ -139,7 +167,7 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
             {(!metal || hardware?.cuda_available || c.backend === "gpu") &&
               <button disabled={!hardware?.cuda_available} title={cuda?.name ?? t("CUDA 不可用", "CUDA unavailable")}
                 onClick={() => set({backend: "gpu"})} aria-pressed={c.backend === "gpu"}><Layers3/>NVIDIA GPU</button>}
-            <button onClick={() => set({backend: "ssh"})} aria-pressed={remote}><Network/>SSH</button>
+            {job.format === "lsdyna" && <button onClick={() => set({backend: "ssh"})} aria-pressed={remote}><Network/>SSH</button>}
             {(metal || useMetal) && <button className="metal" disabled={!metal} aria-pressed={useMetal}
               title={t("仅适用于显式 Hex8 实体。含壳、梁或接触的模型请选 CPU。", "Explicit Hex8 solids only. Choose CPU for shells, beams or contact.")}
               onClick={() => set({backend: "metal", precision: "fp32"})}>
@@ -192,7 +220,7 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
               </label>
             </div>
             <PathField label={t("从检查点恢复", "Resume checkpoint")} value={c.checkpoint ?? ""} change={v => set({checkpoint: v || undefined})}/>
-            <PathField label={t("串联前一阶段 dynain", "Chain previous dynain")} value={c.dynain ?? ""} change={v => set({dynain: v || undefined})}/>
+            {job.format === "lsdyna" && <PathField label={t("串联前一阶段 dynain", "Chain previous dynain")} value={c.dynain ?? ""} change={v => set({dynain: v || undefined})}/>}
           </div>
         </details>
         {useMetal && c.postModal !== undefined

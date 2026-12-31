@@ -2,7 +2,9 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit Hex8 subset](#m17-apple-silicon-metal). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
-## v2.1.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
+
+## v2.2.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -1276,3 +1278,63 @@ When no device is visible, the test prints `METAL_DEVICE_UNAVAILABLE_SKIP`. The 
 | J2 Plasticity · Atomic | `1.841 s` / `36.82 ns` | `0.366 s` / `7.32 ns` | `5.03×` |
 
 All live accuracy checks pass on Apple M5: M1 Elastic Gather (`+3 m` and `+100 m` exact checkpoint byte identity), M2 mixed-hardening J2 (`< 1e-4` full stress/epsp/backstress L2 error; bit-identical Metal→Metal restart; seamless Metal↔CPU FP32 exchange), M3a K&C concrete softening (`< 1e-3`), and mixed `ELFORM=1/2` + `NUMFIP` partial deletion structural decks.
+
+## M18 Mesh import and CFL diagnostics
+
+[Format dispatch](src/io/deck_reader.hpp) recognizes `.inp` and `.msh` case-insensitively and retains the keyword reader for other extensions, including `.k`, `.key` and `.dyn`. `check_k_deck` and `load_k_deck` remain available. Use consistent SI units. No unit conversion is inferred.
+
+```sh
+./build/openexplicit --check-deck examples/m18_abaqus_cantilever.inp --json
+./build/openexplicit --deck examples/m18_abaqus_cantilever.inp --vtu static.vtu
+./build/openexplicit --mesh-quality examples/m18_gmsh_beam_v4.msh --json --export-initial-vtu initial.vtu
+./build/openexplicit --deck examples/m18_gmsh_beam_v4.msh --gmsh-config examples/m18_gmsh_beam_config.json --json beam.json
+```
+
+Preflight adds `deck_format` (`lsdyna`, `abaqus`, `gmsh`) alongside the existing counts, memory estimates and keyword groups. Both inspection commands print JSON with bare `--json`, or write `--json FILE` and print a summary. Exit 2 indicates an unsupported blocker with file, line, keyword and reason. Exit 1 indicates syntax, I/O or option failure. Completed quality inspection returns 0 even for inverted cells. Check `inverted_count` before relying on a time step. Solving still rejects unsupported inputs. The LS-DYNA continuation package requires a keyword source. For other inputs, runtime `sw3` exports a standalone dynain snapshot.
+
+### Abaqus input subset
+
+The [preprocessor](src/io/abaqus_preprocessor.hpp) handles BOM, CRLF, `**` lines, case-insensitive keywords, comma-separated options and continued headers or incomplete data rows. `*INCLUDE, INPUT=...` resolves relative to the active file and rejects cycles. `*PARAMETER` accepts numeric scalar definitions for `<name>` substitutions in data and options.
+
+The [reader](src/io/abaqus_reader.hpp) supports `*HEADING`, flat meshes and `*PART` / `*ASSEMBLY` / `*INSTANCE` with matching end cards. Instance translation precedes axis rotation in degrees. Instance-local node and element IDs receive separate offsets. Set names are uppercase internally. `*NODE` accepts two or three coordinates, `NSET` and Cartesian coordinates. `*ELEMENT` accepts `ELSET`. `*NSET` and `*ELSET` support lists, `GENERATE`, `INSTANCE` and qualified references such as `Inst-1.Tip`.
+
+| Abaqus type | Structural mapping | Section |
+| --- | --- | --- |
+| C3D8R, C3D8, C3D8I | One-point Hex8 for R, eight-point Hex8 for the others. Incompatible modes are omitted. | `*SOLID SECTION` |
+| C3D4, C3D6 | Nodal-pressure Tet4 (13), two-point Wedge6 (15) | `*SOLID SECTION` |
+| S4 / S4R, S3 / S3R | Quad4 (2), Tri3 (4) | `*SHELL SECTION` with thickness and optional 2–9 points |
+| B31 | Beam (1) | `*BEAM SECTION` with RECT, CIRC, BOX or I dimensions and optional local Y guide |
+| T3D2 | Truss (3) | `*SOLID SECTION` with area (default 1) |
+| MASS | Isotropic nodal mass | `*MASS, ELSET=...` with one positive mass |
+
+RECT takes width and height, CIRC takes radius, BOX takes width, height and left, bottom, right, top thicknesses. I takes origin height, depth, bottom and top widths, bottom and top thicknesses and web thickness. Section assignments must cover every element once. Structural materials use `*MATERIAL, NAME=...`, constant `*DENSITY` and isotropic `*ELASTIC` (E, ν). Optional `*PLASTIC` rows give yield stress and increasing plastic strain starting at zero, mapped to isotropic J2 hardening as in MAT_024.
+
+- `*BOUNDARY` accepts a node or set, DOFs 1–6, ENCASTRE, PINNED, XSYMM, YSYMM and ZSYMM. Nonzero displacement or velocity and `*CLOAD` use an optional `*AMPLITUDE`. TABULAR is linear between samples. SMOOTH STEP uses 128 linear segments per quintic span. `*INITIAL CONDITIONS, TYPE=VELOCITY` sets nodal rates.
+- `*DLOAD` accepts one GRAV vector (all elements or a selected region) and pressure with optional amplitude. Solid P defaults to P1. Use P1–P6 on hexes, P1–P4 on tets and P1–P5 on wedges. Positive solid pressure acts inward. Shell P and P1 follow the element normal, P2 reverses it.
+- One `*STEP` / `*END STEP` procedure is supported. `*STATIC` and implicit `*DYNAMIC` take initial increment, period, minimum and maximum increment. Implicit dynamics uses Newmark or HHT with ALPHA. `*DYNAMIC, EXPLICIT` takes `[fixed dt], period`. `*FREQUENCY` and `*BUCKLE` take a mode count. Solver-specific eigensolver selection and normalization use OpenExplicit defaults.
+- `CompatIgnored` covers `*OUTPUT`, `*NODE OUTPUT`, `*ELEMENT OUTPUT`, `*HISTORY OUTPUT`, `*PREPRINT`, `*NODE PRINT`, `*EL PRINT`, `*FILE OUTPUT`, `*ENERGY OUTPUT`, restart output and empty `*SYSTEM`. Transformed systems, `*RESTART, READ`, unknown physics such as `*CONTACT PAIR`, `*HYPERELASTIC`, `*USER MATERIAL` and `*COHESIVE SECTION`, or unsupported types such as C3D20R and CPE4 block import.
+
+### Gmsh and physical groups
+
+The [Gmsh reader](src/io/gmsh_reader.hpp) accepts ASCII 2.2 and 4.1 with physical names and 4.1 entities. Types 1, 2, 3, 4, 5, 6 and 15 map to beam/truss, Tri3, Quad4, nodal-pressure Tet4, one-point Hex8, Wedge6 and node anchors respectively. Binary files and other versions are rejected. The [configuration guide](GMSH.md) gives the exact group, section, elastic/J2 material, fixed/prescribed motion, nodal load and explicit/static/modal settings. Pass `--gmsh-config FILE.json` or use bare `--gmsh-config` to select the neighboring `<stem>.oe.json`. Without that flag, only inspection is available. Raw estimates use reference steel (210 GPa, ν = 0.3, 7850 kg/m³), 1 mm shells and 10 mm diameter beams. `wave_speed_source` distinguishes `reference_steel` from `deck_materials`.
+
+### Quality, wave speeds and DT2MS
+
+[inspect_mesh_quality](src/common/mesh_quality.hpp) works on reference coordinates in double precision without initializing a solve. `--export-initial-vtu` uses the [raw little-endian UInt64 writer](src/io/vtu_writer.hpp), zero displacement, velocity and stress fields, alive cells and additional `cfl_dt_s`, `min_jacobian`, `aspect_ratio` arrays in VTU cell order. Rigid, point and discrete cells have zero diagnostic fields and do not enter the ranking.
+
+| Kind | Minimum scaled Jacobian | Characteristic length |
+| --- | --- | --- |
+| Hex8 | Minimum of eight oriented corner triple products divided by incident edge lengths' product | V / largest projected face area |
+| Tet4 | √2 × 6V / largest corner edge product | Shortest altitude |
+| Wedge6 | Minimum of six normalized corner triple products | 3V / sum of face areas |
+| Quad4 | Minimum projected corner sine using the mid-surface normal | Area / longest edge |
+| Tri3 | 4√3 × oriented area / sum of squared edge lengths | Area / longest edge |
+| Beam, truss, cable | +1 for positive length, −1 otherwise | Chord length |
+
+Shell orientation is local, so reversing a standalone shell flips its normal without implying inversion. Jacobians are clamped to [−1, 1]. Nonpositive Jacobians and collapsed geometry count as inverted. Up to 20 such cells are listed. Poor Jacobians are below 0.2. Aspect ratio is longest / shortest edge (capped at 10³⁰), with values above 10 flagged.
+
+The wave estimate is `dt = length / c`. Solids use the material dilatational speed √((λ + 2μ)/ρ), shells use √(E/(ρ(1−ν²))) and lines use √(E/ρ), with the peak curve slope for tabulated cables. Positive steps determine linearly interpolated quantiles and the ten shortest steps. Slowdown is median / local step. The explicit kernel uses V / largest area for Wedge6 and additional stability bounds for shells and beams. Safety factors, contact, evolving materials and integration costs can change the achieved time step and wall time.
+
+For 1% and 5% budgets, bisection finds the largest feasible target from the minimum through the median step. Each positive-step cell contributes `m_e × max(0, (target / dt_e)² − 1)` to added mass. The denominator is their total physical mass, using density and volume, shell thickness × area or line section × length, with stored cable volume and restart inertia where applicable. The report gives `recommended_dt2ms_s = −target`, predicted speedup `target / min_dt_s`, number of scaled cells and actual added percentage. No input is modified. With no positive steps the summary uses zero and the ranking and recommendations are empty.
+
+[Regression tests](tests/test_m18_abaqus_gmsh_quality.cpp) compare the Abaqus example with the M12 eight-point cantilever and the Gmsh example with its one-point equivalent. The different formulations give about −2.755 mm and −3.643 mm respectively at node 95. The tests also compare four modal frequencies and a separate explicit plastic cube, check mixed assemblies, ASCII versions, blockers, a 10× bottleneck and inverted solids.

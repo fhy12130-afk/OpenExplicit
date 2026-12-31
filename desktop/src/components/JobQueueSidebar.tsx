@@ -2,6 +2,7 @@ import { CirclePause, ListOrdered, Play, UploadCloud, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { basename, busy, percent, type Job } from "../types";
 import { duration, useText } from "../locale";
+import { formatLabel } from "../queue";
 import { StatusBadge } from "./Shared";
 
 export function Progress({job}: {job: Job}) {
@@ -35,7 +36,8 @@ export default function JobQueueSidebar({jobs, selected, choose, remove, playing
       {jobs.map((job, i) => <div className={"job " + (selected === job.id ? "selected" : "")} key={job.id}>
         <button className="job-select" aria-current={selected === job.id} title={job.deck} onClick={() => choose(job.id)}>
           <span className="row"><span className="mono muted">{String(i + 1).padStart(2, "0")}</span>
-            <strong className="truncate">{basename(job.deck)}</strong></span>
+            <strong className="truncate">{basename(job.deck)}</strong>
+            <span className="format-badge ml-auto">{formatLabel[job.format]}</span></span>
           <span className="row between"><StatusBadge job={job}/>
             <span className="muted mono uppercase">{job.config.backend} · {job.config.precision}</span>
           </span>
@@ -44,7 +46,8 @@ export default function JobQueueSidebar({jobs, selected, choose, remove, playing
         {!busy(job) && <button className="icon remove" title={t("移除作业", "Remove job")} onClick={() => remove(job.id)}><X/></button>}
       </div>)}
       <button className="drop-card" onClick={add}>
-        <UploadCloud/>{t("拖入 .k 文件或文件夹", "Drop .k files or folders")}
+        <UploadCloud/>{t("拖入模型文件或文件夹", "Drop decks or folders")}
+        <span className="mono">.k .key .dyn .inp .msh</span>
       </button>
     </div>
     <div className="queue-footer">

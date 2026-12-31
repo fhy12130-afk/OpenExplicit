@@ -14,6 +14,9 @@ use tokio::sync::Semaphore;
 
 type Response<T> = Result<T, String>;
 
+// Serialize both preflight commands to bound memory during directory imports.
+static PREFLIGHT: Semaphore = Semaphore::const_new(1);
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Response<T> {
@@ -42,12 +45,21 @@ async fn detect_hardware(app: AppHandle, solver: String) -> Response<Value> {
 }
 
 #[tauri::command]
-async fn check_deck(app: AppHandle, solver: String, path: String) -> Response<Value> {
-    // A batch import must not spawn one memory-intensive parser per deck.
-    static PREFLIGHT: Semaphore = Semaphore::const_new(1);
+async fn check_deck(
+    app: AppHandle,
+    solver: String,
+    path: String,
+    gmsh_config: Option<String>,
+) -> Response<Value> {
     let _permit = PREFLIGHT.acquire().await.map_err(|e| e.to_string())?;
-    blocking(move || solver::query(&locate(&app, &solver), &["--check-deck", &path, "--json"]))
-        .await
+    blocking(move || {
+        let mut args = vec!["--check-deck", &path, "--json"];
+        if let Some(config) = gmsh_config.as_deref() {
+            args.extend(["--gmsh-config", config]);
+        }
+        solver::query(&locate(&app, &solver), &args)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -98,10 +110,7 @@ async fn collect_decks(paths: Vec<PathBuf>) -> Response<Vec<PathBuf>> {
     blocking(move || {
         let mut decks = Vec::new();
         files(paths, |path| {
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("k"))
-            {
+            if solver::deck_format(&path).is_some() {
                 decks.push(std::path::absolute(path)?);
             }
             Ok(())
@@ -286,6 +295,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .manage(Slot::default())
+        .manage(solver::TemporaryPreviews::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<Slot>().busy() {
@@ -297,6 +307,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             detect_hardware,
             check_deck,
+            solver::inspect_mesh_quality,
             peek_lines,
             collect_decks,
             start_job,

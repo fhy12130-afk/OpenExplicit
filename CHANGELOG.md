@@ -2,6 +2,15 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.2.0] - 2027-01-01
+
+### Added
+
+- [M18](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics) imports single-step Abaqus input and Gmsh ASCII 2.2/4.1 with native C++17 readers. Preflight adds `deck_format` to the existing JSON. Solving a Gmsh mesh requires explicit [JSON bindings](GMSH.md).
+- `--mesh-quality` reports geometry warnings, CFL quantiles, ten limiting elements and negative DT2MS estimates for 1% and 5% added mass. `--export-initial-vtu` writes the 1× mesh and three diagnostic arrays.
+- [Desktop](desktop/README.md) accepts all three formats and reserves preview faces for the selected bottlenecks, including interior elements.
+- [M18 tests](tests/test_m18_abaqus_gmsh_quality.cpp) compare static, modal and elastoplastic results against equivalent LS-DYNA inputs and check analytical mass scaling, inverted cells and raw VTU data.
+
 ## [2.1.0] - 2027-01-01
 
 ### Added

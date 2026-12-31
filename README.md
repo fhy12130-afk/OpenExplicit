@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.1.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.2.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -20,9 +20,22 @@
 
 ## 从输入卡到计算结果
 
-OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DYNA `.k` 的[受支持子集](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
+OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它支持 [LS-DYNA、Abaqus 与 Gmsh 输入](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+
+## M18 · Abaqus、Gmsh 与求解前网格体检
+
+CLI 和 [Desktop](desktop/README.md) 按扩展名识别 `.k`、`.key`、`.dyn`、`.inp` 和 `.msh`，不区分大小写。Abaqus 支持单分析步、装配实例、弹性与分段塑性等[输入子集](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。不支持的物理卡会在预检中列出文件和行号。Gmsh ASCII 2.2 / 4.1 可直接体检，裸网格使用参考钢材，求解需指定[材料与边界配置](GMSH.md)。
+
+```sh
+./build/openexplicit --check-deck examples/m18_abaqus_cantilever.inp --json
+./build/openexplicit --deck examples/m18_abaqus_cantilever.inp --vtu static.vtu
+./build/openexplicit --mesh-quality examples/m18_gmsh_beam_v4.msh --json --export-initial-vtu initial.vtu
+./build/openexplicit --deck examples/m18_gmsh_beam_v4.msh --gmsh-config examples/m18_gmsh_beam_config.json --json beam.json
+```
+
+体检按正的 CFL 时间步排序，列出最慢的 10 个单元。桌面端点击表格行可在原尺度初始网格上标红对应单元。发现翻转或退化单元时请先修复网格。1% 和 5% 增质量预算下的负值 `DT2MS` 仅供评估，程序不会改写输入卡。
 
 ## M17 · Apple Silicon 原生 Metal 加速
 
@@ -42,7 +55,7 @@ cmake --build build_metal --target openexplicit --parallel 4
 
 从[发布页](https://github.com/fhy12130-afk/OpenExplicit/releases)选择 Windows x64（MSI 或便携 ZIP）、Linux x64（AppImage、DEB 或 CLI 压缩包）或 macOS arm64（DMG 或 CLI 压缩包）。用 `SHA256SUMS.txt` 核对下载文件。命令行求解器可以独立运行。
 
-[桌面工作站](desktop/README.md)支持中英文切换。拖入 `.k` 或文件夹，点击红色阻塞项定位原始卡片，确认内存和显存余量后顺序运行。可查看能量和时间步曲线、发送控制命令、旋转原尺度 VTU 网格、用 `dynain` 串联阶段或提交独立输入卡到 SSH 主机。导入专有 `d3dump` / `d3full` 需要用户提供匹配版本的 LS-DYNA 执行单循环重启。
+[桌面工作站](desktop/README.md)支持中英文切换。拖入输入文件或文件夹，点击红色阻塞项定位原始卡片，确认内存和显存余量后顺序运行。可查看能量和时间步曲线、发送控制命令、旋转原尺度 VTU 网格、用 `dynain` 串联阶段或提交独立输入卡到 SSH 主机。导入专有 `d3dump` / `d3full` 需要用户提供匹配版本的 LS-DYNA 执行单循环重启。
 
 ```sh
 cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
@@ -54,12 +67,12 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.1.0）
+## 核心架构与已落地特性（v2.2.0）
 
 ```mermaid
 flowchart TD
     Gen["12 份验证输入卡<br/>tools/gen_v1_validation_matrix.py"] --> IO
-    Deck[".k + dynain"] --> IO["预检与解析<br/>src/io"]
+    Deck[".k + dynain / .inp / .msh"] --> IO["预检与解析<br/>src/io"]
     IO --> Core["实体、壳、梁索、离散与刚体<br/>材料、CBIS、接触、载荷<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
@@ -356,8 +369,10 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 | `--threads auto` 或 `--threads N` | `1` | 设置 CPU 线程数，`0` 或 `auto` 使用硬件并发线程数 |
 | `--detect-hardware [--json]` | 空 | 查看逻辑处理器、内存、驱动、插件状态和 GPU 列表 |
 | `--peek-lines FILE:LINE[:RADIUS]` | 半径 3 | 以 JSON 输出从 1 起计的源文件行号与上下文 |
-| `--check-deck PATH.k` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2。`--json` 输出到标准输出，`--json PATH` 写入文件 |
-| `--deck PATH.k` | 空 | 单遍流式读取外部 LS-DYNA `.k` 非结构网格（支持内联或通过 `*INCLUDE` 读取 `*INITIAL_STRESS_{SOLID,BEAM,SHELL}` 初态） |
+| `--check-deck FILE` | 空 | 检查包含文件、参数、关键词和单元公式，遇到不支持的物理卡返回 2。`--json` 输出到标准输出，`--json PATH` 写入文件 |
+| `--deck FILE` | 空 | 读取并求解 LS-DYNA、Abaqus 或带配置的 Gmsh 模型 |
+| `--mesh-quality FILE` | 空 | 求解前检查网格，可加 `--json [PATH]` 和 `--export-initial-vtu OUT.vtu` |
+| `--gmsh-config [FILE.json]` | 空 | 单独给出该选项时读取同目录的 `<stem>.oe.json`，省略选项时不查找配置 |
 | `--rc-column PRESET` | 空 | 内置参数化 RC 柱推覆工况：`intact`（完好）、`pre_damaged`（偏心预损）或 `crater`（侧向爆坑） |
 | `--d3plot PATH` | 空 | 原始网格与真实变形分卷，和 PVD 共用动画间隔 |
 | `--d3plot-prec sp\|dp`、`--d3plot-max-mb N` | `sp`、1024 | 四或八字节字长，按 MiB 分卷，单帧不拆分 |
@@ -460,6 +475,7 @@ OpenExplicit/
 - [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
 - [x] **M15 / v1.9.0** 支持实体热力双向耦合、饱和土有效应力、孔压消散与场变量续算。
 - [x] **M16 / v2.0.0** 增加可选 CUDA 插件、桌面工作站、硬件探测、内存估算和三平台发布流程。
+- [x] **M18 / v2.2.0** 增加 [Abaqus、Gmsh 读卡和 CFL 体检](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。
 - [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 
 ---

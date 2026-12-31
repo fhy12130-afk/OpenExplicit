@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.1.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,7 +88,8 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m7_shells_cables_discrete test_m8_contact_3d
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
-              test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin)
+              test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
+              test_m18_abaqus_gmsh_quality)
 if(APPLE AND OPENEXPLICIT_ENABLE_METAL)
     enable_language(OBJCXX)
     add_library(fhy_metal STATIC src/gpu/metal_backend.mm)
@@ -117,6 +118,9 @@ if(TARGET fhy_metal)
     set_tests_properties(test_m17_metal_gpu PROPERTIES TIMEOUT 1500)
 endif()
 
+add_dependencies(test_m18_abaqus_gmsh_quality openexplicit)
+target_compile_definitions(test_m18_abaqus_gmsh_quality PRIVATE
+    M18_CLI="$<TARGET_FILE:openexplicit>" M18_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 add_dependencies(test_m16_hardware_plugin openexplicit)
 target_compile_definitions(test_m16_hardware_plugin PRIVATE
     M16_CLI="$<TARGET_FILE:openexplicit>" M16_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")

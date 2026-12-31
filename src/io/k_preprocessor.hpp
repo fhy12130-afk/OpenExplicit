@@ -37,6 +37,7 @@ struct DeckCheckReport {
     std::map<std::string,std::size_t> supported, compat_ignored;
     std::vector<DeckKeyword> keywords, unsupported_blockers;
     std::vector<std::string> files;
+    std::string deck_format = "lsdyna";
 };
 
 namespace k_detail {

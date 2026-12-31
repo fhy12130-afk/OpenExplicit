@@ -43,7 +43,9 @@ function bounds(points: Vec[]) {
   return {center, diameter};
 }
 
-export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
+export default function VtuCanvas3D({path, lang, highlightElements, focusElement}: {
+  path: string; lang: Lang; highlightElements?: number[]; focusElement?: number;
+}) {
   const t = (zh: string, en: string) => lang === "zh" ? zh : en;
   const [frame, setFrame] = useState<Preview>();
   const [error, setError] = useState("");
@@ -55,16 +57,23 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
   const drag = useRef<{x: number; y: number; moved: boolean} | null>(null);
   const layers = useRef<{face: Face; path: Path2D}[]>([]);
   const bbox = useMemo(() => frame && frame.points.length ? bounds(frame.points) : null, [frame]);
+  const highlighted = useMemo(() => {
+    const elements = new Set(highlightElements);
+    if (focusElement !== undefined) elements.add(focusElement);
+    return elements;
+  }, [highlightElements, focusElement]);
+  const inspecting = highlighted.size > 0;
 
   useEffect(() => {
     let active = true;
-    invoke<Preview>("read_vtu_preview", {path}).then(p => {
+    setFrame(undefined); setPick(undefined); setError(""); setView(home);
+    invoke<Preview>("read_vtu_preview", {path, priorityElements: [...highlighted]}).then(p => {
       if (!active) return;
       if (p.points.length) setFrame(p);
       else setError("No exterior faces · 无外表面");
     }, e => { if (active) setError(String(e)); });
     return () => { active = false; };
-  }, [path]);
+  }, [path, highlighted]);
 
   useEffect(() => {
     const node = canvas.current;
@@ -86,10 +95,15 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
         const [u,v,depth] = rotate(x-cx,y-cy,z-cz);
         return {x:w/2+u*s, y:h/2+v*s, depth};
       });
+      // Paint priority geometry last so a buried or very thin bottleneck is
+      // visible even behind the opaque exterior. Coordinates stay unchanged.
+      const focusNodes = new Set<number>();
       const faces = frame.faces.filter(f => live ? f.alive : !f.exposed)
-        .map(face => ({face, z: face.nodes.reduce((k,i) => k+ps[i].depth,0)/face.nodes.length}))
-        .sort((a,b) => a.z - b.z);
-      layers.current = faces.map(({face}) => {
+        .map(face => ({face, red: highlighted.has(face.element),
+          z: face.nodes.reduce((k,i) => k+ps[i].depth,0)/face.nodes.length}))
+        .sort((a,b) => Number(a.red) - Number(b.red) || a.z - b.z);
+      layers.current = faces.map(({face, red}) => {
+        if (face.element === focusElement) face.nodes.forEach(i => focusNodes.add(i));
         const poly = new Path2D();
         const first = ps[face.nodes[0]];
         if (face.nodes.length === 1) poly.arc(first.x, first.y, 3, 0, Math.PI*2);
@@ -101,10 +115,11 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
           }
           if (face.nodes.length > 2 && !face.half_quad) poly.closePath();
         }
-        const shade = face.alive ? color(face.values[field],frame.ranges[field]) : "#89919e";
+        const shade = red ? "#ef4444" : inspecting ? "#7494b3"
+          : face.alive ? color(face.values[field],frame.ranges[field]) : "#89919e";
         g.fillStyle = shade;
-        g.strokeStyle = face.element === pick?.element ? "#fffbce" : face.nodes.length <= 2 ? shade : "#0d233d99";
-        g.lineWidth = face.element === pick?.element ? 2.8 : face.nodes.length <= 2 ? 2 : 0.75;
+        g.strokeStyle = red ? "#ef4444" : face.element === pick?.element ? "#fffbce" : face.nodes.length <= 2 ? shade : "#0d233d99";
+        g.lineWidth = red ? 2.6 : face.element === pick?.element ? 2.8 : face.nodes.length <= 2 ? 2 : 0.75;
         if (face.nodes.length !== 2) g.fill(poly);
         g.stroke(poly);
         return {face, path:poly};
@@ -112,6 +127,20 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
       g.lineWidth = 1.6;
       g.font = "11px monospace";
       g.textAlign = "center";
+      if (focusNodes.size) {
+        let x = 0, y = 0;
+        for (const i of focusNodes) { x += ps[i].x / focusNodes.size; y += ps[i].y / focusNodes.size; }
+        g.strokeStyle = "#ef4444";
+        g.beginPath(); g.arc(x, y, 12, 0, Math.PI * 2); g.stroke();
+        const label = "EID " + focusElement;
+        const width = g.measureText(label).width + 16;
+        const cx = Math.max(width / 2, Math.min(w - width / 2, x));
+        const cy = y > 42 ? y - 30 : y + 30;
+        g.fillStyle = "#991b1b";
+        g.fillRect(cx - width / 2, cy - 10, width, 20);
+        g.fillStyle = "#fff";
+        g.fillText(label, cx, cy + 4);
+      }
       ["X","Y","Z"].forEach((label,i) => {
         const [x,y] = rotate(+(i===0),+(i===1),+(i===2));
         g.strokeStyle = g.fillStyle = ["#e46b59","#2caa83","#6298f4"][i];
@@ -123,23 +152,25 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
     resize.observe(node);
     const req = requestAnimationFrame(paint);
     return () => { resize.disconnect(); cancelAnimationFrame(req); };
-  }, [frame, field, live, bbox, view, pick]);
+  }, [frame, field, live, bbox, view, pick, highlighted, focusElement, inspecting]);
 
   if (!frame) return <div className="preview-empty muted">{error || t("正在提取外表面…","Extracting surface…")}</div>;
   const [lo, hi] = frame.ranges[field];
   return <section className="vtu-view card">
     <div className="row flex-wrap">
       <b>1×</b>
-      <select value={field} onChange={e => setField(+e.target.value)} aria-label={t("着色", "Color by")}>
+      {inspecting ? <span className="row"><i className="cfl-swatch"/>{t("CFL 瓶颈单元", "CFL bottlenecks")} · {highlighted.size}</span> :
+      <><select value={field} onChange={e => setField(+e.target.value)} aria-label={t("着色", "Color by")}>
         <option value={0}>von Mises · Pa</option>
         <option value={1}>{t("损伤 / 等效塑性应变","Damage / EPSP")}</option>
         <option value={2}>{t("位移幅值","Displacement")} · m</option>
       </select>
       <label className="row"><input type="checkbox" checked={live} onChange={e => {setLive(e.target.checked); setPick(undefined);}}/>
-        {t("仅存活单元", "Alive only")}</label>
+        {t("仅存活单元", "Alive only")}</label></>}
       <button className="icon ml-auto" onClick={() => setView(home)} title={t("重置视角","Reset view")}><RotateCcw/></button>
     </div>
-    <canvas ref={canvas} aria-label={t("原尺度变形网格","True-scale deformed mesh")}
+    <canvas ref={canvas} aria-label={inspecting ? t("初始网格与 CFL 瓶颈", "Initial mesh and CFL bottlenecks")
+      : t("原尺度变形网格","True-scale deformed mesh")}
       onPointerDown={e => {
         drag.current = {x:e.clientX, y:e.clientY, moved:false};
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -161,10 +192,11 @@ export default function VtuCanvas3D({path, lang}: {path: string; lang: Lang}) {
         }
         drag.current = null;
       }} onWheel={e => setView(v => ({...v, zoom:Math.max(.1, Math.min(30, v.zoom*Math.exp(-e.deltaY*0.0015)))}))}/>
-    <div className="vtu-legend mono"><span>{scalar(lo)}</span><i style={lo === hi ? {background: color(lo,[lo, hi])} : undefined}/><span>{scalar(hi)}</span></div>
+    {inspecting ? <small className="muted">{t("初始构形 · 红色单元透过外表面显示", "Initial mesh · Red cells are visible through the exterior")}</small>
+      : <div className="vtu-legend mono"><span>{scalar(lo)}</span><i style={lo === hi ? {background: color(lo,[lo, hi])} : undefined}/><span>{scalar(hi)}</span></div>}
     <small className="muted">{frame.point_count.toLocaleString()} {t("节点","points")} · {frame.cell_count.toLocaleString()} {t("单元","cells")}
       {frame.face_count > frame.sampled_count && " · " + t("采样面","Sampled faces") + " " + frame.sampled_count + "/" + frame.face_count}</small>
-    <small className="mono">{pick ? 'EID ' + pick.element + ' · ' + scalar(pick.values[field]) + (pick.alive ? "" : t(" · 已侵蚀"," · Eroded"))
+    <small className="mono">{pick ? 'EID ' + pick.element + (inspecting ? '' : ' · ' + scalar(pick.values[field])) + (pick.alive ? "" : t(" · 已侵蚀"," · Eroded"))
       : t("拖动旋转 · 滚轮缩放 · 点击查看单元","Drag to orbit · Scroll to zoom · Click to inspect")}</small>
   </section>;
 }

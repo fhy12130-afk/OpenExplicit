@@ -14,6 +14,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tauri::Manager;
 
 #[derive(Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +33,24 @@ pub struct RunRequest {
     post_modal: Option<u32>,
     checkpoint: Option<String>,
     dynain: Option<String>,
+    gmsh_config: Option<String>,
     ssh_host: Option<String>,
+}
+
+#[derive(PartialEq, Debug)]
+pub enum DeckFormat {
+    LsDyna,
+    Abaqus,
+    Gmsh,
+}
+
+pub fn deck_format(path: &Path) -> Option<DeckFormat> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "k" | "key" | "dyn" => Some(DeckFormat::LsDyna),
+        "inp" => Some(DeckFormat::Abaqus),
+        "msh" => Some(DeckFormat::Gmsh),
+        _ => None,
+    }
 }
 
 #[derive(Serialize, Debug)]
@@ -98,6 +116,151 @@ fn parse_report(exe: &Path, stdout: &[u8]) -> io::Result<Value> {
         .map_err(|e| io::Error::other(format!("{}: invalid CLI JSON ({e})", exe.display())))
 }
 
+#[derive(Serialize)]
+pub struct MeshInspection {
+    report: Value,
+    initial_vtu: PathBuf,
+}
+
+// Keep a distinct frame per inspection. Switching jobs must never point the
+// earlier report at a subsequently regenerated VTU with different EIDs.
+#[derive(Default)]
+pub struct TemporaryPreviews(Mutex<Vec<PathBuf>>);
+
+fn discard_preview(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(parent) = path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+impl Drop for TemporaryPreviews {
+    fn drop(&mut self) {
+        for path in self.0.get_mut().unwrap() {
+            discard_preview(path);
+        }
+    }
+}
+
+fn mesh_report(value: Value) -> io::Result<Value> {
+    let numeric = |row: &Value, fields: &[&str]| fields.iter().all(|&key| row[key].is_number());
+    let valid = numeric(
+        &value,
+        &[
+            "total_elements",
+            "inverted_count",
+            "poor_jacobian_count",
+            "high_aspect_count",
+            "min_dt_s",
+            "median_dt_s",
+            "cfl_ratio_median_to_min",
+        ],
+    ) && value["wave_speed_source"].is_string()
+        && value["top_cfl_bottlenecks"].as_array().is_some_and(|rows| {
+            rows.len() <= 10
+                && rows.iter().all(|row| {
+                    row["kind"].is_string()
+                        && row["eid"].as_u64().is_some_and(|id| id <= u32::MAX as u64)
+                        && numeric(
+                            row,
+                            &[
+                                "rank",
+                                "part_id",
+                                "dt_cfl_s",
+                                "min_jacobian",
+                                "aspect_ratio",
+                                "slowdown_vs_median",
+                            ],
+                        )
+                })
+        })
+        && value["dt2ms_recommendations"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().all(|row| {
+                    numeric(
+                        row,
+                        &[
+                            "mass_budget_pct",
+                            "recommended_dt2ms_s",
+                            "predicted_speedup",
+                            "actual_added_mass_pct",
+                            "scaled_element_count",
+                        ],
+                    )
+                })
+            });
+    if !valid {
+        return Err(io::Error::other("Invalid --mesh-quality JSON from solver"));
+    }
+    Ok(value)
+}
+
+fn inspect(
+    exe: &Path,
+    deck: &str,
+    root: &Path,
+    config: Option<&str>,
+) -> io::Result<MeshInspection> {
+    let path = run_directory(root)?.join("initial.vtu");
+    let output = path.to_string_lossy();
+    let mut args = vec![
+        "--mesh-quality",
+        deck,
+        "--json",
+        "--export-initial-vtu",
+        &output,
+    ];
+    if let Some(config) = option(config) {
+        args.extend(["--gmsh-config", config]);
+    }
+    let result = query(exe, &args).and_then(mesh_report).and_then(|report| {
+        if fs::metadata(&path)?.len() == 0 {
+            return Err(io::Error::other("Solver returned an empty initial VTU"));
+        }
+        Ok(MeshInspection {
+            report,
+            initial_vtu: path.clone(),
+        })
+    });
+    if result.is_err() {
+        discard_preview(&path);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn inspect_mesh_quality(
+    app: tauri::AppHandle,
+    solver: String,
+    deck_path: String,
+    output_dir: Option<PathBuf>,
+    gmsh_config: Option<String>,
+) -> crate::Response<MeshInspection> {
+    let _permit = crate::PREFLIGHT
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::blocking(move || {
+        let temp = env::temp_dir();
+        let result = inspect(
+            &crate::locate(&app, &solver),
+            &deck_path,
+            output_dir.as_deref().unwrap_or(&temp),
+            gmsh_config.as_deref(),
+        )?;
+        if output_dir.is_none() {
+            app.state::<TemporaryPreviews>()
+                .0
+                .lock()
+                .unwrap()
+                .push(result.initial_vtu.clone());
+        }
+        Ok(result)
+    })
+    .await
+}
+
 pub fn input(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     // canonicalize() on Windows adds a verbatim prefix that some solvers reject.
     let path = std::path::absolute(path)?;
@@ -152,6 +315,11 @@ impl RunRequest {
             args.push(value.to_owned());
         };
         pair("--deck", &deck.to_string_lossy());
+        if deck_format(deck) == Some(DeckFormat::Gmsh) {
+            let config = option(self.gmsh_config.as_deref())
+                .ok_or_else(|| io::Error::other("Gmsh solve requires a JSON configuration"))?;
+            pair("--gmsh-config", &input(config)?.to_string_lossy());
+        }
         pair("--backend", if remote { "gpu" } else { &self.backend });
         pair("--threads", &self.threads.to_string());
         pair("--prec", &self.precision);
@@ -417,8 +585,13 @@ pub fn execute(
     emit: impl Fn(Value) + Sync,
 ) -> io::Result<RunResult> {
     let deck = input(&request.deck)?;
-    let directory = run_directory(root)?;
     let dynain = option(request.dynain.as_deref());
+    if (remote || dynain.is_some()) && deck_format(&deck) != Some(DeckFormat::LsDyna) {
+        return Err(io::Error::other(
+            "SSH and dynain chaining require an LS-DYNA deck",
+        ));
+    }
+    let directory = run_directory(root)?;
     let (cmd, target) = if remote {
         if dynain.is_some() {
             return Err(io::Error::other("SSH requires a self-contained deck"));
@@ -456,6 +629,99 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_format_decks_and_gmsh_config() -> io::Result<()> {
+        for ext in ["k", "KEY", "Dyn"] {
+            assert_eq!(
+                deck_format(&Path::new("model").with_extension(ext)),
+                Some(DeckFormat::LsDyna)
+            );
+        }
+        assert_eq!(
+            deck_format(Path::new("Example.InP")),
+            Some(DeckFormat::Abaqus)
+        );
+        let deck = Path::new("beam.MSH");
+        assert_eq!(deck_format(deck), Some(DeckFormat::Gmsh));
+        assert_eq!(deck_format(Path::new("beam.oe.json")), None);
+        let mut request: RunRequest = serde_json::from_value(json!({
+            "id":"m18","deck":deck,"solver":"","backend":"cpu",
+            "precision":"fp64","assembly":"gather","threads":0,"outputs":[]
+        }))?;
+        assert!(request.args(deck, false).is_err());
+        let root = run_directory(&env::temp_dir())?;
+        let config = root.join("beam config.json");
+        fs::write(&config, "{}")?;
+        request.gmsh_config = Some(config.to_string_lossy().into());
+        let args = request.args(deck, false)?;
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "--gmsh-config" && Path::new(&p[1]) == config));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn inspect_mesh_quality_json_preserves_warnings_and_ranks() -> io::Result<()> {
+        let value = parse_report(
+            Path::new("openexplicit"),
+            br#"{
+            "total_elements":2,"inverted_count":1,"poor_jacobian_count":1,"high_aspect_count":0,
+            "wave_speed_source":"reference_steel","min_dt_s":0.0001,"median_dt_s":0.0001,
+            "cfl_ratio_median_to_min":1,"dt2ms_recommendations":[
+                {"mass_budget_pct":1,"recommended_dt2ms_s":-0.0001,"predicted_speedup":1,
+                 "actual_added_mass_pct":0,"scaled_element_count":0}],
+            "top_cfl_bottlenecks":[{"rank":1,"eid":812,"part_id":7,"kind":"tet4","dt_cfl_s":1e-4,
+                "min_jacobian":1,"aspect_ratio":1,"slowdown_vs_median":1}]
+        }"#,
+        )?;
+        let mut report = mesh_report(value)?;
+        assert_eq!(report["inverted_count"], 1);
+        assert_eq!(report["top_cfl_bottlenecks"][0]["eid"], 812);
+        assert_eq!(
+            report["dt2ms_recommendations"][0]["recommended_dt2ms_s"],
+            -0.0001
+        );
+        report["top_cfl_bottlenecks"][0]["eid"] = Value::Null;
+        assert!(mesh_report(report).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_mesh_quality_sidecar_and_true_scale_vtu() -> io::Result<()> {
+        let Some(cli) = env::var_os("OPENEXPLICIT_TEST_CLI") else {
+            return Ok(());
+        };
+        let exe = input(cli)?;
+        let root = run_directory(&env::temp_dir())?;
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let config = examples.join("m18_gmsh_beam_config.json");
+        let config = config.to_str().unwrap();
+        for (file, cfg, source) in [
+            ("m9_impact.k", None, "deck_materials"),
+            ("m18_abaqus_cantilever.inp", None, "deck_materials"),
+            ("m18_gmsh_beam_v4.msh", None, "reference_steel"),
+            ("m18_gmsh_beam_v4.msh", Some(config), "deck_materials"),
+        ] {
+            let inspection = inspect(&exe, examples.join(file).to_str().unwrap(), &root, cfg)?;
+            let report = &inspection.report;
+            assert_eq!(report["wave_speed_source"], source);
+            let eid = report["top_cfl_bottlenecks"][0]["eid"].as_u64().unwrap() as u32;
+            let preview = tauri::async_runtime::block_on(crate::vtu_preview::read_vtu_preview(
+                inspection.initial_vtu.to_string_lossy().into(),
+                Some(vec![eid]),
+            ))
+            .map_err(io::Error::other)?;
+            let value = serde_json::to_value(preview)?;
+            assert_eq!(value["ranges"][2], json!([0., 0.]));
+            assert!(value["faces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["element"] == eid));
+        }
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn metal_hardware_json_and_fp32_launch() -> io::Result<()> {

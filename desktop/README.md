@@ -1,15 +1,25 @@
-# OpenExplicit Desktop 2.1.0
+# OpenExplicit Desktop 2.2.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
 ## 第一次运行
 
 1. 安装对应平台的桌面包，或完整解压 Windows 便携包。界面默认中文，右上角可切换 EN 与明暗主题。设置保存在本机，队列仅保留在当前窗口。
-2. 拖入 [m9_impact.k](../examples/m9_impact.k) 或包含模型的目录。目录会递归导入每个 `.k`，包括子模型。请移除只用于 `*INCLUDE` 的片段。导入顺序按路径排列，预检一次处理一份文件。
-3. 展开支持和兼容忽略列表。红色项会阻止运行，点击可查看源文件中的原始行和上下文。修改输入后重新检查。预检不组装网格，不能保证求解收敛或所有引用有效。
+2. 拖入 [LS-DYNA](../examples/m9_impact.k)（`.k`、`.key`、`.dyn`）、[Abaqus](../examples/m18_abaqus_cantilever.inp)（`.inp`）、[Gmsh](../examples/m18_gmsh_beam_v4.msh)（`.msh`）或包含模型的目录。扩展名不区分大小写。目录会递归导入并按路径排序，请移除只用于 `*INCLUDE` 的片段。
+3. 展开支持和兼容忽略列表。阻塞项会禁止运行，点击可查看源文件中的原始行和上下文。修改输入后重新检查。预检不能保证求解收敛或所有引用有效。
 4. 选 CPU、NVIDIA GPU、Apple GPU 或 SSH，再选精度、装配和输出。内存栏显示**本机**最近一次探测的可用量，黄色表示估算值超出预算。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
 5. 运行单个作业或启动队列。队列按顺序等待预检、跳过阻塞和失败项。暂停派发只影响后续作业。切换到实时监测可暂停当前求解。进度按累计步数或终止时间计算，ETA 为按运行进度外推的估计。
 6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览仅提供模拟数据。
+
+## 网格质量与 CFL 体检 / Mesh Quality & CFL
+
+在 **预检与配置** 中点击 **网格质量与 CFL 体检**，无需先求解。Gmsh ASCII 2.2 和 4.1 原始网格按参考钢材估算。要使用实际材料并启用求解，请在右侧选择 [Gmsh JSON](../examples/m18_gmsh_beam_config.json)。设置或清除配置会重新预检并清空旧报告。程序只读取明确指定的配置。SSH、d3dump 和 dynain 串联仍限 LS-DYNA。
+
+翻转或退化单元会触发红色警告。请先修复网格，再参考步长和增重建议。点击 **在 3D 中高亮标红** 可查看前十个瓶颈，点击表格行可单独标记该 EID。标红单元允许透过外表面显示，坐标始终为 1×。
+
+**Preflight & config** runs `--mesh-quality` with the same optional [Gmsh configuration](../GMSH.md) as the solve. The report compares the minimum and median positive CFL steps and flags scaled Jacobians below 0.2 and edge aspect ratios above 10. Each DT2MS card estimates the speedup for 1% or 5% added mass. It displays the negative target step for LS-DYNA. These estimates do not change the deck or job settings. Recheck and inspect again after editing a file.
+
+**Highlight in 3D** opens the temporary initial VTU. The viewer reserves room within the 18,000-face limit for all sides of the selected cells, including buried ones. It draws them last with a red fill and a 2.6 px red outline. Select a row to locate just one EID. Browser demo mode cannot run the inspector.
 
 ## Apple GPU (Metal · FP32)
 
@@ -26,7 +36,7 @@ The Tauri host starts the separate `openexplicit` executable in each run directo
 | Pause / Resume | Posts `pause` or `resume`. The pause state follows the solver acknowledgment. |
 | sw1 | Saves `openexplicit_sw1.bin`. Resume with matching input, precision and a later cumulative target. |
 | sw2 | Requests a true-scale frame on the configured streams. With VTU selected, the final state later replaces `last.vtu`. The PVD series retains its frames. |
-| sw3 | Exports the LS-DYNA continuation deck and state under `openexplicit_sw3/`. |
+| sw3 | LS-DYNA inputs export a continuation deck and state under `openexplicit_sw3/`. Abaqus and Gmsh inputs export a standalone dynain snapshot. |
 | Graceful stop | Posts `stop` and lets the solver flush its final outputs. Force quit is local only and may lose unwritten data. |
 
 Each command is published by a same-directory rename. A pending token must be claimed before the next can be posted. The host reserves a single run slot for local, remote and LS-DYNA extraction jobs. A child that returns an error or dies is recorded as a failed job.
@@ -59,8 +69,8 @@ Use Node 22.13+ in the 22.x line, npm, current stable Rust, CMake 3.24+, C++17 a
 
 ```sh
 cmake -S . -B build_portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
-cmake --build build_portable --target test_m16_hardware_plugin --parallel 4
-ctest --test-dir build_portable -R test_m16_hardware_plugin --output-on-failure
+cmake --build build_portable --target test_m16_hardware_plugin test_m18_abaqus_gmsh_quality --parallel 4
+ctest --test-dir build_portable -R 'test_m(16|18)_' --output-on-failure
 cp build_portable/openexplicit desktop/src-tauri/resources/
 if test -f build_portable/libopenexplicit_cuda.so; then
   cp build_portable/libopenexplicit_cuda.so desktop/src-tauri/resources/
@@ -70,7 +80,7 @@ npm install
 npm test
 npm run build
 cd src-tauri
-cargo test
+OPENEXPLICIT_TEST_CLI="$PWD/resources/openexplicit" cargo test
 cd ..
 npm run tauri -- build --no-bundle
 ```
@@ -81,13 +91,14 @@ Windows PowerShell uses the Release configuration. Run the same npm and cargo st
 
 ```powershell
 cmake -S . -B build_portable -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON
-cmake --build build_portable --config Release --target test_m16_hardware_plugin --parallel 4
-ctest --test-dir build_portable -C Release -R test_m16_hardware_plugin --output-on-failure
+cmake --build build_portable --config Release --target test_m16_hardware_plugin test_m18_abaqus_gmsh_quality --parallel 4
+ctest --test-dir build_portable -C Release -R 'test_m(16|18)_' --output-on-failure
 Copy-Item build_portable/Release/openexplicit.exe desktop/src-tauri/resources/
 if (Test-Path build_portable/Release/openexplicit_cuda.dll) {
     Copy-Item build_portable/Release/openexplicit_cuda.dll desktop/src-tauri/resources/
 }
 Set-Location desktop
+$env:OPENEXPLICIT_TEST_CLI = (Resolve-Path src-tauri/resources/openexplicit.exe).Path
 ```
 
 Use `-DOPENEXPLICIT_ENABLE_CUDA=OFF` to skip the toolkit or specify an explicit CUDA architecture on build machines without a GPU. Stage only matching CLI and plugin builds. `npm run tauri -- dev` starts the native workbench. `npm run dev` starts the browser fixture. Replace `--no-bundle` with `--bundles app`, `--bundles dmg`, `--bundles msi` or `--bundles deb,appimage` on the corresponding OS. Regenerate icons with `python3 desktop/generate_icons.py` from the repository root.

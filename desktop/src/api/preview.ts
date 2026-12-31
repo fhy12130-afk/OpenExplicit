@@ -1,5 +1,6 @@
 // Browser-only fixtures. Never read user files, invoke the solver or claim a real run.
 import type { CheckReport, HardwareInfo, IpcEvent, RunRequest, Sense, SolverEvent } from "../types";
+import { deckExtensions, deckFormat } from "../queue";
 
 export const hardware: HardwareInfo = {
   cpu_cores: 12, ram_available_mb: 21743, ram_total_mb: 32768, os: "Preview", arch: "x86_64",
@@ -14,7 +15,7 @@ export const samples = ["impact_assembly.k", "column_thermal.k", "unsupported.k"
 export function report(deck: string): CheckReport {
   const thermal = deck.includes("thermal");
   return {
-    deck, counts: thermal
+    deck, deck_format: deckFormat(deck), counts: thermal
       ? {nodes: 8422110, elements: 8375188, solids: 8375188, shells: 0, beams: 0, discretes: 0, masses: 0, parts: 5, curves: 6}
       : {nodes: 38592, elements: 35048, solids: 33600, shells: 1200, beams: 248, discretes: 0, masses: 0, parts: 8, curves: 4},
     estimated_cpu_ram_mb: thermal ? 11532 : 51, estimated_gpu_vram_fp32_mb: thermal ? 6784 : 30,
@@ -80,7 +81,9 @@ export function pick(kind: string): Promise<string[]> {
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = kind === "decks" || kind === "folder";
-    if (kind.startsWith("deck")) input.accept = ".k";
+    if (kind === "decks") input.accept = deckExtensions.map(ext => "." + ext).join(",");
+    if (kind === "deck") input.accept = ".k,.key,.dyn";
+    if (kind === "gmsh") input.accept = ".json";
     if (kind === "folder") input.setAttribute("webkitdirectory", "");
     input.onchange = () => resolve(Array.from(input.files ?? [], f => f.webkitRelativePath || f.name));
     input.oncancel = () => resolve([]);

@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.1.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.2.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -20,9 +20,22 @@
 
 ## From deck to results
 
-OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads a [documented subset of LS-DYNA keywords](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
+OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads [LS-DYNA, Abaqus and Gmsh inputs](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+
+## M18 · Abaqus, Gmsh and pre-solve mesh quality
+
+The CLI and [Desktop](desktop/README.md) recognize `.k`, `.key`, `.dyn`, `.inp` and `.msh` case-insensitively. The [Abaqus subset](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics) covers one analysis step, assemblies and isotropic elastic or piecewise plastic materials. Preflight reports unsupported physics with source locations. Inspect raw Gmsh ASCII 2.2 or 4.1 meshes using reference steel. Supply a [JSON configuration](GMSH.md) to solve.
+
+```sh
+./build/openexplicit --check-deck examples/m18_abaqus_cantilever.inp --json
+./build/openexplicit --deck examples/m18_abaqus_cantilever.inp --vtu static.vtu
+./build/openexplicit --mesh-quality examples/m18_gmsh_beam_v4.msh --json --export-initial-vtu initial.vtu
+./build/openexplicit --deck examples/m18_gmsh_beam_v4.msh --gmsh-config examples/m18_gmsh_beam_config.json --json beam.json
+```
+
+Select any of the ten shortest positive CFL steps in Desktop to highlight the element on the undeformed 1× mesh. Repair inverted or degenerate cells first. The negative `DT2MS` estimates for 1% and 5% added mass leave the input unchanged.
 
 ## M17 · Apple Silicon Metal
 
@@ -54,12 +67,12 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.1.0)
+## Architecture & Features (v2.2.0)
 
 ```mermaid
 flowchart TD
     Gen["12 validation decks<br/>tools/gen_v1_validation_matrix.py"] --> IO
-    Deck[".k + dynain"] --> IO["Preflight and parsing<br/>src/io"]
+    Deck[".k + dynain / .inp / .msh"] --> IO["Preflight and parsing<br/>src/io"]
     IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
@@ -284,8 +297,10 @@ On Windows, simply run `check.cmd` from the repository root (auto-detects Visual
 |---|---|
 | `--detect-hardware [--json]` | Inspect the CPU, RAM, NVIDIA driver, plugin, CUDA and Metal devices. |
 | `--peek-lines FILE:LINE[:RADIUS]` | Read a 1-based source line with context as JSON. The default radius is 3. |
-| `--check-deck PATH.k` | Inspect the deck without solving. Use `--json` for stdout or `--json PATH` for a file. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
-| `--deck PATH.k` | Assemble and solve a structural model, including any `*INCLUDE` files. |
+| `--check-deck FILE` | Inspect the deck without solving. Use `--json` for stdout or `--json PATH` for a file. Exit 2 reports unsupported cards or formulations, exit 1 an input or option error. Review ignored cards even after exit 0. |
+| `--deck FILE` | Assemble and solve an LS-DYNA, Abaqus or configured Gmsh model. |
+| `--mesh-quality FILE` | Inspect without solving. Accepts `--json [PATH]` and `--export-initial-vtu OUT.vtu`. |
+| `--gmsh-config [FILE.json]` | With no path the flag selects the adjacent `<stem>.oe.json`. Omit the flag to inspect the raw mesh. |
 | `--backend cpu\|gpu\|cuda\|metal\|auto` | CPU is the default. `gpu` prefers CUDA and then Metal. `auto` allows CPU fallback. |
 | `--implicit-solver auto\|ldl\|pcg` | Choose the implicit equilibrium solver. The default is `auto`. |
 | `--eigout PATH` | Write the eigenvalue and participation tables plus CSV. Defaults to `eigout`. |
@@ -337,6 +352,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
 - [x] **M15 / v1.9.0** adds thermal and Biot coupling for solids, with scalar histories and restart.
 - [x] **M16 / v2.0.0** adds the optional CUDA plugin, desktop workbench, hardware inventory, memory estimates and three-platform release workflow.
+- [x] **M18 / v2.2.0** adds [Abaqus and Gmsh readers and CFL diagnostics](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics).
 - [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 
 ---

@@ -1,11 +1,26 @@
-import type { Job, SolverEvent, Config, Settings, HardwareInfo } from "./types";
+import type { Job, SolverEvent, Config, Settings, HardwareInfo, DeckFormat } from "./types";
+
+const formats: Record<string, DeckFormat> = {k: "lsdyna", key: "lsdyna", dyn: "lsdyna", inp: "abaqus", msh: "gmsh"};
+export const deckExtensions = Object.keys(formats);
+export const formatLabel = {lsdyna: "LS-DYNA", abaqus: "Abaqus", gmsh: "Gmsh"};
+export function deckFormat(path: string): DeckFormat | undefined {
+  const ext = /\.([a-z]+)$/i.exec(path)?.[1].toLowerCase();
+  return ext && Object.hasOwn(formats, ext) ? formats[ext] : undefined;
+}
 
 let sequence = 0;
 export function createJob(deck: string): Job {
+  const format = deckFormat(deck);
+  if (!format) throw new Error("Unsupported deck extension");
   return {
-    id: "job-" + Date.now() + "-" + ++sequence, deck, status: "checking", events: [], logs: [],
+    id: "job-" + Date.now() + "-" + ++sequence, deck, format, status: "checking", events: [], logs: [],
     config: {backend: "cpu", threads: 0, precision: "fp64", assembly: "gather", outputs: ["vtu", "csv", "dynain"], implicitSolver: "auto"},
   };
+}
+
+// The VTU and the material-dependent CFL numbers belong to the same read.
+export function recheckJob(config: Config): Partial<Job> {
+  return {config, status: "checking", report: undefined, error: undefined, quality: undefined};
 }
 
 // One immutable update per batch. Keep the origin for ETA and thin older
@@ -39,9 +54,11 @@ export function metalGpus(hw?: HardwareInfo) {
   return hw.metal_gpus?.length ? hw.metal_gpus : hw.gpus?.filter(g => g.backend === "metal") ?? [];
 }
 
-export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo): boolean {
+export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo, format: DeckFormat = "lsdyna"): boolean {
   const whole = (n: number) => Number.isInteger(n) && n > 0 && n <= 2147483647;
-  return (cfg.threads === 0 || whole(cfg.threads))
+  return (format !== "gmsh" || !!cfg.gmshConfig?.trim())
+    && (format === "lsdyna" || (cfg.backend !== "ssh" && !cfg.dynain))
+    && (cfg.threads === 0 || whole(cfg.threads))
     && (cfg.steps === undefined || whole(cfg.steps))
     && (cfg.tend === undefined || Number.isFinite(cfg.tend) && cfg.tend > 0)
     && (cfg.postModal === undefined || whole(cfg.postModal))
@@ -55,5 +72,5 @@ export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo):
 export function nextJob(jobs: Job[], mode: string, settings: Settings, hw?: HardwareInfo) {
   if (!mode || jobs.some(j => j.status === "running" || j.status === "paused")) return;
   return jobs.find(j => (mode === "all" || mode === j.id)
-    && (j.status === "checking" || (j.status === "ready" && validConfig(j.config, settings, hw))));
+    && (j.status === "checking" || (j.status === "ready" && validConfig(j.config, settings, hw, j.format))));
 }

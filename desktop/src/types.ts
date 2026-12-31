@@ -37,8 +37,10 @@ export interface HardwareInfo {
   metal_gpus?: MetalGpu[];
 }
 export interface Blocker { keyword: string; file: string; line: number; reason: string }
+export type DeckFormat = "lsdyna" | "abaqus" | "gmsh";
 export interface CheckReport {
   deck: string;
+  deck_format?: DeckFormat;
   counts: Record<"nodes" | "elements" | "solids" | "beams" | "shells" | "discretes" | "masses" | "parts" | "curves", number>;
   estimated_cpu_ram_mb: number;
   estimated_gpu_vram_fp32_mb: number;
@@ -47,6 +49,40 @@ export interface CheckReport {
   compat_ignored: Record<string, number>;
   unsupported_blockers: Blocker[];
 }
+interface Bottleneck {
+  rank: number;
+  eid: number;
+  kind: string;
+  part_id: number;
+  dt_cfl_s: number;
+  min_jacobian: number;
+  aspect_ratio: number;
+  slowdown_vs_median: number;
+}
+interface MassScaling {
+  mass_budget_pct: number;
+  recommended_dt2ms_s: number;
+  predicted_speedup: number;
+  scaled_element_count: number;
+  actual_added_mass_pct: number;
+}
+export interface MeshInspection {
+  initial_vtu: string;
+  report: {
+    total_elements: number;
+    inverted_count: number;
+    poor_jacobian_count: number;
+    high_aspect_count: number;
+    wave_speed_source: "reference_steel" | "deck_materials";
+    min_dt_s: number;
+    median_dt_s: number;
+    cfl_ratio_median_to_min: number;
+    dt2ms_recommendations: MassScaling[];
+    top_cfl_bottlenecks: Bottleneck[];
+  };
+}
+export type QualityState = {status: "loading"} | {status: "error"; message: string}
+  | {status: "ready"; result: MeshInspection};
 export interface Snippet {
   file: string; line: number; start_line: number;
   lines: {num: number; text: string; highlight: boolean}[];
@@ -65,6 +101,7 @@ export type Config = {
   postModal?: number;
   checkpoint?: string;
   dynain?: string;
+  gmshConfig?: string;
 };
 export type RunRequest = Config & {id: string; deck: string; solver: string; sshHost: string};
 export interface RunResult { directory: string; stopped: boolean; code: number }
@@ -84,9 +121,11 @@ export type Status = "checking" | "ready" | "blocked" | "running" | "paused" | "
 export interface Job {
   id: string;
   deck: string;
+  format: DeckFormat;
   config: Config;
   status: Status;
   report?: CheckReport;
+  quality?: QualityState;
   error?: string;
   directory?: string;
   start?: number;

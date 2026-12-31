@@ -12,8 +12,8 @@ import SettingsModal from "./components/SettingsModal";
 import D3dumpWizardModal from "./components/D3dumpWizardModal";
 import { StatusBadge } from "./components/Shared";
 import { Locale, useText } from "./locale";
-import { appendEvents, createJob, nextJob, validConfig } from "./queue";
-import { basename, busy, type HardwareInfo, type Job, type Settings, type SolverEvent } from "./types";
+import { appendEvents, createJob, formatLabel, nextJob, recheckJob, validConfig } from "./queue";
+import { basename, busy, type HardwareInfo, type Job, type QualityState, type Settings, type SolverEvent } from "./types";
 
 const preferenceKey = "openexplicit.settings.v2";
 function preferences(): Settings {
@@ -63,7 +63,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
     if (!paths.length) return;
     try {
       const decks = await api.collectDecks(paths);
-      if (!decks.length) warn(t("未找到 .k 文件", "No .k files found"));
+      if (!decks.length) warn(t("未找到支持的模型文件", "No supported decks found") + " (.k, .key, .dyn, .inp, .msh)");
       else enqueue(decks);
     } catch (e) { warn(String(e)); }
   }, [enqueue, settings.lang]);
@@ -107,15 +107,15 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
   useEffect(() => {
     if (!checking) return;
     let valid = true;
-    api.checkDeck(settings.solver, checking.deck).then(report => {
+    api.checkDeck(settings.solver, checking.deck, checking.config.gmshConfig).then(report => {
       if (valid) change(checking.id, {report, status: report.unsupported_blockers.length ? "blocked" : "ready"});
     }).catch(e => {
       if (valid) change(checking.id, {status: "failed", error: String(e)});
     });
     return () => { valid = false; };
-  }, [checking?.id, settings.solver, change]);
+  }, [checking?.id, checking?.config.gmshConfig, settings.solver, change]);
 
-  const runnable = (j: Job) => j.status === "ready" && validConfig(j.config, settings, hardware);
+  const runnable = (j: Job) => j.status === "ready" && validConfig(j.config, settings, hardware, j.format);
   useEffect(() => {
     if (!listening || !mode || active.current || jobs.some(busy)) return;
     const next = nextJob(jobs, mode, settings, hardware);
@@ -148,7 +148,18 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
   ] as const;
   const configure = () => open("settings");
   const close = () => open(null);
-  const recheck = () => change(current.id, {status: "checking", report: undefined, error: undefined});
+  const recheck = () => change(current.id, recheckJob(current.config));
+  const inspect = async () => {
+    const request: QualityState = {status: "loading"};
+    change(current.id, {quality: request});
+    let quality: QualityState;
+    try {
+      const result = await api.inspectMeshQuality(settings.solver, current.deck, current.config.gmshConfig);
+      quality = {status: "ready", result};
+    } catch (e) { quality = {status: "error", message: String(e)}; }
+    // A recheck or changed Gmsh binding invalidates an in-flight result.
+    setJobs(list => list.map(j => j.quality === request ? {...j, quality} : j));
+  };
   return <div className="workbench" onDragOver={e => {
     if (api.preview) { e.preventDefault(); drag(true); }
   }} onDragLeave={e => { if (api.preview && !e.relatedTarget) drag(false); }} onDrop={e => {
@@ -169,17 +180,19 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
         canRun={listening && jobs.some(runnable)}/>
       {!current ? <main className="empty">
         <div className="hero-grid"><UploadCloud/></div>
-        <h1>{t("拖入 .k 文件或文件夹", "Drop .k files or folders")}</h1>
+        <h1>{t("拖入模型文件或文件夹", "Drop decks or folders")}</h1>
+        <p className="mono">LS-DYNA (.k .key .dyn) · Abaqus (.inp) · Gmsh (.msh)</p>
         <p className="muted">{t("导入时自动检查关键字、网格和内存需求", "Check keywords, mesh counts and memory on import")}</p>
         <button className="primary" onClick={() => add()}><FolderOpen/>{t("选择模型", "Choose a deck")}</button>
       </main> : <main className="inspector">
         <div className="job-heading row between">
           <div className="min-w-0">
-            <div className="row"><h1 className="truncate">{basename(current.deck)}</h1><StatusBadge job={current}/></div>
+            <div className="row"><h1 className="truncate">{basename(current.deck)}</h1>
+              <span className="format-badge">{formatLabel[current.format]}</span><StatusBadge job={current}/></div>
             <p className="mono muted truncate" title={current.deck}>{current.deck}</p>
           </div>
           {!busy(current) && <button className="primary" disabled={!current.report || !!current.report.unsupported_blockers.length ||
-            !validConfig(current.config, settings, hardware) || jobs.some(busy) || !!mode || !listening}
+            !validConfig(current.config, settings, hardware, current.format) || jobs.some(busy) || !!mode || !listening}
             onClick={() => {if (current.status !== "ready") recheck(); play(current.id);}}>
             <Play/>{current.start ? t("重新运行", "Run again") : t("运行作业", "Run job")}
           </button>}
@@ -189,7 +202,8 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
         {current.error && <p className="banner error" role="alert">{current.error}</p>}
         <div className="tab-body" key={current.id}>
           {tab === 0 && <PreflightConfigTab job={current} hardware={hardware} settings={settings} configure={configure}
-            update={config => change(current.id, {config})} check={recheck} refresh={() => refresh(n => n + 1)}/>}
+            update={config => change(current.id, config.gmshConfig !== current.config.gmshConfig ? recheckJob(config) : {config})}
+            inspectQuality={inspect} check={recheck} refresh={() => refresh(n => n + 1)}/>}
           {tab === 1 && <LiveMonitorTab job={current} dark={settings.dark}/>}
           {tab === 2 && <ConsoleLogTab logs={current.logs}/>}
           {tab === 3 && <ArtifactsPreviewTab job={current} settings={settings} enqueue={path => enqueue([path])}/>}
@@ -197,10 +211,11 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
       </main>}
     </div>
     {modal === "settings" && <SettingsModal settings={settings} hardware={hardware} close={close} save={s => {
-      if (s.solver !== settings.solver) setJobs(list => list.map(j => j.start || busy(j) ? j : {...createJob(j.deck), id: j.id, config: j.config}));
+      if (s.solver !== settings.solver) setJobs(list => list.map(j => j.start || busy(j)
+        ? {...j, quality: undefined} : {...j, ...recheckJob(j.config)}));
       warn(""); update(s); refresh(n => n+1); close();
     }}/>}
-    {modal === "bridge" && <D3dumpWizardModal initial={current?.deck ?? ""} solver={settings.lsdyna} close={close} enqueue={path => enqueue([path])}/>}
+    {modal === "bridge" && <D3dumpWizardModal initial={current?.format === "lsdyna" ? current.deck : ""} solver={settings.lsdyna} close={close} enqueue={path => enqueue([path])}/>}
     {hover && <div className="drop-overlay"><UploadCloud/>{t("松开以导入模型", "Release to import decks")}</div>}
   </div>;
 }

@@ -1,0 +1,15 @@
+{
+  "materials": {
+    "steel": { "type": "elastic", "E": 2e11, "nu": 0.3, "rho": 7850 }
+  },
+  "parts": {
+    "Beam": { "material": "steel" }
+  },
+  "fixed": [
+    { "group": "Clamp", "dofs": [1, 2, 3] }
+  ],
+  "loads": [
+    { "group": "Tip", "dof": 3, "value": -2000 }
+  ],
+  "analysis": { "type": "static", "tend": 1, "dt": 0.25 }
+}

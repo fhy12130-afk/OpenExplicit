@@ -148,6 +148,10 @@ struct StructuralModel {
     double plot_dt = 0;
     bool springback = false;
     std::string title;
+    // Import metadata in external node/element numbering, before partitioning.
+    std::map<std::string,std::vector<int>> named_node_sets, named_element_sets;
+    std::map<std::string,int> named_part_ids;
+    bool reference_steel = false;
 
     const SolverConfig& material(int e) const {
         if (solid_materials.empty()) return cfg;

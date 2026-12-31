@@ -3,8 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
-  Artifact, Bridge, CheckReport, HardwareInfo, RunRequest, RunResult, Sense, Snippet, SolverEvent,
+  Artifact, Bridge, CheckReport, HardwareInfo, MeshInspection, RunRequest, RunResult, Sense, Snippet, SolverEvent,
 } from "../types";
+import { deckExtensions, deckFormat } from "../queue";
 import * as demo from "./preview";
 
 export const preview = !isTauri();
@@ -14,11 +15,16 @@ export function detectHardware(solver: string): Promise<HardwareInfo> {
 }
 
 export function collectDecks(paths: string[]): Promise<string[]> {
-  return preview ? Promise.resolve(paths.filter(p => /\.k$/i.test(p))) : invoke("collect_decks", {paths});
+  return preview ? Promise.resolve(paths.filter(deckFormat)) : invoke("collect_decks", {paths});
 }
 
-export function checkDeck(solver: string, path: string): Promise<CheckReport> {
-  return preview ? Promise.resolve(demo.report(path)) : invoke("check_deck", {solver, path});
+export function checkDeck(solver: string, path: string, gmshConfig?: string): Promise<CheckReport> {
+  return preview ? Promise.resolve(demo.report(path)) : invoke("check_deck", {solver, path, gmshConfig});
+}
+
+export function inspectMeshQuality(solver: string, deckPath: string, gmshConfig?: string): Promise<MeshInspection> {
+  if (preview) return Promise.reject("Mesh inspection requires Desktop · 网格体检仅桌面端可用");
+  return invoke("inspect_mesh_quality", {solver, deckPath, gmshConfig, outputDir: null});
 }
 
 export function peekLines(solver: string, path: string, line: number): Promise<Snippet> {
@@ -48,7 +54,7 @@ export function external(tool: "paraview" | "lsprepost" | "folder", path: string
 }
 
 export function chain(deck: string, dynain: string): Promise<string> {
-  return preview ? Promise.resolve(deck.replace(/\.k$/i, "_stage.k")) : invoke("chain_dynain", {deck, dynain});
+  return preview ? Promise.resolve(deck.replace(/\.(k|key|dyn)$/i, "_stage.k")) : invoke("chain_dynain", {deck, dynain});
 }
 
 export function bridge(dump: string, deck: string, executable: string, run: boolean, psid: number): Promise<Bridge> {
@@ -69,12 +75,17 @@ export function subscribeDrop(onHover: (hover: boolean) => void, onDrop: (paths:
   });
 }
 
-export async function pick(kind: "folder" | "decks" | "file" | "deck"): Promise<string[]> {
+export async function pick(kind: "folder" | "decks" | "file" | "deck" | "gmsh"): Promise<string[]> {
   if (preview) return demo.pick(kind);
+  const cases = (exts: string[]) => exts.flatMap(ext => [ext, ext.toUpperCase()]);
+  // The single LS-DYNA selector belongs to the d3dump recovery wizard.
+  const filters = kind === "decks" ? [{name: "LS-DYNA · Abaqus · Gmsh", extensions: cases(deckExtensions)}]
+    : kind === "deck" ? [{name: "LS-DYNA", extensions: cases(["k", "key", "dyn"])}]
+    : kind === "gmsh" ? [{name: "Gmsh JSON", extensions: cases(["json"])}] : [];
   const result = await open({
     directory: kind === "folder",
     multiple: kind === "decks",
-    filters: kind.startsWith("deck") ? [{name: "LS-DYNA", extensions: ["k", "K"]}] : [],
+    filters,
   });
   return result === null ? [] : Array.isArray(result) ? result : [result];
 }

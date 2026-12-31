@@ -1,9 +1,47 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendEvents, createJob, metalGpus, nextJob, validConfig } from "../src/queue.ts";
+import { appendEvents, createJob, deckFormat, formatLabel, metalGpus, nextJob, recheckJob, validConfig } from "../src/queue.ts";
 
 const settings = { sshHost: "" };
 const ready = name => ({...createJob(name), status: "ready"});
+
+test("multi-format intake labels decks and rejects unrelated drop paths", () => {
+  const files = ["impact.K", "plate.key", "bar.DyN", "dir/Beam.InP", "C:\\模型\\Beam.msh", "beam.oe.json", "bad.k.bak"];
+  const jobs = files.filter(deckFormat).map(createJob);
+  assert.deepEqual(jobs.map(job => formatLabel[job.format]), ["LS-DYNA", "LS-DYNA", "LS-DYNA", "Abaqus", "Gmsh"]);
+  assert.ok(jobs.every(job => job.status === "checking" && job.quality === undefined));
+  assert.throws(() => createJob("beam.inp~"), /extension/);
+});
+
+test("raw Gmsh can be inspected but only configured Gmsh can run", () => {
+  const mesh = ready("beam.MSH"), inp = ready("beam.inp");
+  const jobs = [mesh, inp];
+  assert.equal(nextJob(jobs, "all", settings), inp);
+  mesh.quality = {status:"ready", result:{initial_vtu:"raw.vtu", report:{wave_speed_source:"reference_steel"}}};
+  assert.equal(nextJob(jobs, mesh.id, settings), undefined);
+  const binding = {...mesh.config, gmshConfig:"beam config.json"};
+  const checking = {...mesh, ...recheckJob(binding)};
+  assert.equal(checking.status, "checking");
+  assert.equal(checking.quality, undefined);
+  const configured = {...checking, status:"ready"};
+  assert.equal(nextJob([configured], "all", settings), configured);
+  for (const job of [configured, inp]) {
+    assert.equal(nextJob([{...job, config:{...job.config, backend:"ssh"}}], "all", {sshHost:"host"}), undefined);
+    assert.equal(nextJob([{...job, config:{...job.config, dynain:"stage"}}], "all", settings), undefined);
+  }
+});
+
+test("quality stays with the job across telemetry and is invalidated on recheck", () => {
+  const job = ready("model.inp");
+  const quality = {status:"ready", result:{initial_vtu:"one.vtu", report:{inverted_count:2, top_cfl_bottlenecks:[{eid:42}]}}};
+  const running = appendEvents({...job, quality, status:"running"}, [{id:job.id, ipc:{step:1}}]);
+  assert.equal(running.quality, quality);
+  assert.equal(running.quality.result.report.top_cfl_bottlenecks[0].eid, 42);
+  const checked = {...running, ...recheckJob(job.config)};
+  assert.equal(checked.quality, undefined);
+  assert.equal(checked.report, undefined);
+  assert.equal(checked.events.length, 1);
+});
 
 test("queue preserves order, waits for preflight and skips failed or blocked jobs", () => {
   const jobs = [createJob("a.k"), ready("b.k"), ready("c.k")];

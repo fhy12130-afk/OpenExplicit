@@ -208,6 +208,7 @@ BeamMaterial<T> beam_material(const Mat& mat, const SolverConfig& law) {
 template<class T>
 class Reader {
     DeckSource source;
+    bool inspect_geometry;
     DeckLocation where;
     DeckCheckReport* report = nullptr;
     std::string line;
@@ -2277,17 +2278,17 @@ class Reader {
         Vec<double> p[8];
         for (int j=0; j<count; ++j) {
             n[j]=lookup(node_ids,n[j],"node");
-            if (std::find(n,n+j,n[j])!=n+j) throw std::runtime_error("Repeated solid corner");
+            if (!inspect_geometry && std::find(n,n+j,n[j])!=n+j) throw std::runtime_error("Repeated solid corner");
             p[j]=nodes[n[j]].x-nodes[n[0]].x;
         }
         // Inverted, eroded geometry contributes mass only. Do not reorder
         // its faces when transferring the topology to another stage.
         if (eroded_solids.count(e.eid) && inertia[0].count(e.eid)) return;
-        if (count==6 && !(solid_geometry(e.form,p).volume>0)) {
+        if (!inspect_geometry && count==6 && !(solid_geometry(e.form,p).volume>0)) {
             std::swap(n[1],n[2]); std::swap(n[4],n[5]);
             std::swap(p[1],p[2]); std::swap(p[4],p[5]);
         }
-        if (!(solid_geometry(e.form,p).length>0))
+        if (!inspect_geometry && !(solid_geometry(e.form,p).length>0))
             throw std::runtime_error("Invalid solid geometry, EID "+std::to_string(e.eid));
     }
 
@@ -2335,7 +2336,7 @@ class Reader {
             if (sec.header[1]==4) e.count=3;
             for (int j=0; j<e.count; ++j) {
                 const int n=lookup(node_ids,e.n[j],"shell node");
-                if (std::find(e.n,e.n+j,n)!=e.n+j)
+                if (!inspect_geometry && std::find(e.n,e.n+j,n)!=e.n+j)
                     throw std::runtime_error("Repeated shell corner");
                 e.n[j]=n;
                 if (!rigid) nodes[n].beam=0;
@@ -3633,7 +3634,7 @@ class Reader {
     }
 
 public:
-    explicit Reader(const std::string& path) : source(path) {}
+    explicit Reader(const std::string& path,bool inspect=false) : source(path), inspect_geometry(inspect) {}
 
     std::runtime_error error(const std::exception& e) const {
         return std::runtime_error(source.files.at(where.file)+":"+std::to_string(where.line)+": "+e.what());

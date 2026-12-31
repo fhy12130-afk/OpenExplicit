@@ -31,7 +31,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M17 on macOS)
+      - name: Run full CTest suite through M18
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: Check Metal target and hardware inventory
@@ -61,6 +61,19 @@ jobs:
           PY="python3"
           command -v python3 >/dev/null 2>&1 || PY="python"
           "$BIN" --help
+          "$BIN" --check-deck examples/m18_abaqus_cantilever.inp --json > abaqus.json
+          "$BIN" --mesh-quality examples/m18_gmsh_beam_v4.msh --json --export-initial-vtu initial.vtu > raw.json
+          "$BIN" --mesh-quality examples/m18_gmsh_beam_v4.msh --gmsh-config examples/m18_gmsh_beam_config.json --json > bound.json
+          "$PY" - <<'PYTHON'
+          import json, pathlib
+          assert json.load(open("abaqus.json"))["deck_format"] == "abaqus"
+          for name, source in [("raw", "reference_steel"), ("bound", "deck_materials")]:
+              q = json.load(open(name + ".json"))
+              assert q["wave_speed_source"] == source and len(q["top_cfl_bottlenecks"]) == 10
+              assert q["inverted_count"] == 0 and q["total_elements"] == 40
+              assert all(r["recommended_dt2ms_s"] == -r["dt_target_s"] for r in q["dt2ms_recommendations"])
+          assert pathlib.Path("initial.vtu").stat().st_size > 0
+          PYTHON
           for deck in examples/m12_{static,modal,switch}.k; do
             "$BIN" --check-deck "$deck"
           done
@@ -283,7 +296,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin test_m18_abaqus_gmsh_quality
       - name: Build split CUDA plugin and check driverless startup
         run: |
           cmake -S . -B portable -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_DYNAMIC_CUDA_PLUGIN=ON -DCMAKE_CUDA_ARCHITECTURES=89
@@ -316,8 +329,7 @@ jobs:
         working-directory: desktop
         run: |
           if [ ! -f package-lock.json ]; then npm install --package-lock-only --ignore-scripts; fi
-          npm ci && npm run build
-          npm test
+          npm ci && npm test && npm run build
       - name: Exercise Rust commands against the staged sidecar
         working-directory: desktop/src-tauri
         env:

@@ -13,8 +13,8 @@ export default function TopBar({hardware, settings, update, add, configure, brid
   const badge = metal ? metalLabel(metal, t)
     : hardware ? hardware.cpu_cores + " CPU" + (hardware.cuda_available ? " · CUDA" : "") : t("硬件", "Hardware");
   return <header className="topbar row">
-    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.1</span></div>
-    <button onClick={() => add(false)}><FilePlus2/>{t("添加 .k", "Add .k")}</button>
+    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.2</span></div>
+    <button onClick={() => add(false)}><FilePlus2/>{t("添加模型", "Add decks")}</button>
     <button onClick={() => add(true)}><FolderPlus/>{t("批量导入", "Batch folder")}</button>
     <button onClick={bridge} disabled={busy}><Import/>{t("导入 d3dump", "Import d3dump")}</button>
     <div className="grow"/>

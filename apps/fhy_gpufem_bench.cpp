@@ -4,7 +4,8 @@
 #include "cpu/structural_cpu.hpp"
 #include "cpu/thread_pool.hpp"
 #include "implicit/unified_solver.hpp"
-#include "io/k_reader.hpp"
+#include "io/deck_reader.hpp"
+#include "io/vtu_writer.hpp"
 #include "io/output_writer.hpp"
 #include "common/hardware_info.hpp"
 #include "gpu/cuda_plugin_loader.hpp"
@@ -42,8 +43,11 @@ using namespace fhy;
 constexpr char usage_body[] = R"( [options]
   --detect-hardware [--json]   CPU, RAM, CUDA and Apple Metal availability
   --peek-lines FILE:LINE[:RADIUS]  Raw source context as JSON (1-based line, default radius 3)
-  --check-deck PATH.k [--json [PATH]]  Preflight, exit 2 for blockers; bare --json writes stdout
-  --deck PATH.k                Structural run from a supported LS-DYNA keyword deck
+  --check-deck FILE [--json [PATH]]  Preflight, exit 2 for blockers; bare --json writes stdout
+  --mesh-quality FILE [--json [PATH]]  Inspect geometry, CFL bottlenecks and DT2MS budgets
+  --export-initial-vtu OUT.vtu Write undeformed 1x mesh with --mesh-quality
+  --deck FILE                  Structural run from LS-DYNA, Abaqus .inp or Gmsh .msh
+  --gmsh-config [FILE.json]    Gmsh bindings, bare flag selects <stem>.oe.json (required for solve)
   --rc-column PRESET           intact, pre_damaged or crater (4 mm stroke in 0.015 s)
   --mesh s|l|custom            Default s (10x50x10), l (50x250x50) in x,y,z order
   --nx N --ny N --nz N         Required for custom; y is the axial direction
@@ -75,7 +79,7 @@ constexpr char usage_body[] = R"( [options]
   --save-ckpt PATH             Save final state including the next kick's resistance
   --load-dynain PATH           Import K&C stress/history at t=0 or overlay on --load-ckpt
   --save-dynain PATH           Export 1x deformed nodes and material histories for next stage
-  --save-restart-deck DIR      Export deformed topology, velocities and history (requires --deck)
+  --save-restart-deck DIR      Export deformed topology, velocities and history (LS-DYNA input only)
   --d3plot PATH                Native LS-DYNA plot family, uses the PVD clock
   --d3plot-prec sp|dp          Four- or eight-byte words (default sp)
   --d3plot-max-mb N            Maximum volume in MiB (default 1024, states never split)
@@ -98,7 +102,7 @@ struct Options {
     SolverConfig config;
     std::string mesh = "s", requested_backend = "cpu", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
-    std::string deck, check_deck, rc_column, vtk, vtu;
+    std::string deck, check_deck, rc_column, vtk, vtu, gmsh_config, initial_vtu;
     std::string implicit_solver="auto", eigout, d3eigv;
     int post_modal=0;
     bool json_stdout=false;
@@ -177,6 +181,7 @@ Options parse(int argc, char** argv) {
         const std::string key = argv[i++];
         o.supplied.insert(key);
         if (key=="--detect-hardware") continue;
+        if (key=="--gmsh-config" && (i==argc || std::string(argv[i]).find("--")==0)) continue;
         if (key=="--json" && (i==argc || std::string(argv[i]).find("--")==0)) {
             o.json_stdout=true;
             continue;
@@ -211,7 +216,9 @@ Options parse(int argc, char** argv) {
         };
         if (key == "--mesh" && (value == "s" || value == "l" || value == "custom")) o.mesh = value;
         else if (key == "--deck") o.deck = value;
-        else if (key == "--check-deck") o.check_deck = value;
+        else if (key == "--check-deck" || key=="--mesh-quality") o.check_deck = value;
+        else if (key == "--gmsh-config") o.gmsh_config = value;
+        else if (key == "--export-initial-vtu") o.initial_vtu = value;
         else if (key=="--implicit-solver" && (value=="auto" || value=="ldl" || value=="pcg"))
             o.implicit_solver=value;
         else if (key=="--eigout") o.eigout=value;
@@ -289,12 +296,23 @@ Options parse(int argc, char** argv) {
                 throw std::invalid_argument("Expected [--backend NAME] --detect-hardware [--json]");
         return o; // Report the complete inventory even when the requested backend is absent.
     }
+    if (o.has("--gmsh-config")) {
+        const auto& path=o.check_deck.empty() ? o.deck : o.check_deck;
+        if (deck_format(path)!="gmsh") throw std::invalid_argument("--gmsh-config requires a .msh input");
+        if (o.gmsh_config.empty()) o.gmsh_config=std::filesystem::path(path).replace_extension(".oe.json").string();
+    }
+    const bool quality=o.has("--mesh-quality");
+    if (o.has("--export-initial-vtu") && !quality)
+        throw std::invalid_argument("--export-initial-vtu requires --mesh-quality");
     if (o.json_stdout && (o.check_deck.empty() || !o.json.empty()))
-        throw std::invalid_argument("Bare --json requires --check-deck or --detect-hardware");
+        throw std::invalid_argument("Bare --json requires --check-deck, --mesh-quality or --detect-hardware");
     if (!o.check_deck.empty()) {
         for (const auto& flag : o.supplied)
-            if (flag!="--check-deck" && flag!="--json")
-                throw std::invalid_argument("--check-deck accepts only --json as an additional option");
+            if (flag!=(quality ? "--mesh-quality" : "--check-deck") && flag!="--json" &&
+                flag!="--gmsh-config" && flag!="--export-initial-vtu")
+                throw std::invalid_argument("Incompatible preflight option: "+flag);
+        if (same_path(o.initial_vtu,o.json))
+            throw std::invalid_argument("Initial VTU and JSON paths must differ");
         return o;
     }
     if (o.structural()) {
@@ -323,12 +341,14 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("d3plot precision and volume size require --d3plot");
     if (o.output.db_dt && !o.output.databases())
         throw std::invalid_argument("--db-dt requires --db-dir, --binout or --lsdyna-ascii-dir");
-    if (!o.output.restart_dir.empty() && o.deck.empty())
-        throw std::invalid_argument("--save-restart-deck requires --deck");
+    if (!o.output.restart_dir.empty() && (o.deck.empty() || deck_format(o.deck)!="lsdyna"))
+        throw std::invalid_argument("--save-restart-deck requires an LS-DYNA --deck");
     if (o.post_modal && o.json.empty()) o.json=o.eigout.empty() ? "eigout.json" : o.eigout+".json";
     o.output.checkpoint=o.save_ckpt;
     o.output.dynain=o.save_dynain;
-    o.output.deck_path=o.deck;
+    // sw3 can copy and rewrite only keyword decks. Other inputs export
+    // a standalone dynain snapshot, like the built-in structural models.
+    if (deck_format(o.deck)=="lsdyna") o.output.deck_path=o.deck;
     o.output.vtu=o.vtu;
     if (o.has("--sample-every")) o.output.sample_every=c.sample_every;
     if (same_path(o.csv, o.json))
@@ -394,8 +414,8 @@ void check_outputs(const Options& o,const std::string& dynain,const ImplicitConf
     if (!out.control_file.empty()) {
         if (o.save_ckpt.empty()) paths.emplace_back("openexplicit_sw1.bin");
         if (o.vtu.empty() && out.pvd.empty() && out.d3plot.empty()) paths.emplace_back("openexplicit_sw2.vtu");
-        if (!o.deck.empty() && restart.empty()) restart="openexplicit_sw3";
-        if (o.deck.empty() && o.save_dynain.empty()) paths.emplace_back("openexplicit_sw3.dynain");
+        if (!out.deck_path.empty() && restart.empty()) restart="openexplicit_sw3";
+        if (out.deck_path.empty() && o.save_dynain.empty()) paths.emplace_back("openexplicit_sw3.dynain");
     }
     if (!restart.empty()) {
         const char* const files[]={"dynain","base_model.k","continue_in_lsdyna.k","velocities.k"};
@@ -775,8 +795,7 @@ void peek_lines(std::string path) {
     std::cout << result.str() << "]}\n";
 }
 
-int report_deck(const Options& o) {
-    const auto report = check_k_deck(o.check_deck);
+int report_deck(const Options& o,const DeckCheckReport& report) {
     const auto& supported = report.supported;
     const auto& ignored = report.compat_ignored;
     const auto& blockers = report.unsupported_blockers;
@@ -800,13 +819,12 @@ int report_deck(const Options& o) {
     if (!o.json.empty() || o.json_stdout) {
         std::ofstream file;
         if (!o.json_stdout) {
-            for (const auto& path : report.files)
-                if (same_path(o.json,path)) throw std::invalid_argument("Cannot overwrite an input deck");
             file = output_file(o.json);
         }
         std::ostream& out = o.json_stdout ? std::cout : file;
         const auto memory = estimate_memory(report);
         out << "{\n  \"deck\": " << json_string(o.check_deck)
+            << ",\n  \"deck_format\": " << json_string(report.deck_format)
             << ",\n  \"raw_node_count\": " << report.raw_node_count
             << ",\n  \"raw_element_count\": " << report.raw_element_count
             << ",\n  \"raw_solid_count\": " << report.raw_solid_count
@@ -846,6 +864,97 @@ int report_deck(const Options& o) {
         if (file.is_open()) file.close();
     }
     return blockers.empty() ? 0 : 2;
+}
+
+void quality_json(std::ostream& out,const Options& o,const MeshQuality& q) {
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "{\n  \"deck\": " << json_string(o.check_deck)
+        << ",\n  \"deck_format\": " << json_string(deck_format(o.check_deck))
+        << ",\n  \"wave_speed_source\": \"" << q.wave_speed_source << "\""
+        << ",\n  \"total_elements\": " << q.total_elements
+        << ",\n  \"inverted_count\": " << q.inverted_count
+        << ",\n  \"poor_jacobian_count\": " << q.poor_jacobian_count
+        << ",\n  \"high_aspect_count\": " << q.high_aspect_count
+        << ",\n  \"min_dt_s\": " << q.min_dt_s
+        << ",\n  \"p05_dt_s\": " << q.p05_dt_s
+        << ",\n  \"median_dt_s\": " << q.median_dt_s
+        << ",\n  \"p95_dt_s\": " << q.p95_dt_s
+        << ",\n  \"max_dt_s\": " << q.max_dt_s
+        << ",\n  \"cfl_ratio_median_to_min\": " << q.cfl_ratio_median_to_min
+        << ",\n  \"dt2ms_recommendations\": [";
+    bool first=true;
+    for (const auto& r:q.dt2ms_recommendations) {
+        out << (first ? "" : ",") << "\n    {\"mass_budget_pct\": " << r.mass_budget_pct
+            << ", \"recommended_dt2ms_s\": " << r.recommended_dt2ms_s
+            << ", \"dt_target_s\": " << r.dt_target_s
+            << ", \"predicted_speedup\": " << r.predicted_speedup
+            << ", \"scaled_element_count\": " << r.scaled_element_count
+            << ", \"actual_added_mass_pct\": " << r.actual_added_mass_pct << '}';
+        first=false;
+    }
+    const auto rows=[&](const char* label,const std::vector<ElementQuality>& list,bool ranked) {
+        out << "],\n  \"" << label << "\": [";
+        for (std::size_t i=0;i<list.size();++i) {
+            const auto& e=list[i];
+            out << (i ? "," : "") << "\n    {\"eid\": " << e.eid << ", \"part_id\": " << e.part_id
+                << ", \"kind\": \"" << e.kind << "\", \"min_jacobian\": " << e.min_jacobian
+                << ", \"centroid\": [" << e.centroid.x << ", " << e.centroid.y << ", " << e.centroid.z << ']';
+            if (ranked) out << ", \"rank\": " << i+1 << ", \"dt_cfl_s\": " << e.dt_cfl_s
+                << ", \"char_length_m\": " << e.char_length_m << ", \"wave_speed_m_s\": " << e.wave_speed_m_s
+                << ", \"aspect_ratio\": " << e.aspect_ratio
+                << ", \"slowdown_vs_median\": " << q.median_dt_s/e.dt_cfl_s;
+            out << '}';
+        }
+    };
+    rows("top_cfl_bottlenecks",q.top_cfl_bottlenecks,true);
+    rows("inverted_elements",q.inverted_elements,false);
+    out << "]\n}\n";
+}
+
+int inspect_deck(const Options& o) {
+    const auto report=check_deck(o.check_deck,o.gmsh_config);
+    for (const auto& path:report.files)
+        if (same_path(o.json,path) || same_path(o.initial_vtu,path))
+            throw std::invalid_argument("Cannot overwrite input deck, include or configuration: "+path);
+    if (!o.has("--mesh-quality") || !report.unsupported_blockers.empty()) return report_deck(o,report);
+    const auto m=load_deck<double>(o.check_deck,nullptr,o.gmsh_config,DeckPurpose::Inspect);
+    const auto q=inspect_mesh_quality(m);
+    if (!o.initial_vtu.empty()) write_initial_vtu(o.initial_vtu,m,q);
+    // After creation equivalent() also recognizes case aliases of new files.
+    if (same_path(o.initial_vtu,o.json))
+        throw std::invalid_argument("Initial VTU and JSON paths must differ");
+    if (o.json_stdout) {
+        quality_json(std::cout,o,q);
+        return 0;
+    }
+    if (!o.json.empty()) {
+        auto out=output_file(o.json);
+        quality_json(out,o,q);
+        out.close();
+    }
+    std::cout << o.check_deck << "  " << report.deck_format << "  " << q.total_elements
+              << " deformable elements, wave speed from " << q.wave_speed_source << '\n'
+              << "Inverted: " << q.inverted_count << "  Jacobian < 0.2: " << q.poor_jacobian_count
+              << "  Aspect > 10: " << q.high_aspect_count << '\n';
+    for (const auto& e:q.inverted_elements)
+        std::cout << "  Inverted EID " << e.eid << " (" << e.kind << "), Jacobian " << e.min_jacobian << '\n';
+    if (q.top_cfl_bottlenecks.empty()) {
+        std::cout << "No positive wave CFL intervals. DT2MS estimates unavailable.\n";
+        return 0;
+    }
+    std::cout << "CFL seconds (min / p05 / median / p95 / max): " << q.min_dt_s << " / " << q.p05_dt_s
+              << " / " << q.median_dt_s << " / " << q.p95_dt_s << " / " << q.max_dt_s
+              << "  median/min " << q.cfl_ratio_median_to_min << "x\n";
+    for (const auto& r:q.dt2ms_recommendations)
+        std::cout << r.mass_budget_pct << "% budget: DT2MS " << r.recommended_dt2ms_s << " s, "
+                  << r.predicted_speedup << "x, " << r.scaled_element_count << " scaled, +"
+                  << r.actual_added_mass_pct << "% mass\n";
+    std::cout << "Top CFL bottlenecks\nRank  EID  PID  Kind  dt(s)  Jacobian  Aspect  Slowdown\n";
+    int rank=0;
+    for (const auto& e:q.top_cfl_bottlenecks)
+        std::cout << ++rank << "  " << e.eid << "  " << e.part_id << "  " << e.kind << "  " << e.dt_cfl_s
+                  << "  " << e.min_jacobian << "  " << e.aspect_ratio << "  " << q.median_dt_s/e.dt_cfl_s << "x\n";
+    return 0;
 }
 
 template<class T, class Emit>
@@ -985,6 +1094,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         emit("ramp_s",c.ramp);
     } else {
         emit("deck",json_string(o.deck));
+        emit("deck_format",json_string(deck_format(o.deck)));
         emit("title",json_string(info.title));
         emit("raw_node_count",info.raw_node_count);
         emit("rigid_solid_count",info.rigid_solid_count);
@@ -1143,7 +1253,7 @@ void run_structural(Options o) {
     double parse_s = 0;
     const auto& a = o.config;
     if (!o.deck.empty()) {
-        m = load_k_deck<T>(o.deck,&info);
+        m = load_deck<T>(o.deck,&info,o.gmsh_config);
         parse_s = elapsed();
     } else {
         RCColumnSpec spec;
@@ -1238,7 +1348,7 @@ int main(int argc, char** argv) {
             report_hardware(options.json_stdout);
             return 0;
         }
-        if (!options.check_deck.empty()) return report_deck(options);
+        if (!options.check_deck.empty()) return inspect_deck(options);
         if (options.structural()) {
             if (options.precision=="fp32") run_structural<float>(options);
             else run_structural<double>(options);
