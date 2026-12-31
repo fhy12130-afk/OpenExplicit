@@ -32,7 +32,8 @@ FHY_HD inline bool fails(const Material<T>& m, const State<T>& h, double time,
     if (damage || e.strains()) {
         const auto v=strain(x,ref,n);
         if (damage && (m.cscm->erode==1 || v.x>=m.cscm->erode-1)) return true;
-        const bool plastic=m.model==MaterialModel::J2Plastic || m.model>=MaterialModel::JohnsonCook || m.cscm;
+        const bool plastic=m.model==MaterialModel::J2Plastic || m.cscm ||
+            (m.model>=MaterialModel::JohnsonCook && m.model<=MaterialModel::GeologicCap);
         hits+=strain_hits(e,v,plastic ? double(h.epsp) : -1.);
     }
     return hits>=e.ncs;

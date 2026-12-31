@@ -88,10 +88,15 @@
 - [x] Johnson–Cook 实体、壳与梁，三种独立 EOS，以及土与泡沫、Mohr–Coulomb、Drucker–Prager 和地质盖帽实体。
 - [x] 完成 macOS AppleClang（17/17 CTest + ASan/UBSan）、Ubuntu GCC 13 `-Werror` 与 NVIDIA RTX 4080（MSVC `/W4` + NVCC 12.1 零告警、CPU↔CUDA `FP64/FP32` 6 位有效数字一致）全平台[解析与工程回归](STRUCTURAL.md#m13-verification)，覆盖 Taylor 杆、薄板侵彻、重力预压后桩土侧向加载与重启。
 
-## M14–M16 · v2.0 Kernel-First 路线
+## M14 · 超弹性、泡沫、复合材料和脆性损伤（`v1.7.0`）
+
+- [x] 接入有限变形橡胶实体与壳、压溃和低密度泡沫、正交裂缝脆性损伤，以及 1–16 层复合材料壳。
+- [x] 支持显式与 M12 隐式求解、结构检查点 v6、dynain 和原尺度输出。新增[支座循环剪切](examples/m14_lrb_rubber.k)与[层合板冲击](examples/m14_cfrp_impact.k)算例。
+- [x] AppleClang Release 18/18、M14 ASan/UBSan 与 Ubuntu `g++ 13.3 -Wall -Wextra -Wpedantic -Werror` 零告警通过，Windows MSVC 与 CUDA 12.1 由 CI 自动编译验证。[验证说明](STRUCTURAL.md#m14-history-and-verification)区分了有限体积模量与严格不可压解。
+
+## M15–M16 · v2.0 Kernel-First 路线
 
 优先在 CLI 内核逐段打通广谱材料/EOS 与多物理场并通过真实 LS-DYNA R12 盲测对账，最后以 Tauri v2 桌面端完成 Windows / Linux / macOS 三端零门槛打包发布。
 
-- [ ] **M14 · `v1.7.0`** 超弹性橡胶（`*MAT_027/077_O`）、吸能泡沫（`*MAT_063/057`）、复合材料层合壳（`*MAT_054/055` + `*PART_COMPOSITE`）与脆性损伤（`*MAT_096`）。
 - [ ] **M15 · `v1.9.0`** 热-力双向耦合（绝热温升 + 隐式向后欧拉热传导 + 热膨胀 + 温度折减 + `thout`）与饱和岩土孔压-有效应力耦合（Biot $u$-$p$）。
 - [ ] **M16 · `v2.0.0`** 动态 CUDA 插件拆分（`openexplicit_cuda.{dll,so}`，无 N 卡零崩溃退回 CPU）与 **OpenExplicit Desktop**（Tauri v2 类 LS-Run 跨平台软件，三端安装包自动发布）。

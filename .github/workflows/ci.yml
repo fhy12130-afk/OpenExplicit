@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite (M1–M13)
+      - name: Run full CTest suite (M1–M14)
         run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: CLI smoke test (decks, native databases, live control and restart)
@@ -65,7 +65,21 @@ jobs:
           assert soil["implicit_steps"] > 0 and soil["solver_phase"] == "explicit"
           assert soil["max_solid_epsp"] > 0
           PYTHON
-          for name in eos history_pool material_dispatch johnson_cook geotech; do
+          mkdir -p ci_m14
+          for name in m14_lrb_rubber m14_cfrp_impact; do
+            "$BIN" --check-deck "examples/$name.k"
+            "$BIN" --deck "examples/$name.k" --threads 2 --json "ci_m14/$name.json" --vtu "ci_m14/$name.vtu"
+          done
+          "$PY" - <<'PYTHON'
+          import json, pathlib
+          root = pathlib.Path("ci_m14")
+          bearing = json.loads((root/"m14_lrb_rubber.json").read_text())
+          impact = json.loads((root/"m14_cfrp_impact.json").read_text())
+          assert bearing["implicit_steps"] > 0 and bearing["max_solid_epsp"] > 0
+          assert 0 < impact["eroded_shells"] < impact["shell_count"]
+          assert impact["contact_interfaces"][0]["peak_abs_n"][2] > 0
+          PYTHON
+          for name in eos history_pool material_dispatch johnson_cook geotech hyperelastic foam composite brittle; do
             if [ "${{ runner.os }}" != "Windows" ]; then
               printf '#include "common/%s.hpp"\n' "$name" | c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Isrc -x c++ -fsyntax-only -
             fi
@@ -204,7 +218,7 @@ jobs:
       - name: Compile device code and link CUDA test branches
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPENEXPLICIT_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
-          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech
+          cmake --build build --parallel 2 --target fhy_gpu openexplicit test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart test_m12_implicit_modal_state test_m13_eos_jc_geotech test_m14_hyper_foam_composite
 
   sanitizers:
     name: AppleClang (${{ matrix.sanitizer }})

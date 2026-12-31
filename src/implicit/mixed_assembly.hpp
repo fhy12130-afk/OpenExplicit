@@ -331,13 +331,22 @@ struct Assembly {
         const auto law=m.shell_jc.find(int(e));
         if (law!=m.shell_jc.end())
             jc={&law->second,next.history_view().point(m.solid.element_count()+int(m.beams.size()+e),5),next.step.time};
-        const double shell_dt=advance_shell(h,mid,v,omega,dt,state,alive,f,table,&hg,jc);
+        const int offset=m.solid.element_count()+int(m.beams.size()+e);
+        ShellLaw<T> section{};
+        const auto laminate=m.laminates.find(int(e));
+        const auto rubber=m.shell_rubber.find(int(e));
+        if (laminate!=m.laminates.end()) section.laminate=&laminate->second;
+        if (rubber!=m.shell_rubber.end()) section.rubber=&rubber->second;
+        const int width=section.laminate ? Laminate::slots : section.rubber ? 9 : 0;
+        section.history=next.history_view().point(offset,width);
+        section.fraction=nonlinear ? .5 : 0.;
+        const double shell_dt=advance_shell(h,mid,v,omega,dt,state,alive,f,table,&hg,jc,section);
         stable=std::min(stable,shell_dt);
         if (!(shell_dt>0))
             throw implicit_detail::InvalidGeometry();
         // The midpoint strain increment is objective under a rigid spin.
         // Evaluate virtual work with gradients at the trial configuration.
-        if (nonlinear && dt>0 && !(advance_shell(h,x,v,omega,0,state,alive,f,table,nullptr,jc)>0))
+        if (nonlinear && dt>0 && !(advance_shell(h,x,v,omega,0,state,alive,f,table,nullptr,jc,section)>0))
             throw implicit_detail::InvalidGeometry();
         for (int a=0;a<h.count;++a) resistance(h.node[a],f.force[a],f.moment[a]);
         if (setup && e<setup->shell_force.size()) setup->shell_force[e]=f;
@@ -347,7 +356,15 @@ struct Assembly {
             ShellForces<T> start{};
             Vec<T> xold[4]{};
             for (int a=0;a<h.count;++a) xold[a]=mid[a]*T(2)-x[a];
-            advance_shell(h,xold,v,omega,0,prior,live,start,table);
+            auto initial=section;
+            T copy[Laminate::capacity*Laminate::slots]{};
+            if (width) {
+                initial.history={copy,h.nip};
+                const auto before=old.point(offset,width);
+                for (int k=0;k<h.nip;++k) for (int j=0;j<width;++j)
+                    initial.history.ip(k)[j]=before.ip(k)[j];
+            }
+            advance_shell(h,xold,v,omega,0,prior,live,start,table,nullptr,{},initial);
             double work=0;
             for (int a=0;a<h.count;++a)
                 work+=.5*dt*(dot(f.force[a]+start.force[a],v[a]-v[0])+
@@ -362,10 +379,11 @@ struct Assembly {
         double sx=0,sy=0,txy=0;
         bool yielding=false;
         for (int k=0;k<h.nip;++k) {
-            const auto& p=state.ip[k];
+            const auto p=shell_point(m,next,int(e),k);
             if (h.mat.failed(p.epsp)) continue;
-            yielding|=!jc.law && p.epsp>committed.ip[k].epsp;
-            const double w=.5*h.h*g.area*shell_detail::layer(h.nip,k,h.lobatto).w;
+            yielding|=!width && !jc.law && p.epsp>committed.ip[k].epsp;
+            const double thickness=section.rubber ? h.h*double(section.history.ip(k)[8]) : h.h;
+            const double w=.5*thickness*g.area*shell_rule(h,k,section.laminate).w;
             sx+=w*p.stress[0]; sy+=w*p.stress[1]; txy+=w*p.stress[3];
         }
         for (int a=0;a<h.count;++a) for (int b=0;b<h.count;++b) {
@@ -383,7 +401,21 @@ struct Assembly {
         elastic.mat.etan=0;
         ShellState<T> virgin{};
         virgin.area=state.area;
-        for (int k=0;k<h.nip;++k) {
+        // Freeze the current degradation for laminate tangent columns.
+        // Rubber uses the spatial tangent with sigma_zz condensed out.
+        double c[9][6][6]{};
+        auto linear=section;
+        linear.tangent=true;
+        if (section.rubber) {
+            for (int k=0;k<h.nip;++k) {
+                double F[9]{};
+                for (int i=0;i<9;++i) F[i]=section.history.ip(k)[i];
+                if (!rubber_tangent(*section.rubber,F,c[k]) || !(c[k][2][2]>0.))
+                    throw implicit_detail::InvalidGeometry();
+            }
+            linear.modulus=c;
+        }
+        if (!width) for (int k=0;k<h.nip;++k) {
             if (h.mat.failed(state.ip[k].epsp)) virgin.ip[k].epsp=state.ip[k].epsp;
             // The unit-response test must omit failed layers without
             // evolving the committed JC state or yielding an intact layer.
@@ -406,8 +438,18 @@ struct Assembly {
                 auto& arg=j%6<3 ? dv[a] : dw[a];
                 arg=arg+basis<T>(j%3)*(sign*delta*(yielding ? idt : T(1)));
                 ShellForces<T> response{};
+                T layers[Laminate::capacity*Laminate::slots]{};
+                if (section.laminate) {
+                    linear.history={layers,h.nip};
+                    for (int k=0;k<h.nip;++k) {
+                        const auto current=section.history.ip(k);
+                        auto column=linear.history.ip(k);
+                        column[ply_detail::dead]=current[ply_detail::dead];
+                        column[ply_detail::em_t]=T(ply_detail::degraded(current));
+                    }
+                }
                 advance_shell(yielding ? h : elastic,yielding ? mid : x,dv,dw,
-                              yielding ? dt : 1.,test,live,response,table);
+                              yielding ? dt : 1.,test,live,response,table,nullptr,{},linear);
                 if (yielding && nonlinear) advance_shell(h,x,dv,dw,0,test,live,response,table);
                 for (int i=0;i<6*h.count;++i) {
                     const auto force=i%6<3 ? response.force[i/6] : response.moment[i/6];

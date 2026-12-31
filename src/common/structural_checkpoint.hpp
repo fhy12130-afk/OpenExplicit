@@ -22,6 +22,19 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     add(m.cfg.material);
     for (const auto& entry:m.beam_jc) { add('j'); add(entry.first); add(entry.second); }
     for (const auto& entry:m.shell_jc) { add('J'); add(entry.first); add(entry.second); }
+    for (const auto& entry:m.shell_rubber) { add('R'); add(entry.first); add(entry.second); }
+    for (const auto& entry:m.laminates) {
+        const auto& l=entry.second;
+        add('L'); add(entry.first); add(l.count); add(l.thickness);
+        for (int k=0;k<l.count;++k) {
+            const auto& p=l.layers[k];
+            add(p.mid); add(p.thickness); add(p.degrees); add(p.c); add(p.s); add(p.center);
+            const auto& a=p.mat;
+            add(a.tsai_wu); add(a.rho); add(a.ea); add(a.eb); add(a.prba);
+            add(a.gab); add(a.gbc); add(a.gca); add(a.xt); add(a.xc); add(a.yt); add(a.yc);
+            add(a.sc); add(a.beta); add(a.tfail); add(a.dfailt); add(a.dfailc); add(a.dfailm); add(a.dfails);
+        }
+    }
     for (const auto& entry:m.initial_solid_ext) { add('X'); add(entry.first); field(entry.second); }
     for (const auto& entry:m.initial_beam_ext) { add('Y'); add(entry.first); field(entry.second); }
     for (const auto& entry:m.initial_shell_ext) { add('Z'); add(entry.first); field(entry.second); }
@@ -212,7 +225,8 @@ inline std::size_t pulse_count(const AppliedLoads& applied) {
 
 template<class T>
 int allocate_history(HistoryPool<T>& s,const StructuralModel<T>& m,bool layout_only=false) {
-    bool needed=!m.beam_jc.empty() || !m.shell_jc.empty() || m.cfg.history_size();
+    bool needed=!m.beam_jc.empty() || !m.shell_jc.empty() || !m.laminates.empty() ||
+                !m.shell_rubber.empty() || m.cfg.history_size();
     for (const auto& law:m.solid_materials) needed=needed || law.history_size();
     if (!needed) return 0;
     const int es=m.solid.element_count(), eb=int(m.beams.size());
@@ -221,7 +235,7 @@ int allocate_history(HistoryPool<T>& s,const StructuralModel<T>& m,bool layout_o
         e-=es;
         if (e<eb) return {m.beam_jc.count(e) ? 5 : 0,m.beams[e].mat.fiber_count()};
         e-=eb;
-        return {m.shell_jc.count(e) ? 5 : 0,m.shells[e].nip};
+        return {shell_history_width(m,e),m.shells[e].nip};
     },layout_only);
 }
 

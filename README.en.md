@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.5.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.7.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit is a C++17 implicit and explicit finite element solver for impact, 
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
-## Architecture & Features (v1.5.0)
+## Architecture & Features (v1.7.0)
 
 ```mermaid
 flowchart TD
@@ -40,6 +40,19 @@ flowchart TD
     Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
+```
+
+### M14 cyclic bearing and laminate impact
+
+The [bearing example](examples/m14_lrb_rubber.k) combines Mooney–Rivlin and Ogden rubber layers, a guided steel shim and a yielding lead plug. A prescribed axial shortening is held during cyclic shear. The [impact example](examples/m14_cfrp_impact.k) drives a guided rigid striker at 150 m/s into a clamped cross-ply CFRP plate and tracks matrix and fiber failure by ply.
+
+Rubber also works in shells. Solids support crushable foam, low-density foam and brittle cracking. Composite shells accept thickness, angle and material for 1–16 plies. See the [card layouts, history fields and validation limits](STRUCTURAL.md#m14-finite-strain-and-layered-shells).
+
+```sh
+./build/openexplicit --check-deck examples/m14_lrb_rubber.k
+./build/openexplicit --deck examples/m14_lrb_rubber.k --vtu bearing.vtu --json bearing.json
+./build/openexplicit --deck examples/m14_cfrp_impact.k --d3plot impact/d3plot --vtu impact.vtu
+ctest --test-dir build -R test_m14_hyper_foam_composite --output-on-failure
 ```
 
 ### M13 impact and soil–structure interaction
@@ -270,6 +283,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M11 / v1.1.0** adds native LS-DYNA databases, a dynamic stage package, live controls and the Case 09/12 audit.
 - [x] **M12 / v1.3.0** adds implicit statics and dynamics, modal and buckling analysis, in-memory phase transfer and post-impact frequencies.
 - [x] **M13 / v1.5.0** adds Johnson–Cook, three independent equations of state, four soil models and optional history storage.
+- [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
 
 ---
 

@@ -124,7 +124,10 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
     }
     if (c.history_size()) {
         if (c.material==MaterialModel::JohnsonCook) hash.add(&c.extended().jc,sizeof(c.extended().jc));
-        if (c.material>=MaterialModel::SoilFoam) {
+        if (rubber_model(c.material)) hash.add(&c.extended().rubber,sizeof(RubberConfig));
+        if (foam_model(c.material)) hash.add(&c.extended().foam,sizeof(FoamConfig));
+        if (c.material==MaterialModel::BrittleDamage) hash.add(&c.extended().brittle,sizeof(BrittleConfig));
+        if (c.material>=MaterialModel::SoilFoam && c.material<=MaterialModel::GeologicCap) {
             // Exclude any alignment padding following the final int.
             hash.add(&c.extended().geo,offsetof(GeotechConfig,nplot)+sizeof(c.extended().geo.nplot));
         }

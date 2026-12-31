@@ -352,13 +352,13 @@ class D3plotWriter {
         const auto scalar=[&](int k) {
             if (law!=m.shell_jc.end() && law->second.deletable())
                 return s.ext_value(m.solid.element_count()+int(m.beams.size())+i,k,1);
-            return h.ip[k].epsp;
+            return shell_point(m,s,i,k).epsp;
         };
         const auto write_layer=[&](int k,bool average=false) {
-            auto p=h.ip[k];
+            auto p=shell_point(m,s,i,k);
             p.epsp=scalar(k);
             if (average) {
-                for (int j=0; j<6; ++j) p.stress[j]=T(.5)*(p.stress[j]+h.ip[0].stress[j]);
+                for (int j=0; j<6; ++j) p.stress[j]=T(.5)*(p.stress[j]+shell_point(m,s,i,0).stress[j]);
                 p.epsp=T(.5)*(p.epsp+scalar(0));
             }
             const auto& r=g.frame;
@@ -370,19 +370,30 @@ class D3plotWriter {
         for (int j=1; j<e.nip-1; ++j) if (j!=mid) write_layer(j);
         out.zeros(7*(layers-std::max(e.nip,3)));
 
+        const auto laminate=m.laminates.find(i);
+        const int global=m.solid.element_count()+int(m.beams.size())+i;
+        const bool rubber=m.shell_rubber.count(i)!=0;
+        double current_thickness=0.;
         V bending{}, shear{}, membrane{};
         for (int k=0; k<e.nip; ++k) {
-            const auto q=shell_detail::layer(e.nip,k,e.lobatto);
-            if (e.mat.failed(h.ip[k].epsp)) continue;
-            const auto& p=h.ip[k].stress;
-            const double w=.5*e.h*q.w;
+            const auto q=shell_rule(m,i,k);
+            const double thickness=rubber ? e.h*double(s.ext_value(global,k,8)) : double(e.h);
+            current_thickness+=.5*thickness*q.w;
+            const auto point=shell_point(m,s,i,k);
+            if (e.mat.failed(point.epsp)) continue;
+            const auto& p=point.stress;
+            const double w=.5*thickness*q.w;
             const auto f=V{p[0],p[1],p[3]}*w;
-            bending=bending+f*(.5*e.h*q.z);
+            bending=bending+f*(.5*thickness*q.z);
+            if (laminate!=m.laminates.end()) {
+                const auto history=s.point(global,Laminate::slots).ip(k);
+                bending=bending+ply_detail::intrinsic(laminate->second.layers[k],history)*w;
+            }
             membrane=membrane+f;
             shear=shear+V{p[5],p[4],0}*(w*std::sqrt(e.shrf));
         }
         out.xyz(bending); out.real(shear.x); out.real(shear.y); out.xyz(membrane);
-        out.real(e.h); out.zeros(2);
+        out.real(rubber ? current_thickness : e.h); out.zeros(2);
         const auto& d=s.dynamics;
         const double work=d.shells.empty() ? 0. : d.shells.at(i)-(d.hg.empty() ? 0. : d.hg.at(i));
         out.real(h.area>0 ? work/(h.area*e.h) : 0.);

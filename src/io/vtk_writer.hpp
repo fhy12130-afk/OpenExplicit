@@ -47,15 +47,17 @@ Cell line(int pid, bool alive, const BeamState<T>& b, const BeamMaterial<T>& m) 
 }
 
 template<class T>
-Cell shell(int pid, bool alive, const ShellState<T>& s, int nip, bool lobatto) {
+Cell shell(int pid,const StructuralModel<T>& m,const StructuralState<T>& s,int e) {
+    const bool alive=s.shell_alive[e]!=0;
+    const int nip=m.shells[e].nip;
     Cell out{pid,int(alive),0,0,0};
     for (int i=0; i<nip; ++i) {
-        const auto& ip=s.ip[i];
+        const auto ip=shell_point(m,s,e,i);
         out.damage=std::max(out.damage,double(ip.epsp));
         if (!alive) continue;
         const double x=ip.stress[0], y=ip.stress[1];
         const double xy=ip.stress[3], yz=ip.stress[4], zx=ip.stress[5];
-        const double w=.5*shell_detail::layer(nip,i,lobatto).w;
+        const double w=.5*shell_rule(m,e,i).w;
         out.pressure-=w*(x+y)/3;
         out.mises+=w*std::sqrt(x*x+y*y-x*y+3*(xy*xy+yz*yz+zx*zx));
     }
@@ -207,7 +209,7 @@ void write_vtk_unstructured(const std::string& path, const StructuralModel<T>& m
         e-=m.discrete.size();
         if (e<m.shells.size())
             return vtk_detail::shell(m.shell_part_id.empty()?3:m.shell_part_id.at(e),
-                                     s.shell_alive[e]!=0,s.shell_state[e],m.shells[e].nip,m.shells[e].lobatto);
+                                     m,s,int(e));
         return vtk_detail::Cell{0,1,0,0,0};
     };
     vtk_detail::write(path,m.solid,m.beam_x,m.beams,node,cell,&m);

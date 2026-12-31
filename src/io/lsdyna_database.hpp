@@ -305,7 +305,7 @@ private:
             h.tags["nip"].push_back(el.nip);
             h.tags["iop"].push_back(2);
             for (int j=0;j<el.nip;++j) {
-                const auto& p=s.shell_state[i].ip[j];
+                const auto p=shell_point(m,s,int(i),j);
                 stress(h,p.stress,p.epsp,s.shell_alive[i]!=0);
                 h.add("plastic_strain",p.epsp);
             }

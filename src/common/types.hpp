@@ -57,7 +57,18 @@ FHY_HD inline int solid_corners(SolidForm form) {
            form==SolidForm::Wedge6_2Pt ? 6 :
            form==SolidForm::Hex8_1Pt || form==SolidForm::Hex8_8Pt ? 8 : 0;
 }
-enum class MaterialModel { Elastic, J2Plastic, KCConcrete, CSCM, JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap };
+enum class MaterialModel { Elastic, J2Plastic, KCConcrete, CSCM, JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap,
+                           MooneyRivlin, Ogden, CrushableFoam, LowDensityFoam, BrittleDamage };
+
+FHY_HD inline bool rubber_model(MaterialModel m) {
+    return m==MaterialModel::MooneyRivlin || m==MaterialModel::Ogden;
+}
+FHY_HD inline bool foam_model(MaterialModel m) {
+    return m==MaterialModel::CrushableFoam || m==MaterialModel::LowDensityFoam;
+}
+FHY_HD inline bool finite_solid(MaterialModel m) {
+    return rubber_model(m) || foam_model(m) || m==MaterialModel::BrittleDamage;
+}
 enum class LoadProfile { Monotonic, Cyclic };
 
 // All quantities use SI units. Reactions are positive in compression.

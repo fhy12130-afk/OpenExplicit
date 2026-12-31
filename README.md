@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v1.5.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v1.7.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20GPU-7c3aed)
@@ -24,7 +24,7 @@ OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它读取 LS-DY
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
-## 核心架构与已落地特性（v1.5.0）
+## 核心架构与已落地特性（v1.7.0）
 
 ```mermaid
 flowchart TD
@@ -40,6 +40,19 @@ flowchart TD
     Implicit --> Eigen["eigout · CSV · d3eigv"]
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
+```
+
+### M14 支座循环剪切与层合板冲击
+
+[铅芯橡胶支座](examples/m14_lrb_rubber.k)用 Mooney–Rivlin 和 Ogden 实体描述两层橡胶，钢垫片两面同步导向。顶板预压后保持竖向位移，水平往复剪切，铅芯塑性变形产生滞回。[层合板冲击](examples/m14_cfrp_impact.k)用 150 m/s 刚性冲头撞击四边固支的碳纤维板，逐层跟踪基体与纤维破坏。
+
+橡胶也可用于壳单元。实体支持压溃泡沫、低密度泡沫和脆性损伤。复合壳可指定 1–16 层的厚度、角度和材料。详见[材料卡、历史变量与验证范围](STRUCTURAL.md#m14-finite-strain-and-layered-shells)。
+
+```sh
+./build/openexplicit --check-deck examples/m14_lrb_rubber.k
+./build/openexplicit --deck examples/m14_lrb_rubber.k --vtu bearing.vtu --json bearing.json
+./build/openexplicit --deck examples/m14_cfrp_impact.k --d3plot impact/d3plot --vtu impact.vtu
+ctest --test-dir build -R test_m14_hyper_foam_composite --output-on-failure
 ```
 
 ### M13 高速冲击与桩土相互作用
@@ -391,6 +404,7 @@ OpenExplicit/
 - [x] **M11 / v1.1.0** 增加 LS-DYNA 原生数据库、动态接续包、运行控制与第 09、12 例复核。
 - [x] **M12 / v1.3.0** 增加隐式静动力、模态与屈曲分析、隐显式内存切换及损伤后频率对比。
 - [x] **M13 / v1.5.0** 增加 Johnson–Cook、三种独立 EOS、四种岩土材料及按需分配的扩展历史。
+- [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
 
 ---
 

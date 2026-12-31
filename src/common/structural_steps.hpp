@@ -105,6 +105,8 @@ struct View {
     const StrengthEos* extensions;
     const SectionLaw* section_laws;
     const int* section_ids;
+    const Laminate* laminates;
+    const RubberConfig* shell_rubber;
     FHY_HD jc_detail::Section<T> section(int i) const {
         if (!section_ids || section_ids[i]<0) return {};
         return {section_laws+section_ids[i],history.point(es+i,5),clock->step.time};
@@ -358,7 +360,7 @@ struct View {
             const auto g = solid_geometry(kind,x);
             Vec<T> ref[8]{};
             const bool check=mat.check_failure();
-            if (mat.enable_erosion || check)
+            if (mat.enable_erosion || check || finite_solid(mat.model))
                 for (int a=0; a<8; ++a) if (a<count) ref[a] = solid.x[corners[a*es+e]]-solid.x[r];
             if (mat.enable_erosion) {
                 if (solid_erodes(kind,x,ref,g.volume,h.kc.V0,mat.voleps,mat.mxeps)) {
@@ -374,7 +376,7 @@ struct View {
                         pressure.average(e,es) : Vec<double>{};
                     const double speed = advance_solid<T,Extended>(kind,x,v,g,mat,clock->step.dt,h,f,
                         ip ? ip+ip_offset[e] : nullptr,projected.x,projected.y,
-                        check ? ref : nullptr,clock->step.time,ext);
+                        (check || finite_solid(mat.model)) ? ref : nullptr,clock->step.time,ext);
                     if (check && (h.failed || (!solid_extra_ips(kind) &&
                         erosion_detail::fails(mat,h,clock->step.time,x,solid_geometry(kind,ref),count)))) {
                         erosion_detail::remove(h);
@@ -447,10 +449,20 @@ struct View {
         }
         ShellForces<T> f{};
         jc_detail::Section<T> jc{};
-        if constexpr (Extended) jc=section(eb+e);
+        ShellLaw<T> law{};
+        if constexpr (Extended) {
+            const int id=section_ids[eb+e];
+            if (id>=0) jc=section(eb+e);
+            else if (id<-1) {
+                const int index=(-id)/2-1;
+                if (id%2==0) law.laminate=laminates+index;
+                else law.rubber=shell_rubber+index;
+                law.history=history.point(es+eb+e,law.laminate ? Laminate::slots : 9);
+            }
+        }
         const bool live=shell_alive[e]!=0;
         const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves,
-                                      dynamics.hg ? dynamics.hg+e : nullptr,jc);
+                                      dynamics.hg ? dynamics.hg+e : nullptr,jc,law);
         if (dynamics.shells) for (int a=0; a<h.count; ++a) {
             const auto& old=shell_force[e];
             dynamics.shells[e]+=.5*clock->step.dt*(dot(f.force[a]+old.force[a],v[a]-v[0])+

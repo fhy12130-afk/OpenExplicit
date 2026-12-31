@@ -2,7 +2,7 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. The CLI uses this solver for `--rc-column` and `--deck`.
 
-## v1.5.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v1.7.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -42,6 +42,7 @@ Use commas to preserve empty columns or supply fixed-width fields. Most numeric 
 | `*INCLUDE`, `*INCLUDE_PATH`, `*INCLUDE_PATH_RELATIVE` | One path per line, optionally quoted. Search the including directory first, then added paths in order. A relative `*INCLUDE_PATH` in a child also adds the path relative to the top-level directory. Active include cycles fail. |
 | `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
 | `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
+| `*PART_COMPOSITE` | Optional title, `PID,ELFORM,SHRF,0,0,HGID` then 1–16 centered shell plies. See [ply cards](#ply-cards-and-failure). |
 | `*PART` | Optional heading followed by `PID,SECID,MID,EOSID,HGID`. Supply section and material definitions for active parts. |
 | `*SET_NODE`, `*SET_NODE_LIST`, `*SET_PART`, `*SET_PART_LIST`, `*SET_BEAM`, `*SET_BEAM_LIST`, `*SET_SHELL`, `*SET_SHELL_LIST`, `*SET_SOLID`, `*SET_SOLID_LIST` | SID on the first card, then lists of external IDs. Zero is padding. Repeated blocks for a given set append members. |
 | `*SET_SEGMENT`, `*SET_SEGMENT_LIST` | SID, then one ordered face per line. Use three or four NIDs, repeating N3 or omitting N4 for a triangle. Two NIDs can select a tied slave edge. |
@@ -75,7 +76,7 @@ Use `SECID,ELFORM` on solid sections, `SECID,ELFORM,SHRF,NIP` on shells and `SEC
 
 ### Materials and failure
 
-Each pair of names on one row denotes the same law. Use MAT_001, MAT_003, MAT_015 or MAT_024 for deformable beams of forms 1–3 and for shells. Solids also support K&C, CSCM and four geotechnical models. See [M13 card layouts and conventions](#m13-materials-and-equations-of-state) and [materials and erosion](#materials-and-erosion) for rate laws, damage criteria and units.
+MAT_001, MAT_003, MAT_015 and MAT_024 are available for deformable beams of forms 1–3 and for shells. Shells also support rubber and orthotropic plies. Solids support rubber, foams, brittle damage, K&C, CSCM and four geotechnical models. See [M14 finite strain and layered shells](#m14-finite-strain-and-layered-shells) for material assumptions and limits. See [M13 card layouts and conventions](#m13-materials-and-equations-of-state) and [materials and erosion](#materials-and-erosion) for rate laws, damage criteria and units.
 
 | Supported keyword or alias | Card convention |
 |---|---|
@@ -90,6 +91,12 @@ Each pair of names on one row denotes the same law. Use MAT_001, MAT_003, MAT_01
 | `*MAT_MOHR_COULOMB`, `*MAT_173` | Principal stress return with non-associated dilation and optional tensile cutoff. |
 | `*MAT_DRUCKER_PRAGER`, `*MAT_193` | Smooth cone and apex. See the [pressure convention](#geotechnical-solids). |
 | `*MAT_GEOLOGIC_CAP_MODEL`, `*MAT_025` | Shear envelope, tension cutoff and hardening elliptical cap. |
+| `*MAT_MOONEY-RIVLIN_RUBBER`, `*MAT_027` | `MID,RO,PR,A,B` for solids and shells. |
+| `*MAT_OGDEN_RUBBER`, `*MAT_077_O` | `MID,RO,PR,N / MU1,…,MUN / ALPHA1,…,ALPHAN` for solids and shells. |
+| `*MAT_CRUSHABLE_FOAM`, `*MAT_063` | `MID,RO,E,0,LCID,TSC,DAMP` for solids. Optional rate curve ID on the next line. |
+| `*MAT_LOW_DENSITY_FOAM`, `*MAT_057` | `MID,RO,E,LCID,TC,HU,0,DAMP / SHAPE` for solids. |
+| `*MAT_ENHANCED_COMPOSITE_DAMAGE`, `*MAT_054`, `*MAT_055` | [Orthotropic shell plies](#ply-cards-and-failure) with Chang–Chang or Tsai–Wu matrix interaction. |
+| `*MAT_BRITTLE_DAMAGE`, `*MAT_096` | `MID,RO,E,PR,FN,FS,GF,BETA / 0,0,0,0,0,0,FC` for solids. |
 | `*EOS_LINEAR_POLYNOMIAL`, `*EOS_GRUNEISEN`, `*EOS_TABULATED_COMPACTION` | Independent solid pressure via [EOSID](#independent-solid-eos). |
 | `*MAT_ADD_EROSION` | Solids and Johnson–Cook sections. MID, EXCL, MXPRES, MNEPS, EFFEPS, VOLEPS, NUMFIP, NCS / MNPRES, SIGP1, SIGVM, MXEPS, EPSSH, SIGTH, IMPULSE, FAILTM. Leave SIGTH and IMPULSE inactive. NCS=1…10 counts concurrent criteria. |
 | `*MAT_RIGID`, `*MAT_020` | `MID,RO,E,PR` / `CMO,CON1,CON2`. Rigid solids, beams and shells contribute mass and inertia. CMO=0 gives no locks. CMO=1 uses global locks described below. |
@@ -174,11 +181,75 @@ The selection card is `SSID,MSID,SSTYP,MSTYP,SBOXID,MBOXID,SPR,MPR`. Types 0…5
 | `*DATABASE_HISTORY_SOLID`, `*DATABASE_HISTORY_SOLID_SET`, `*DATABASE_HISTORY_BEAM`, `*DATABASE_HISTORY_BEAM_SET`, `*DATABASE_HISTORY_SHELL`, `*DATABASE_HISTORY_SHELL_SET` | Lists of EIDs or corresponding set IDs for elout. Direct and expanded selections are combined and deduplicated. |
 | `*DATABASE_CROSS_SECTION_PLANE` | `PSID,X1,Y1,Z1,X2,Y2,Z2`. Normal points from the first point to the second. PSID=0 includes the whole model. Coincident legacy Y cuts may merge. |
 | `*INTERFACE_SPRINGBACK_LSDYNA` | Requests whole-model ASCII `dynain` at termination, including when no data card follows. `--save-dynain` overrides the destination. |
-| `*INITIAL_STRESS_SOLID` | `EID,NINT,NHISV,LARGE,IVEFLG`. NINT=1, 2 or 8. For NHISV=0/1 the reader imports stress and effective plastic strain and skips the optional extra slot. History layouts 5, 8 (IVEFLG=1) and 28 carry J2, K&C and CSCM state. [M13 fields](#history-restart-and-output) extend NHISV per point. |
+| `*INITIAL_STRESS_SOLID` | `EID,NINT,NHISV,LARGE,IVEFLG`. NINT=1, 2 or 8. For NHISV=0/1 the reader imports stress and effective plastic strain and skips the optional extra slot. History layouts 5, 8 (IVEFLG=1) and 28 carry J2, K&C and CSCM state. [M13 fields](#history-restart-and-output) and [M14 fields](#m14-history-and-verification) extend NHISV per point. |
 | `*INITIAL_STRESS_BEAM` | `EID,RULE,NPTS,LOCAL,LARGE,NHISV,NAXES`. Axial export uses RULE=1, NPTS=1, LOCAL=1, LARGE=1, NHISV=2 and NAXES=0. Fiber export uses `2,NPTS,0,1,5,12` with the section's fiber count. Add five fields for MAT_015. |
 | `*INITIAL_STRESS_SHELL` | `EID,NPLANE,NTHICK,NHISV,NTENSR,LARGE`. One plane, 1–9 distinct layers, NHISV=0, 5 or 10 (MAT_015), NTENSR=0. The reader sorts layers by ζ in [−1,1], interpolates and clamps to the source endpoints before rotating to the receiving frame. |
 
 For stress tensors use the component order xx, yy, zz, xy, yz, zx. LARGE=1 selects width 16 and LARGE=0 width 10 for solid and shell payloads. Beam histories require LARGE=1. A springback file transfers the deformed geometry and selected histories to a new stage. A [checkpoint](#m4-execution-and-file-formats) also restores the clock, velocities and contact state.
+
+## M14 finite strain and layered shells
+
+Use the structural solver and consistent units. The direct-input subset below follows the card layouts in the [LS-DYNA material manual](https://lsdyna.ansys.com/wp-content/uploads/2025/04/LS-DYNA_Manual_Vol_II_R16.pdf) and [PART_COMPOSITE reference](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_I_R13.pdf#page=3227). The equations, history fields and extensions here define OpenExplicit behavior. Leave EOSID zero for these materials.
+
+### Deformation and stress
+
+For Hex8, Tet4 and Wedge6, [the element kernel](src/common/mixed_solid.hpp) computes $F=I+\nabla_X u$ at each integration point. Here $J=\det F>0$, $\bar B=J^{-2/3}FF^T$, and $\bar\lambda_i$ are the square roots of its eigenvalues. M14 uses local dilatation and its work-conjugate gradients at every point, including on forms 2, 13 and 15. The M13 projected pressure options apply to the older rate-based materials. On an updated dynain mesh the incremental map is $F_{n+1}=(I-\Delta t L_{n+1})^{-1}F_n$ with the velocity gradient referred to the end configuration.
+
+[Rubber](src/common/hyperelastic.hpp) has volumetric energy $K(J-1)^2/2$ per reference volume. The Cauchy stress is $\mathrm{dev}(T)/J+K(J-1)I$. No small-strain stress rate is integrated.
+
+* MAT_027 uses $T=2(A\bar B-B\bar B^{-1})$, $G=2(A+B)$ and the specified $K=G(1+\nu)/[3(1-2\nu)]$. The effective linear elastic Poisson ratio computed from this $K,G$ pair differs from the PR input.
+* MAT_077_O uses $T_i=\sum_p\mu_p\bar\lambda_i^{\alpha_p}$ in orthonormal principal directions, $G=\sum_p\mu_p\alpha_p/2$ and $K=2G(1+\nu)/[3(1-2\nu)]$. A row of moduli precedes the row of exponents. N=0 infers the active count. Specifying N=1…8 is an OpenExplicit extension. Curve fitting and viscoelastic branches are outside this subset.
+* Use $-1<\nu<0.5$ and positive $G,K$. The reference wave speed is $\sqrt{(K+4G/3)/\rho_0}$. Large K reduces the stable explicit step. Verify time-step convergence for strongly stiffening materials.
+* Shells use the corotating in-plane map, director curvature and transverse shear. The thickness stretch solves $\sigma_{33}=0$. The implicit rubber operator uses the analytic spatial elasticity tensor with the repeated-stretch limit, a separate geometric stiffness and plane-stress condensation on shells. Each nonlinear trial starts from the committed state.
+
+### Crushing, recovery and cracking
+
+The two [foam models](src/common/foam.hpp) read positive compression and stress magnitudes from LCID, starting at zero strain. Ordinates interpolate linearly and hold their endpoint values. E is the elastic modulus. The optional Kelvin viscosity is $\eta=\mathrm{DAMP}\,E V_0^{1/3}/c_p$.
+
+* MAT_063 clamps the principal elastic trial to the compressive yield magnitude at $1-J$ and to TSC in tension. The permanent compaction tensor remains in the polar material frame. Unloading has zero Poisson coupling. An optional extra card containing one rate-scale LCID is an OpenExplicit extension.
+* MAT_057 integrates the nominal loading curve over positive principal compressions $1-\lambda_i$ to obtain W. With peak $W_m$, unloading and reloading below the peak scale compression by $(W/W_m)^p$, where $p=\mathrm{SHAPE}(1-\mathrm{HU})/\mathrm{HU}$. This choice returns $W_m/(1+p)$ on a full undamped unload. HU=0 gives no recovery work and HU=1 is reversible. Omitted HU and SHAPE default to one. Tensile response is elastic up to TC. The principal nominal stresses are converted to Cauchy stresses using $\lambda_i/J$ with a tensile cap. The energy integral is exact for the rate-independent piecewise-linear loading and specified unloading law. Damped and rate-dependent cases use trapezoidal work.
+* [MAT_096](src/common/brittle.hpp) uses polar strain $U-I$ and up to three fixed orthogonal crack planes in the material frame. An effective peak normal traction $t_m$ gives opening $w=V_0^{1/3}\max(t_m-f_n,0)/E$ and softening traction $f_n\exp(-f_n w/G_f)$. Its integral over opening is $G_f$. Reopening follows the degraded secant. Compressive closure restores normal stiffness without clearing the tensile peak. BETA specifies residual shear retention, FS optionally limits shear and FC enables a compressive J2 return. Reinforcing bars and directional reinforcement cards are outside this law.
+* M12 evaluates the foam and crack return on both sides of each strain perturbation from a copy of the committed state. The symmetric part of the numerical spatial derivative enters LDL or PCG. Softening and contact can require smaller increments or displacement control. An indefinite stiffness can prevent convergence.
+
+### Ply cards and failure
+
+The [laminate](src/common/composite.hpp) is ordered from the negative to positive shell normal. Specify 1–16 rows of `MID,THICK,B` in `*PART_COMPOSITE`, or two plies per row using `MID1,T1,B1,0,MID2,T2,B2,0`. B is in degrees from the element material axis. The sum of thicknesses is h. Each ply uses its centroid $\zeta_k=2z_k/h$ relative to the midsurface and weight $2t_k/h$. Its intrinsic $t_k^3/12$ term contributes to bending. A single ply can also use an ordinary `*PART` and shell section.
+
+```text
+*MAT_054
+MID,RO,EA,EB,0,PRBA
+GAB,GBC,GCA
+0
+0,0,0,0,0,0,DFAILM,DFAILS
+TFAIL,0,0,0,0,DFAILT,DFAILC
+XC,XT,YC,YT,SC,CRIT,BETA
+```
+
+The three optional rows before the strength row may be omitted together. This implementation uses AOPT=0 and 2WAY=0. PRBA is the minor Poisson ratio, with $\nu_{ab}=\nu_{ba} E_a/E_b$. Strengths are positive magnitudes. Both faces of each ply are checked. Fiber tension uses $(\sigma_a/X_t)^2+\mathrm{BETA}(\tau_{ab}/S_c)^2$, and compression uses $-\sigma_a/X_c$. MAT_054 uses Chang–Chang transverse tension and compression. MAT_055 retains the separate fiber modes and uses the Tsai–Wu matrix surface $\sigma_b(\sigma_b+Y_c-Y_t)/(Y_cY_t)+(\tau_{ab}/S_c)^2$. CRIT=54 or 55 overrides the keyword choice.
+
+Matrix or in-plane shear failure removes transverse and in-plane shear stiffness. Fiber failure removes the ply. Optional DFAILT, DFAILC, DFAILM and DFAILS are strain deletion thresholds, with DFAILS applied to tensor shear strain. Positive TFAIL up to 0.1 compares against the element stable time step, larger values compare against the ratio to its initial value. A shell erodes when its last ply fails. The implicit section tangent freezes the current ply failure flags for its stiffness columns.
+
+### M14 history and verification
+
+These field counts are per point in [HistoryPool](src/common/history_pool.hpp). The layout descriptor is still nine integers, with the same ordering for existing widths. No legacy element or shell history record grows. Models using only pre-M13 laws and no independent EOS allocate neither values nor offsets.
+
+| Material | Fields | Contents |
+|---|---:|---|
+| MAT_027, MAT_077_O | 9 | Row-major F in solid or corotating shell coordinates |
+| MAT_063 | 15 | F and six compaction components |
+| MAT_057 | 15 | F, peak potential, recoverable energy, dissipated work and three principal compressions |
+| MAT_096 | 27 | F, nine crack basis components, three tensile maxima, six plastic strain components |
+| MAT_054, MAT_055 | 17 | Four fiber/matrix flags, three material strains, shear flag, five shell stresses, ply deletion flag, three curvatures |
+
+Use `cfg.extended().rubber`, `.foam` or `.brittle` for solids and `model.shell_rubber` or `model.laminates` for shells. Access a ply with `shell_point(model,state,e,k)` for all 16 possible layers. Checkpoint v6 carries the history in EXT1. OpenExplicit dynain stores the above point fields with the solid stress or after five shell backstress fields. The original solid reference volume and the laminate reference time step use OpenExplicit comments. These ASCII conventions support stage transfer between OpenExplicit runs. Use binary checkpoints for exact continuation. VTU uses physical coordinates at 1×. The scalar channel reports compaction for MAT_063, worst tensile stiffness loss per point for MAT_096 and a failed-ply indicator for laminates. The d3plot shell record includes layer stresses and integrated resultants. Full point history is available in checkpoints and dynain.
+
+Run `ctest --test-dir build -R test_m14_hyper_foam_composite -V`. The [suite](tests/test_m14_hyper_foam_composite.cpp) covers both precisions and conditionally compares CUDA when a device is available. The full project registers 18 CPU tests and 19 with CUDA.
+
+* The rubber sweep checks $\lambda=0.6$ to 2.0. At prescribed $J=1$ the pressure-independent axial traction $\sigma_{11}-\sigma_{22}$ equals the incompressible uniaxial solution $s(\lambda)$. With free sides, $3KJ(J-1)=s(\lambda/J^{1/3})$ and $\sigma_{11}=s(\lambda/J^{1/3})/J$. The explicit patch prescribes the analytically computed transverse stretch and checks both transverse tractions. The implicit patch solves for that stretch with free transverse degrees of freedom. At PR=0.495 and stretch 2 the finite-K predictions for the test cards are 2.8773 and 4.7737 MPa versus 2.9750 and 4.9371 MPa in the strictly incompressible limit. The differences of 3.28% and 3.31% exceed 1.5%. The free-side test also checks the 1.5% incompressible tolerance at PR=0.4995.
+* The [bearing](examples/m14_lrb_rubber.k) has two 25 mm rubber layers, a 4 mm steel shim and a 40 mm square MAT_024 lead core. The cap shortens the bearing by 0.1 mm, holds the shortening and cycles through ±10 mm. Both faces of the shim follow half the cap displacement horizontally. The measured generalized reaction includes half of both guide reactions. On AppleClang CPU, implicit and explicit work were approximately 371.58 and 371.65 J and secant stiffness was 1.710 MN/m. Full integration eliminates hourglass modes. The dissipation comes from the lead core. Rubber alone is conservative.
+* The [impact deck](examples/m14_cfrp_impact.k) uses a guided 150 m/s striker, clamped edges and a 0/90/90/0 plate. The tests check loss of transverse stress, partial failure and full-ply erosion for both criteria. The cylindrical bending test measures $D_{11}$ with prescribed rotations and independently with applied couples. When $D_{16}$ couples bending and twisting, a second unit-load solution determines the side reactions needed to suppress twist. For the 4 mm plates, quadrilateral and triangular shells give 724.83, 640.94 and 229.35 N m for the unidirectional, symmetric cross-ply and symmetric angle-ply layups. These agree with classical lamination theory to within 0.001% on the AppleClang CPU build. Other cases check foam loading and unloading to 50% compression, crack energy and closure, and byte-for-byte continuation of rubber and impact checkpoints.
+
+These small models exercise the numerical implementation. They have no experimental calibration or external solver validation.
 
 ## M13 materials and equations of state
 
@@ -304,7 +375,7 @@ Run `ctest --test-dir build -R test_m13_eos_jc_geotech -V`. The [test executable
 
 A host-side allocation comparison against M12 (`45625b4`) used 2³ and 16³ single-material Hex8 meshes for Elastic, J2, K&C and CSCM in both precisions. The combined sizes of the model, workspace and their live heap requests fell by 704 bytes per case after removal of duplicate concrete tables. The sum of the mapped array sizes and the device view fell by 976 bytes for Elastic/J2, 376 bytes for K&C and 632 bytes for CSCM. These byte counts exclude allocator overhead, kernel resources and any driver allocations.
 
-The CPU suite has 17 tests. CUDA builds register 18 including the device smoke test. Verified with **0 warnings** across macOS AppleClang Release (`17/17` CTest + ASan/UBSan), Ubuntu `g++ 13.3` (`-Wall -Wextra -Wpedantic -Werror`), and `dell-4080` (Windows MSVC 14.38 `/W4` + NVCC 12.1 `sm_89`, NVIDIA RTX 4080): on the RTX 4080, CUDA `FP64` and `FP32` reproduced CPU `FP64`/`FP32` to 6 significant digits across Taylor impact (`L/L0=0.660162`, `R/R0=1.61128`, `dT=103.67 K`), eroding plate perforation (`88` eroded cells, residual `525.768 m/s`), and pile–soil SSI (`NRB=147.943 J`, `soil epsp=0.00517572`).
+At v1.5.0 the CPU suite had 17 tests and CUDA builds registered 18 including the device smoke test. M13 was verified with **0 warnings** across macOS AppleClang Release (`17/17` CTest + ASan/UBSan), Ubuntu `g++ 13.3` (`-Wall -Wextra -Wpedantic -Werror`), and `dell-4080` (Windows MSVC 14.38 `/W4` + NVCC 12.1 `sm_89`, NVIDIA RTX 4080): on the RTX 4080, CUDA `FP64` and `FP32` reproduced CPU `FP64`/`FP32` to 6 significant digits across Taylor impact (`L/L0=0.660162`, `R/R0=1.61128`, `dT=103.67 K`), eroding plate perforation (`88` eroded cells, residual `525.768 m/s`), and pile–soil SSI (`NRB=147.943 J`, `soil epsp=0.00517572`).
 
 ## M12 implicit analysis and phase transfer
 

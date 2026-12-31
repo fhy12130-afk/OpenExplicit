@@ -3,10 +3,14 @@
 #include "kc_concrete.hpp"
 #include "johnson_cook.hpp"
 #include "geotech.hpp"
+#include "hyperelastic.hpp"
+#include "foam.hpp"
+#include "brittle.hpp"
 #include "eos.hpp"
 #include <cstdint>
 #include "dynamic_strength.hpp"
 #include "cscm.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cfloat>
 #include <climits>
@@ -47,6 +51,10 @@ struct StrengthEos {
     JohnsonCookConfig jc{};
     GeotechConfig geo{};
     EosConfig eos{};
+    RubberConfig rubber{};
+    FoamConfig foam{};
+    BrittleConfig brittle{};
+    bool updated_reference=false; // dynain nodes already carry F at import
 
     FHY_HD int slots(MaterialModel model) const {
         return strength_slots(model)+(eos.model==EosModel::None ? 0 : 3);
@@ -99,7 +107,17 @@ struct SolverConfig : SolverInputs, MaterialOptions {
     void validate() const {
         if (eos_model()!=EosModel::None) extended().eos.validate();
         if (material==MaterialModel::JohnsonCook) extended().jc.validate();
-        if (material>=MaterialModel::SoilFoam) extended().geo.validate(material);
+        if (material>=MaterialModel::SoilFoam && material<=MaterialModel::GeologicCap)
+            extended().geo.validate(material);
+        if (finite_solid(material) && eos_model()!=EosModel::None)
+            throw std::invalid_argument("M14 laws already specify the volumetric response");
+        if (rubber_model(material)) {
+            extended().rubber.validate();
+            if ((material==MaterialModel::Ogden)!=(extended().rubber.n>0))
+                throw std::invalid_argument("Rubber type and coefficient count disagree");
+        }
+        if (foam_model(material)) extended().foam.validate(material,hardening);
+        if (material==MaterialModel::BrittleDamage) extended().brittle.validate();
         if (material == MaterialModel::KCConcrete) {
             kc.validate();
             if (!(voleps > 0 && mxeps > 0 && std::isfinite(voleps) && std::isfinite(mxeps)))
@@ -118,7 +136,7 @@ struct SolverConfig : SolverInputs, MaterialOptions {
                     throw std::invalid_argument("Invalid material curve point");
             }
         };
-        validate_curve(hardening,true);
+        validate_curve(hardening,!foam_model(material));
         validate_curve(rate,material!=MaterialModel::KCConcrete);
         if (threads < 0) throw std::invalid_argument("Negative CPU thread count");
         const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
@@ -199,6 +217,22 @@ struct Material {
             voleps = c.voleps;
             mxeps = c.mxeps;
             enable_erosion = c.enable_erosion;
+        }
+        if (rubber_model(model)) {
+            const auto& r=c.extended().rubber;
+            shear=T(r.shear());
+            lambda=T(r.bulk-2.*r.shear()/3.);
+            cp=T(std::sqrt((r.bulk+4.*r.shear()/3.)/c.rho));
+        }
+        if (foam_model(model)) {
+            shear=T(.5*c.young);
+            lambda=0;
+            double modulus=c.young;
+            for (std::size_t i=1;i<c.hardening.size();++i) {
+                const auto a=c.hardening[i-1], b=c.hardening[i];
+                modulus=std::max(modulus,(b.value-a.value)/(b.time-a.time));
+            }
+            cp=T(std::sqrt(modulus/c.rho));
         }
         if (c.eos_model()!=EosModel::None) {
             const double bulk=c.extended().eos.bulk(rho);

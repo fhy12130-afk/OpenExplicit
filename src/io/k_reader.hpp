@@ -165,7 +165,8 @@ struct BeamRule {
 };
 struct Part { int section, mid, eosid, hg; DeckLocation source{}; };
 enum class Kind { Elastic, Plastic, Piecewise, KC, Rigid, Cap, Cable, S01, S02, S03, S04, S05, S06, S07, S08,
-                  JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap };
+                  JohnsonCook, SoilFoam, MohrCoulomb, DruckerPrager, GeologicCap,
+                  MooneyRivlin, Ogden, Crushable, LowDensity, Brittle, Composite };
 struct Mat { Kind kind; Card a, b, c, d{}; };
 struct BoundaryCard { bool set, motion, rigid; Card data; };
 inline void concrete(KCParams& k, const Mat& mat) {
@@ -225,6 +226,11 @@ class Reader {
     Table<EosConfig> equations;
     Table<JohnsonCookConfig> johnson;
     Table<GeotechConfig> soils;
+    Table<RubberConfig> rubbers;
+    Table<PlyConfig> plies;
+    struct LayerCard { int mid; double h,angle; };
+    Table<std::vector<LayerCard>> stacks;
+    Table<Laminate> laminates;
     Table<Section> beam_sections, shell_sections, discrete_sections;
     Table<BeamRule> rules;
     Table<Card> hourglass;
@@ -260,7 +266,13 @@ class Reader {
     std::vector<DeckLocation> contact_sources;
     struct SolidHistory { int eid; bool alive; unsigned char nh; State<T> state; DeckLocation source; };
     struct BeamHistory { int npts; bool axial; std::vector<double> data; DeckLocation source; };
-    struct ShellHistory { int nip; double z[9]{}; ShellState<T> state{}; DeckLocation source; };
+    struct ShellHistory {
+        int nip;
+        double z[Laminate::capacity]{};
+        T reference_step{};
+        ShellState<T> state{};
+        DeckLocation source;
+    };
     std::vector<SolidHistory> early_stress;
     Table<std::vector<State<T>>> solid_points;
     Table<BeamHistory> beam_stress;
@@ -600,7 +612,7 @@ class Reader {
             const int count=a[1],nh=a[2];
             if ((count!=1 && count!=2 && count!=8) ||
                 (nh!=0 && nh!=1 && nh!=2 && nh!=3 && nh!=5 && nh!=6 && nh!=8 &&
-                 nh!=11 && nh!=28 && nh!=31) ||
+                 nh!=9 && nh!=11 && nh!=15 && nh!=27 && nh!=28 && nh!=31) ||
                 (a[3]!=0 && a[3]!=1) || (a[4]!=0 && a[4]!=1) || (nh==11 && a[4]!=1) ||
                 a[5] || a[6] || a[7])
                 throw std::runtime_error("Unsupported initial solid stress layout");
@@ -682,7 +694,9 @@ class Reader {
             const int fields_read=stress_header(a,3);
             // Accept the shorthand without NTENSR as well as R12 Card 1.
             const int large=fields_read==5 ? a[4] : a[5];
-            if (a[1]!=1 || a[2]<1 || a[2]>9 || (a[3]!=0 && a[3]!=5 && a[3]!=10) ||
+            const int width=std::max(5,a[3])-5;
+            if (a[1]!=1 || a[2]<1 || a[2]>(width==Laminate::slots ? Laminate::capacity : 9) ||
+                (a[3]!=0 && a[3]!=5 && a[3]!=10 && a[3]!=14 && a[3]!=5+Laminate::slots) ||
                 (fields_read>5 && a[4]) || (large!=0 && large!=1) || a[6] || a[7])
                 throw std::runtime_error("Unsupported shell stress layout");
             const auto inserted=shell_stress.try_emplace(a[0]);
@@ -692,25 +706,26 @@ class Reader {
             h.nip=a[2];
             auto& s=h.state;
             if (aux_kind=="shell") {
-                if (aux_count!=10) throw std::runtime_error("Invalid shell mode history");
+                if (aux_count==11 && width==Laminate::slots && aux[10]>=0) h.reference_step=T(aux[10]);
+                else if (aux_count!=10) throw std::runtime_error("Invalid shell mode history");
                 s.hg={T(aux[0]),T(aux[1]),T(aux[2])};
                 s.bend={T(aux[3]),T(aux[4]),T(aux[5])};
                 for (int j=0; j<4; ++j) s.drill[j]=T(aux[6+j]);
             }
-            double raw_z[9]{};
-            T ext[9][5]{};
-            ShellState<T> raw_s{};
-            int order[9]{};
+            double raw_z[Laminate::capacity]{};
+            T ext[Laminate::capacity][Laminate::slots]{};
+            ShellPoint<T> raw_s[Laminate::capacity]{};
+            int order[Laminate::capacity]{};
             for (int k=0; k<h.nip; ++k) {
                 next();
-                double v[18]{};
+                double v[13+Laminate::slots]{};
                 stress_payload(v,8+a[3],large);
-                if (a[3]==10) for (int j=0; j<5; ++j) ext[k][j]=T(v[13+j]);
+                for (int j=0; j<width; ++j) ext[k][j]=T(v[13+j]);
                 if (std::abs(v[0])>1 || v[7]<0)
                     throw std::runtime_error("Invalid shell layer or plastic strain");
                 raw_z[k]=v[0];
                 order[k]=k;
-                auto& p=raw_s.ip[k];
+                auto& p=raw_s[k];
                 for (int j=0; j<6; ++j) {
                     p.stress[j]=T(v[1+j]);
                     if (j!=2) p.back[j]=T(v[j<2 ? 8+j : 7+j]);
@@ -723,8 +738,8 @@ class Reader {
                 if (k && raw_z[order[k]]<=raw_z[order[k-1]])
                     throw std::runtime_error("Invalid shell layer or plastic strain");
                 h.z[k]=raw_z[order[k]];
-                s.ip[k]=raw_s.ip[order[k]];
-                if (a[3]==10) for (T value : ext[order[k]]) shell_ext[a[0]].push_back(value);
+                if (k<9) s.ip[k]=raw_s[order[k]];
+                for (int j=0;j<width;++j) shell_ext[a[0]].push_back(ext[order[k]][j]);
             }
             next();
         }
@@ -935,6 +950,116 @@ class Reader {
             }
         }
         if (data()) throw std::runtime_error("Unexpected material data");
+    }
+
+    static bool nonzero(const Card& c,int start=0) {
+        for (int i=start;i<c.count;++i) if (c[i]!=0) return true;
+        return false;
+    }
+
+    void read_finite(Kind kind) {
+        const bool default_hu=kind==Kind::LowDensity && blank_column(line,5);
+        const auto a=card(8,3);
+        const int mid=integer(a[0]);
+        const auto added=materials.emplace(mid,Mat{kind,a,{},{}});
+        if (!added.second || mid<=0 || !(a[1]>0))
+            throw std::runtime_error("Invalid material ID, duplicate ID or nonpositive density");
+        auto& mat=added.first->second;
+        if (kind==Kind::LowDensity && (a.count<6 || default_hu)) mat.a.values[5]=1.;
+        if (kind==Kind::MooneyRivlin || kind==Kind::Ogden) {
+            auto& r=rubbers[mid];
+            if (!(a[2]>-1 && a[2]<.5))
+                throw std::runtime_error("Rubber requires -1 < PR < 0.5");
+            if (kind==Kind::MooneyRivlin) {
+                r.a=a[3]; r.b=a[4];
+                if (nonzero(a,5) || (data() && nonzero(card())))
+                    throw std::runtime_error("MAT_027 requires direct A and B");
+            } else {
+                // The direct-parameter cards contain a row of moduli then
+                // a row of exponents. N=0 infers the number of active terms.
+                const auto coefficients=[&](double* row) {
+                    require_data();
+                    double v[9]{};
+                    if (fields(rtrim(line),v,9,10)>8)
+                        throw std::runtime_error("MAT_077_O requires 1..8 direct coefficient pairs");
+                    std::copy_n(v,8,row);
+                    next();
+                };
+                coefficients(r.mu);
+                coefficients(r.alpha);
+                r.n=integer(a[3]);
+                int active=0;
+                for (int i=0;i<8;++i) if (r.mu[i] || r.alpha[i]) active=i+1;
+                if (!r.n) r.n=active;
+                if (r.n<1 || r.n>8 || r.n!=active || nonzero(a,4))
+                    throw std::runtime_error("MAT_077_O requires 1..8 direct coefficient pairs");
+            }
+            r.bulk=(r.n ? 2. : 1.)*r.shear()*(1+a[2])/(3*(1-2*a[2]));
+            r.validate();
+        } else if (data()) mat.b=card();
+        if (data()) throw std::runtime_error("Unexpected finite material card");
+    }
+
+    // Optional cards may disappear when an exporter strips blank lines.
+    // Locate the strength row by its five required nonzero strengths.
+    void read_ply(bool tsai_wu) {
+        const auto a=card(8,4), b=card(8,3);
+        const int mid=integer(a[0]);
+        const auto added=materials.emplace(mid,Mat{Kind::Composite,a,b,{}});
+        if (mid<=0 || !added.second) throw std::runtime_error("Invalid or duplicate ply MID");
+        if (b[4] || b[5]) throw std::runtime_error("Composite requires AOPT=0, 2WAY=0");
+        Card rows[4]{};
+        int n=0;
+        for (;;) {
+            const auto row=card();
+            rows[n]=row;
+            if (row[0] && row[1]>0 && row[2]>0 && row[3]>0 && row[4]>0) break;
+            if (++n==4) throw std::runtime_error("Missing composite strength card");
+        }
+        const auto& s=rows[n];
+        const Card d=n>=1 ? rows[n-1] : Card{};
+        const Card v=n>=2 ? rows[n-2] : Card{};
+        if (n==3) added.first->second.c=rows[0]; // MANGLE for a plain *PART
+        if (s[5] && s[5]!=54 && s[5]!=55) throw std::runtime_error("Expected CRIT=54 or 55");
+        auto& p=plies[mid];
+        p.tsai_wu=s[5] ? s[5]==55 : tsai_wu;
+        p.rho=a[1]; p.ea=a[2]; p.eb=a[3]; p.prba=a[5];
+        p.gab=b[0]; p.gbc=b[1]; p.gca=b[2];
+        p.dfailm=v[6]; p.dfails=v[7];
+        p.tfail=d[0]; p.dfailt=d[5]; p.dfailc=std::abs(d[6]);
+        p.xc=std::abs(s[0]); p.xt=s[1]; p.yc=s[2]; p.yt=s[3]; p.sc=s[4]; p.beta=s[6];
+        p.validate();
+        while (data()) if (nonzero(card()))
+            throw std::runtime_error("Unsupported optional composite damage card");
+    }
+
+    void read_stack() {
+        auto a=card();
+        const int pid=integer(a[0]), form=a[1] ? integer(a[1]) : 2;
+        if (pid<=0 || parts.count(pid)) throw std::runtime_error("Invalid or duplicate composite PID");
+        if ((form!=2 && form!=4) || a[2]<0 || a[3] || a[4] || nonzero(a,6))
+            throw std::runtime_error("Expected a centered composite shell with ELFORM=2 or 4");
+        auto& stack=stacks[pid];
+        double h=0;
+        while (data()) {
+            const auto row=card(8,2);
+            if (row[3] || row[7]) throw std::runtime_error("Thermal composite plies are unsupported");
+            for (int i : {0,4}) {
+                if (i && !nonzero(row,i)) break;
+                if (!(row[i]>0 && row[i+1]>0) || stack.size()>=Laminate::capacity)
+                    throw std::runtime_error("Expected 1..16 positive MID, THICK, B composite layers");
+                stack.push_back({integer(row[i]),row[i+1],row[i+2]});
+                h+=row[i+1];
+            }
+        }
+        if (stack.empty()) throw std::runtime_error("Missing composite layers");
+        // Real SECIDs are strictly positive. Keep the generated section in
+        // the same lookup used for shell geometry and contact thickness.
+        parts.emplace(pid,Part{-pid,stack.front().mid,0,integer(a[5]),a.source});
+        a.values[1]=form;
+        Card thickness_card{};
+        thickness_card.values[0]=h;
+        shell_sections.emplace(-pid,Section{a,thickness_card});
     }
 
     void read_cap(bool automatic) {
@@ -1392,6 +1517,7 @@ class Reader {
         else if (key=="*INITIAL_STRESS_SOLID") read_solid_stress();
         else if (key=="*INITIAL_STRESS_BEAM") read_beam_stress();
         else if (key=="*INITIAL_STRESS_SHELL") read_shell_stress();
+        else if (key=="*PART_COMPOSITE") read_stack();
         else if (key=="*PART") {
             const auto a = card(5,3);
             if (!parts.emplace(integer(a[0]),Part{integer(a[1]),integer(a[2]),integer(a[3]),
@@ -1426,6 +1552,13 @@ class Reader {
         else if (key=="*MAT_MOHR_COULOMB" || key=="*MAT_173") read_strength(Kind::MohrCoulomb);
         else if (key=="*MAT_DRUCKER_PRAGER" || key=="*MAT_193") read_strength(Kind::DruckerPrager);
         else if (key=="*MAT_GEOLOGIC_CAP_MODEL" || key=="*MAT_025") read_strength(Kind::GeologicCap);
+        else if (key=="*MAT_MOONEY-RIVLIN_RUBBER" || key=="*MAT_027") read_finite(Kind::MooneyRivlin);
+        else if (key=="*MAT_OGDEN_RUBBER" || key=="*MAT_077_O") read_finite(Kind::Ogden);
+        else if (key=="*MAT_CRUSHABLE_FOAM" || key=="*MAT_063") read_finite(Kind::Crushable);
+        else if (key=="*MAT_LOW_DENSITY_FOAM" || key=="*MAT_057") read_finite(Kind::LowDensity);
+        else if (key=="*MAT_BRITTLE_DAMAGE" || key=="*MAT_096") read_finite(Kind::Brittle);
+        else if (key=="*MAT_ENHANCED_COMPOSITE_DAMAGE" || key=="*MAT_054" || key=="*MAT_055")
+            read_ply(key=="*MAT_055");
         else if (key=="*EOS_LINEAR_POLYNOMIAL" || key=="*EOS_001" || key=="*EOS_1")
             read_eos(EosModel::LinearPolynomial);
         else if (key=="*EOS_GRUNEISEN" || key=="*EOS_004" || key=="*EOS_4")
@@ -1587,12 +1720,13 @@ class Reader {
 
     // *PART normally has an implicit title card. Compact decks sometimes
     // start immediately with PID, SECID and MID, including parameter IDs.
-    bool part_data() const {
+    bool part_data(bool composite=false) const {
         const auto s = trim(line);
         if (s.empty() || Text("0123456789+&").find(s.front())==Text::npos) return false;
         int ids[3]{};
         try {
-            return fields(line,ids,3,10)==3;
+            const int count=composite ? 2 : 3;
+            return fields(line,ids,count,10)==count;
         } catch (const std::runtime_error&) {
             return false;
         }
@@ -1630,7 +1764,8 @@ class Reader {
                     model.springback=true;
                     continue;
                 }
-                if (data() && (key.heading || (name=="*PART" && !part_data())))
+                if (data() && (key.heading || (name=="*PART" && !part_data()) ||
+                               (name=="*PART_COMPOSITE" && !part_data(true))))
                     next(name=="*INITIAL_STRESS_SOLID");
                 if (!data() || header.file!=where.file) {
                     where = header;
@@ -1671,10 +1806,27 @@ class Reader {
             }
             g.validate(soil_model(mat.kind));
         }
+        for (const auto& item : stacks) {
+            where=parts.at(item.first).source;
+            auto& lam=laminates[item.first];
+            for (const auto& layer:item.second)
+                lam.add(layer.mid,layer.h,layer.angle,lookup(plies,layer.mid,"MAT_054/055 ply"));
+        }
+        for (const auto& item : materials) {
+            const auto& mat=item.second;
+            if (mat.kind==Kind::Crushable || mat.kind==Kind::LowDensity || mat.kind==Kind::Brittle) {
+                where=mat.a.source;
+                SolverConfig cfg;
+                finite_law(cfg,mat);
+                cfg.validate();
+            }
+        }
         for (const auto& item : parts) {
             const auto& p=item.second;
             where=p.source;
             if (p.eosid) lookup(equations,p.eosid,"EOS");
+            if (p.eosid && materials.count(p.mid) && materials.at(p.mid).kind>=Kind::MooneyRivlin)
+                throw std::runtime_error("Finite materials and plies do not accept an independent EOS");
             if (johnson.count(p.mid) && !p.eosid && !materials.at(p.mid).a[3])
                 throw std::runtime_error("MAT_015 without an EOS requires E and PR");
         }
@@ -1690,6 +1842,44 @@ class Reader {
         if (!(g>0 && k>0)) throw std::runtime_error("Expected positive shear and bulk moduli");
         cfg.young=9*k*g/(3*k+g);
         cfg.poisson=(3*k-2*g)/(6*k+2*g);
+    }
+
+    void finite_law(SolverConfig& cfg,const Mat& mat) const {
+        const auto& a=mat.a;
+        const auto& b=mat.b;
+        cfg.rho=a[1];
+        if (mat.kind==Kind::MooneyRivlin || mat.kind==Kind::Ogden) {
+            const auto& r=rubbers.at(integer(a[0]));
+            cfg.material=r.n ? MaterialModel::Ogden : MaterialModel::MooneyRivlin;
+            cfg.extended().rubber=r;
+            elastic_moduli(cfg,r.shear(),r.bulk);
+            return;
+        }
+        cfg.young=a[2]; cfg.poisson=a[3];
+        if (mat.kind==Kind::Brittle) {
+            if (b[0] || b[1] || b[2] || b[3] || b[4] || b[5] || b[7])
+                throw std::runtime_error("MAT_096 supports unreinforced material with optional SIGY");
+            cfg.material=MaterialModel::BrittleDamage;
+            auto& law=cfg.extended().brittle;
+            law.fn=a[4]; law.fs=a[5]; law.gf=a[6]; law.beta=a[7]; law.fc=b[6];
+            return;
+        }
+        cfg.poisson=0;
+        auto& law=cfg.extended().foam;
+        if (mat.kind==Kind::Crushable) {
+            if (a[3] || a[7] || nonzero(b,1))
+                throw std::runtime_error("MAT_063 requires PR=0 and MODEL=0");
+            cfg.material=MaterialModel::CrushableFoam;
+            cfg.hardening=curve(a[4]);
+            law.tc=a[5]; law.damp=a[6];
+            if (b[0]) cfg.rate=curve(b[0]);
+        } else {
+            if (a[6] || nonzero(b,1))
+                throw std::runtime_error("MAT_057 supports hysteresis and damping without creep");
+            cfg.material=MaterialModel::LowDensityFoam;
+            cfg.hardening=curve(a[3]);
+            law.tc=a[4]; law.hu=a[5]; law.damp=a[7]; law.shape=scale(b[0]);
+        }
     }
 
     void johnson_cook(SolverConfig& cfg, const Part& part) const {
@@ -1754,6 +1944,10 @@ class Reader {
             cfg.poisson=(3*k-2*g)/(6*k+2*g);
         } else if (mat.kind==Kind::JohnsonCook) {
             johnson_cook(cfg,part);
+        } else if (mat.kind==Kind::Composite) {
+            throw std::runtime_error("MAT_054/055 requires shell elements");
+        } else if (mat.kind>=Kind::MooneyRivlin) {
+            finite_law(cfg,mat);
         } else if (soils.count(part.mid)) {
             cfg.material=soil_model(mat.kind);
             cfg.extended().geo=soils.at(part.mid);
@@ -1890,6 +2084,9 @@ class Reader {
             const auto& p=lookup(parts,e.pid,"shell part");
             const auto& sec=lookup(shell_sections,p.section,"shell section");
             const bool rigid=lookup(materials,p.mid,"shell material").kind==Kind::Rigid;
+            if (stacks.count(e.pid) && std::any_of(e.thickness.begin(),e.thickness.end(),
+                                                   [&](double h){ return h!=0.; }))
+                throw std::runtime_error("Composite shell thickness comes from its layers");
             // ESORT=1 and the default both promote a repeated fourth corner
             // to the C0 triangle. ELFORM=4 also accepts three explicit NIDs.
             if (sec.header[1]==4) e.count=3;
@@ -1994,6 +2191,14 @@ class Reader {
             throw std::runtime_error("Invalid MAT_015 initial history");
     }
 
+    static void validate_gradient(const T* h) {
+        double f[9]{};
+        std::copy_n(h,9,f);
+        const double j=rubber_detail::determinant(f);
+        if (!(j>0 && std::isfinite(j)))
+            throw std::runtime_error("Invalid deformation gradient history");
+    }
+
     void bind_solid_history(int index,int nh,State<T>& h) {
         const auto& cell=solids[index];
         const auto& cfg=model.solid_materials.empty() ? model.cfg : model.solid_materials[cell.material];
@@ -2026,7 +2231,8 @@ class Reader {
             }
             if (tail) std::copy_n(it->second.data()+src*tail,tail,out+width-tail);
             if (cfg.material==MaterialModel::JohnsonCook) validate_jc_history(out);
-            if (cfg.material>=MaterialModel::SoilFoam) {
+            if (finite_solid(cfg.material)) validate_gradient(out);
+            if (cfg.material>=MaterialModel::SoilFoam && cfg.material<=MaterialModel::GeologicCap) {
                 const bool foam=cfg.material==MaterialModel::SoilFoam;
                 const bool cap=cfg.material==MaterialModel::GeologicCap;
                 if (out[foam || cap ? 1 : 0]<0 || (foam && out[0]<0) || (cap && out[2]<0))
@@ -2495,8 +2701,37 @@ class Reader {
                 state=h.state;
                 state.area=g.area;
                 const auto extra=shell_ext.find(shells[i].eid);
-                if (extra!=shell_ext.end() && !model.shell_jc.count(int(i)))
+                const int width=shell_history_width(model,int(i));
+                if ((extra!=shell_ext.end() && int(extra->second.size())!=h.nip*width) ||
+                    (width>=9 && (extra==shell_ext.end() || h.nip!=e.nip)))
                     throw std::runtime_error("NHISV and shell material differ");
+                // Ply state, damage flags and finite deformation gradients
+                // cannot be interpolated from a different integration rule.
+                if (width>=9) {
+                    for (int j=0;j<e.nip;++j)
+                        if (std::abs(shell_rule(model,int(i),j).z-h.z[j])>1.e-8)
+                            throw std::runtime_error("Incompatible shell layer positions");
+                    auto& raw=extra->second;
+                    if (width==Laminate::slots) {
+                        for (int j=0;j<e.nip;++j) {
+                            const T* v=raw.data()+width*j;
+                            for (const auto k:{ply_detail::ef_t,ply_detail::ef_c,ply_detail::em_t,
+                                              ply_detail::em_c,ply_detail::shear_failed,ply_detail::dead})
+                                if (v[k]!=0 && v[k]!=1)
+                                    throw std::runtime_error("Invalid ply failure flag");
+                            if (j<9) state.ip[j]=ply_point<T>({v,1});
+                        }
+                        state.ip[0].back[0]=h.reference_step;
+                    } else {
+                        const auto& r=g.frame;
+                        for (int j=0;j<e.nip;++j) {
+                            validate_gradient(raw.data()+width*j);
+                            rotate_tensor(state.ip[j].stress,r.x,r.y,r.z);
+                        }
+                    }
+                    model.initial_shell_ext.emplace(int(i),std::move(raw));
+                    continue;
+                }
                 for (int j=0; j<e.nip; ++j) {
                     // Interpolate imported layers in zeta. Clamp outside
                     // their interval, including uniform one-layer input.
@@ -2565,12 +2800,17 @@ class Reader {
             const auto it=by_part.try_emplace(raw.pid);
             if (it.second) {
                 auto& e=it.first->second;
-                e.mat=steel_material(p);
+                if (rubbers.count(p.mid)) {
+                    SolverConfig cfg;
+                    finite_law(cfg,materials.at(p.mid));
+                    e.mat.E=T(cfg.young); e.mat.nu=T(cfg.poisson); e.mat.rho=T(cfg.rho);
+                    e.mat.validate();
+                } else if (!plies.count(p.mid)) e.mat=steel_material(p);
                 e.lobatto=info.intgrd==1;
                 where=sec.header.source;
                 if (sec.header[2]) e.shrf=T(sec.header[2]);
                 if (sec.header[3]) e.nip=integer(sec.header[3]);
-                if (!(e.shrf>0 && e.nip>=2 && e.nip<=9))
+                if (!(e.shrf>0 && (plies.count(p.mid) || (e.nip>=2 && e.nip<=9))))
                     throw std::runtime_error("Expected SHRF>0 and 2..9 shell integration points");
                 if (p.hg || hourglass.size()==1) {
                     const auto& a=hourglass.size()==1 && (!p.hg || hourglass.count(0)) ?
@@ -2581,10 +2821,19 @@ class Reader {
             }
             where=raw.source;
             auto e=it.first->second;
-            e.h=T(thickness(raw,sec));
+            const int index=int(model.shells.size());
+            if (plies.count(p.mid)) {
+                auto& l=model.laminates[index];
+                if (stacks.count(raw.pid)) l=laminates.at(raw.pid);
+                else l.add(p.mid,thickness(raw,sec),materials.at(p.mid).c[6],plies.at(p.mid));
+                set_laminate(e,l);
+            } else {
+                e.h=T(thickness(raw,sec));
+                if (rubbers.count(p.mid)) model.shell_rubber.emplace(index,rubbers.at(p.mid));
+            }
             e.count=raw.count;
             for (int a=0; a<4; ++a) e.node[a]=nodes[raw.n[a]].beam;
-            if (johnson.count(p.mid)) model.shell_jc.emplace(int(model.shells.size()),section_law(p.mid));
+            if (johnson.count(p.mid)) model.shell_jc.emplace(index,section_law(p.mid));
             model.shells.push_back(e);
             model.shell_ids.push_back(raw.eid);
             model.shell_part_id.push_back(raw.pid);
@@ -2846,7 +3095,10 @@ class Reader {
         ContactFace face;
         face.shell=index;
         face.thickness=thickness(e,shell_sections.at(parts.at(e.pid).section));
-        face.bulk=contact_bulk(e.pid);
+        if (index>=0 && (model.laminates.count(index) || model.shell_rubber.count(index))) {
+            const auto& mat=model.shells.at(index).mat;
+            face.bulk=mat.E/(3.*(1.-2.*mat.nu));
+        } else face.bulk=contact_bulk(e.pid);
         face.count=e.count;
         for (int j=0; j<4; ++j) face.p[j]=index<0 ?
             contact_point(e.n[j]) : ContactPoint{nodes[e.n[j]].beam,-2};

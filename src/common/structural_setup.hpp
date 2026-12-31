@@ -72,6 +72,8 @@ struct Workspace {
     std::vector<T> solid_gravity, beam_gravity;
     std::vector<StrengthEos> extensions;
     std::vector<SectionLaw> section_laws;
+    std::vector<Laminate> laminates;
+    std::vector<RubberConfig> rubber;
     std::vector<int> section_ids;
 
     void setup_history(bool restart) {
@@ -89,7 +91,8 @@ struct Workspace {
                 view.point(global,width).ip(p)[j]=it->second[p*width+j];
             return true;
         };
-        if (!m.beam_jc.empty() || !m.shell_jc.empty()) section_ids.assign(eb+m.shells.size(),-1);
+        if (!m.beam_jc.empty() || !m.shell_jc.empty() || !m.laminates.empty() || !m.shell_rubber.empty())
+            section_ids.assign(eb+m.shells.size(),-1);
         auto init_section_laws=[&](const auto& table,bool shell) {
             for (const auto& pair:table) {
                 const int e=pair.first, i=shell ? eb+e : e;
@@ -113,6 +116,26 @@ struct Workspace {
         };
         init_section_laws(m.beam_jc,false);
         init_section_laws(m.shell_jc,true);
+        // Keep one index per section. Nonnegative IDs address Johnson-Cook,
+        // -1 means no law, -2,-4,... designate laminates, -3,-5,... rubber.
+        auto init_shell=[&](const auto& table,auto& packed,int width) {
+            for (const auto& pair:table) {
+                const int e=pair.first;
+                if (e<0 || e>=int(m.shells.size()) || section_ids[eb+e]!=-1)
+                    throw std::invalid_argument("Invalid shell law binding");
+                const auto& law=pair.second;
+                const int n=m.shells[e].nip;
+                if (packed.empty() || std::memcmp(&packed.back(),&law,sizeof(law))) packed.push_back(law);
+                section_ids[eb+e]=-2*int(packed.size())-(width==9 ? 1 : 0);
+                if (restart || restore(m.initial_shell_ext,e,es+eb+e,n,width)) continue;
+                if (width==9) for (int k=0;k<n;++k) {
+                    auto h=view.point(es+eb+e,width).ip(k);
+                    h[0]=h[4]=h[8]=1;
+                }
+            }
+        };
+        init_shell(m.laminates,laminates,Laminate::slots);
+        init_shell(m.shell_rubber,rubber,9);
         if (restart) return;
         for (int e=0;e<es;++e) {
             const auto& law=m.material(e);
@@ -137,7 +160,8 @@ struct Workspace {
                     h[4]=T(-1.5);
                 }
                 if (law.material==MaterialModel::GeologicCap) h[0]=T(law.extended().geo.initial_kappa());
-                if (law.material>=MaterialModel::SoilFoam)
+                if (finite_solid(law.material)) h[0]=h[4]=h[8]=1;
+                if (law.material>=MaterialModel::SoilFoam && law.material<=MaterialModel::GeologicCap)
                     h[law.material==MaterialModel::SoilFoam || law.material==MaterialModel::GeologicCap ? 1 : 0]=ip.epsp;
                 if (law.eos_model()!=EosModel::None) {
                     h[base]=T(law.extended().eos.e0);
@@ -174,6 +198,7 @@ struct Workspace {
             if (extended) {
                 if (c.history_size()) extensions.push_back(c.extended());
                 else extensions.emplace_back();
+                extensions.back().updated_reference=!m.initial_solid_ext.empty();
             }
             c.validate();
             materials.emplace_back(c);
@@ -448,7 +473,20 @@ struct Workspace {
                     ++shell_ptr[n+1];
                 }
                 h.mat.dynamic.validate(m.beam_tables.size());
-                const auto ref=make_shell_state(h,pos);
+                const auto ply=m.laminates.find(e);
+                const auto elastomer=m.shell_rubber.find(e);
+                if (ply!=m.laminates.end()) {
+                    const auto& l=ply->second;
+                    if (l.count<1 || l.count>Laminate::capacity || h.nip!=l.count ||
+                        T(l.thickness)!=h.h || elastomer!=m.shell_rubber.end() || m.shell_jc.count(e))
+                        throw std::invalid_argument("Inconsistent laminate section");
+                    for (int k=0;k<l.count;++k) l.layers[k].mat.validate();
+                }
+                if (elastomer!=m.shell_rubber.end()) {
+                    if (m.shell_jc.count(e)) throw std::invalid_argument("Conflicting shell materials");
+                    elastomer->second.validate();
+                }
+                const auto ref=make_shell_state(h,pos,ply!=m.laminates.end());
                 if (!initial) {
                     if (!m.initial_shell_data.empty()) s.shell_state[e]=m.initial_shell_data[e];
                     s.shell_state[e].area=m.restart_shell_mass.empty() ? ref.area :
@@ -657,7 +695,8 @@ struct Workspace {
             plate.body=rb.state+m.contact_body;
         }
         return {ClockInputs(m.cfg),{map(s.ext_history),map(s.ext_history_offset),s.layout},
-                map(extensions),map(section_laws),map(section_ids),map(materials),map(m.solid_material_id),map(a.forms),map(ip_offset),
+                map(extensions),map(section_laws),map(section_ids),map(laminates),map(rubber),
+                map(materials),map(m.solid_material_id),map(a.forms),map(ip_offset),
                 map(s.solid_ip_state),pressure.view(map),applied.view(map,s.blast_pulses),rb,
                 map.scalar(clock),-m.dt2ms,m.cfg.assembly==AssemblyMode::Atomic,
                 a.node_count(),int(m.beam_x.size()),a.element_count(),int(m.beams.size()),m.beam_probe,

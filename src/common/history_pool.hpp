@@ -7,6 +7,7 @@
 namespace fhy {
 
 FHY_HD inline int strength_slots(MaterialModel m) {
+    if (finite_solid(m)) return rubber_model(m) ? 9 : foam_model(m) ? 15 : 27;
     return m==MaterialModel::JohnsonCook ? 5 : m==MaterialModel::GeologicCap ? 3 :
            m==MaterialModel::SoilFoam || m==MaterialModel::MohrCoulomb ||
            m==MaterialModel::DruckerPrager ? 2 : 0;
@@ -15,8 +16,19 @@ FHY_HD inline int strength_slots(MaterialModel m) {
 // Each width has one dense block of columns. Consecutive points in a
 // homogeneous region read consecutive words, including across cells.
 struct HistoryLayout {
-    static constexpr int max_slots=8;
-    int stride[max_slots+1]{};
+    // Index by the widths actually used, preserving both the 9-word M13
+    // device view and the original ascending order of checkpoint columns.
+    static constexpr int groups=9;
+    static constexpr int max_slots=27;
+    int stride[groups]{};
+    FHY_HD static constexpr int index(int width) {
+        return width==2 ? 0 : width==3 ? 1 : width==5 ? 2 : width==6 ? 3 :
+               width==8 ? 4 : width==9 ? 5 : width==15 ? 6 : width==17 ? 7 : width==27 ? 8 : -1;
+    }
+    static constexpr int width(int group) {
+        return group==0 ? 2 : group==1 ? 3 : group==2 ? 5 : group==3 ? 6 :
+               group==4 ? 8 : group==5 ? 9 : group==6 ? 15 : group==7 ? 17 : 27;
+    }
 };
 
 template<class T>
@@ -33,8 +45,9 @@ struct HistoryView {
     const int* offsets{};
     HistoryLayout layout{};
     FHY_HD HistoryPoint<T> point(int e,int width) const {
-        if (!width || !offsets || offsets[e]<0) return {};
-        return {data+offsets[e],layout.stride[width]};
+        const int group=HistoryLayout::index(width);
+        if (group<0 || !offsets || offsets[e]<0) return {};
+        return {data+offsets[e],layout.stride[group]};
     }
 };
 
@@ -50,17 +63,18 @@ struct HistoryPool {
     HistoryPoint<const T> point(int e,int width) const {
         if (!width) return {};
         const int offset=ext_history_offset.at(e);
-        if (offset<0 || width<1 || width>HistoryLayout::max_slots || layout.stride[width]==0)
+        const int group=HistoryLayout::index(width);
+        if (offset<0 || group<0 || layout.stride[group]==0)
             throw std::invalid_argument("Missing extended history");
-        return {&ext_history.at(offset),layout.stride[width]};
+        return {&ext_history.at(offset),layout.stride[group]};
     }
     T ext_value(int e,int ip,int field) const {
         // For inspection use the precomputed width ranges. The hot
         // update knows the width from the material and uses point().
         const int off=ext_history_offset.at(e);
         int start=0;
-        for (int w=1;w<=HistoryLayout::max_slots;++w) {
-            const int n=layout.stride[w];
+        for (int i=0;i<HistoryLayout::groups;++i) {
+            const int w=HistoryLayout::width(i), n=layout.stride[i];
             if (off>=start && off<start+n && field>=0 && field<w && ip>=0 && off+ip<start+n)
                 return ext_history.at(off+ip+n*field);
             start+=n*w;
@@ -77,21 +91,24 @@ struct HistoryPool {
             const auto s=shape(e);
             const int slots=s.first, nips=s.second;
             if (!slots) continue;
-            if (slots<0 || slots>HistoryLayout::max_slots || nips<1 ||
+            const int group=HistoryLayout::index(slots);
+            if (group<0 || nips<1 ||
                 nips>(INT_MAX-total)/slots) throw std::length_error("Extended history exceeds capacity");
-            layout.stride[slots]+=nips;
+            layout.stride[group]+=nips;
             total+=slots*nips;
         }
         ext_history.assign(layout_only ? 0 : total,T(0));
         ext_history_offset.assign(total ? count : 0,-1);
         if (!total) return 0;
-        int next[HistoryLayout::max_slots+1]{};
-        for (int i=1;i<=HistoryLayout::max_slots;++i) next[i]=next[i-1]+(i-1)*layout.stride[i-1];
+        int next[HistoryLayout::groups]{};
+        for (int i=1;i<HistoryLayout::groups;++i)
+            next[i]=next[i-1]+HistoryLayout::width(i-1)*layout.stride[i-1];
         for (int e=0;e<count;++e) {
             const auto s=shape(e);
             if (s.first) {
-                ext_history_offset[e]=next[s.first];
-                next[s.first]+=s.second;
+                const int group=HistoryLayout::index(s.first);
+                ext_history_offset[e]=next[group];
+                next[group]+=s.second;
             }
         }
         return total;

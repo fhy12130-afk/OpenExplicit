@@ -161,7 +161,7 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
     if constexpr (Extended) {
         if (ext.law) {
             const T old[]={xx0,yy0,zz0,xy0,yz0,zx0};
-            speed=dispatch_detail::advance(m,s,ext,old,lx,ly,lz,dt);
+            speed=dispatch_detail::advance(m,s,ext,old,lx,ly,lz,dt,weight);
         }
     }
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
@@ -176,7 +176,10 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
     const T power2 = (xx0 + xx1 - T(2)*q)*lx.x + (yy0 + yy1 - T(2)*q)*ly.y
                    + (zz0 + zz1 - T(2)*q)*lz.z + (xy0 + xy1)*xy
                    + (yz0 + yz1)*yz + (zx0 + zx1)*zx;
-    s.ie += 0.5 * double(power2) * double(weight) * dt;
+    // Exact reference work already includes the MAT_057 hysteresis loop.
+    if (rubber_model(m.model) || dispatch_detail::potential_foam(m,ext.law))
+        s.ie-=double(q)*tr*weight*dt;
+    else s.ie += 0.5 * double(power2) * double(weight) * dt;
     return speed;
 }
 

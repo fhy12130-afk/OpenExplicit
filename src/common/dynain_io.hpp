@@ -283,7 +283,8 @@ void write_solid_ip(std::ostream& out,const SolverConfig& cfg,const State<T>& h,
     for (const auto& q : h.Q) modes=modes || q.x!=0 || q.y!=0 || q.z!=0;
     // Solver bookkeeping is separate from material history. LS-DYNA
     // ignores these comments and consumes only the ordinary LARGE cards.
-    const bool reference=cfg.material==MaterialModel::SoilFoam && cfg.eos_model()==EosModel::None;
+    const bool reference=(cfg.material==MaterialModel::SoilFoam || finite_solid(cfg.material)) &&
+                         cfg.eos_model()==EosModel::None && h.kc.V0>0;
     if (reference || h.failed || h.hg || modes || (!kc && (h.ie || h.kc.visc_p))) {
         out << "$ OpenExplicit solid " << h.ie << ' ' << h.hg << ' ' << h.failed << ' ' << h.kc.visc_p;
         if (modes) for (const auto& q : h.Q) out << ' ' << q.x << ' ' << q.y << ' ' << q.z;
@@ -360,25 +361,29 @@ void write_beam(std::ostream& out,int eid,const BeamMaterial<T>& mat,const BeamS
 }
 
 template<class T>
-void write_shell(std::ostream& out,int eid,const ShellElement<T>& e,const ShellState<T>& h,
-                 const Vec<T>* pos,bool package,HistoryPoint<const T> ext={}) {
-    const int width=ext.base ? 5 : 0;
+void write_shell(std::ostream& out,int eid,const StructuralModel<T>& m,const StructuralState<T>& s,
+                 int index,const Vec<T>* pos,bool package) {
+    const auto& e=m.shells[index];
+    const auto& h=s.shell_state[index];
+    const int width=shell_history_width(m,index);
+    const auto ext=s.point(m.solid.element_count()+int(m.beams.size())+index,width);
     const shell_detail::Geometry<T> g(pos,e.count);
     if (!(g.area>0)) throw std::invalid_argument("Degenerate dynain shell");
     out << "$ OpenExplicit shell " << h.hg.x << ' ' << h.hg.y << ' ' << h.hg.z << ' '
         << h.bend.x << ' ' << h.bend.y << ' ' << h.bend.z;
     for (T v : h.drill) out << ' ' << v;
+    if (width==Laminate::slots) out << ' ' << h.ip[0].back[0]; // reference step for TFAIL
     out << '\n';
     // EID, NPLANE, NTHICK, NHISV, NTENSR, LARGE.
     history_header(out,{eid,1,e.nip,5+width,0,1});
     for (int j=0; j<e.nip; ++j) {
-        auto ip=h.ip[j];
+        auto ip=shell_point(m,s,index,j);
         global_tensor(ip.stress,g.frame);
         global_tensor(ip.back,g.frame);
         const auto* p=ip.stress;
         const auto* b=ip.back;
-        double v[18]={shell_detail::layer(e.nip,j,e.lobatto).z,p[0],p[1],p[2],p[3],p[4],p[5],
-                          ip.epsp,b[0],b[1],b[3],b[4],b[5]};
+        double v[13+Laminate::slots]={shell_rule(m,index,j).z,p[0],p[1],p[2],p[3],p[4],p[5],
+                                     ip.epsp,b[0],b[1],b[3],b[4],b[5]};
         for (int i=0;i<width;++i) v[13+i]=ext.ip(j)[i];
         if (package) {
             // R12 LARGE=1 starts HISV on a separate card after EPS.
@@ -522,8 +527,7 @@ void write_structural_dynain(const std::string& path,const StructuralModel<T>& m
             const int b=h.node[j];
             pos[j]=(m.beam_x.at(b)-m.beam_x.at(a))+(s.beam_u[b]-s.beam_u[a]);
         }
-        dynain_detail::write_shell(out,external(m.shell_ids,e),h,s.shell_state[e],pos,package,
-                                   s.point(int(es+m.beams.size()+e),m.shell_jc.count(int(e)) ? 5 : 0));
+        dynain_detail::write_shell(out,external(m.shell_ids,e),m,s,int(e),pos,package);
     }
     out << "*END\n";
     out.close();

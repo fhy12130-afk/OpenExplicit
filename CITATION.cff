@@ -7,7 +7,7 @@ authors:
     given-names: Hanyu
     affiliation: Nanjing Tech University
 license: MIT
-version: 1.5.0
+version: 1.7.0
 date-released: "2026-12-31"
 repository-code: "https://github.com/fhy12130-afk/OpenExplicit"
 keywords:
@@ -19,6 +19,9 @@ keywords:
   - cuda
   - structural-dynamics
   - elastoplasticity
+  - hyperelasticity
+  - laminated-composites
+  - brittle-damage
   - equations-of-state
   - soil-structure-interaction
   - concrete-damage

@@ -441,10 +441,10 @@ class DatabaseWriter : private database_detail::Samples<T> {
             const auto& h=m.shells[i];
             double stress[6]{}, peak=0;
             for (int j=0; j<h.nip; ++j) {
-                const auto& p=s.shell_state[i].ip[j];
+                const auto p=shell_point(m,s,int(i),j);
                 peak=std::max(peak,double(p.epsp));
                 if (!s.shell_alive[i]) continue;
-                const double w=.5*shell_detail::layer(h.nip,j,h.lobatto).w;
+                const double w=.5*shell_rule(m,int(i),j).w;
                 for (int k=0; k<6; ++k) stress[k]+=w*p.stress[k];
             }
             emit(id(m.shell_ids,i),"shell",stress,peak,0);

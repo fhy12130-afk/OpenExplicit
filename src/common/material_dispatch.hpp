@@ -11,7 +11,8 @@ struct SolidHistory {
     const StrengthEos* law=nullptr;
     HistoryPoint<T> h{};
     double volume_ratio=0.;
-    FHY_HD SolidHistory ip(int p) const { return {law,h.ip(p),volume_ratio}; }
+    const double* deformation=nullptr;
+    FHY_HD SolidHistory ip(int p) const { return {law,h.ip(p),volume_ratio,nullptr}; }
 };
 
 namespace dispatch_detail {
@@ -25,11 +26,82 @@ FHY_HD inline void set_pressure(T* s,double p) {
     for (int i=0;i<3;++i) s[i]=T(double(s[i])+shift);
 }
 
+// Current-configuration gradient: dx_old/dx_new = I - dt L_new.
+// This exact incremental map preserves the pre-import deformation when a
+// dynain file uses updated nodal coordinates as its new reference.
+template<class T>
+FHY_HD inline bool increment(double* f,const double* prev,Vec<T> x,Vec<T> y,Vec<T> z,double dt) {
+    const Vec<double> a{1.-dt*x.x,-dt*x.y,-dt*x.z};
+    const Vec<double> b{-dt*y.x,1.-dt*y.y,-dt*y.z};
+    const Vec<double> c{-dt*z.x,-dt*z.y,1.-dt*z.z};
+    const Vec<double> inv[]={cross(b,c),cross(c,a),cross(a,b)};
+    const double det=dot(a,inv[0]);
+    if (!(det>0.)) return false;
+    for (int i=0;i<3;++i) {
+        const auto v=(inv[0]*prev[i]+inv[1]*prev[3+i]+inv[2]*prev[6+i])*(1./det);
+        f[i]=v.x; f[3+i]=v.y; f[6+i]=v.z;
+    }
+    return true;
+}
+
+template<class T>
+FHY_HD inline bool inelastic(const Material<T>& mat,const StrengthEos& law,
+                             const double* prev,const double* f,double dt,double length,
+                             HistoryPoint<T> h,T* stress,T& epsp) {
+    const double g=mat.shear,lambda=mat.lambda;
+    if (foam_model(mat.model))
+        return foam_update(mat.model,law.foam,mat.dynamic,mat.flow_points(),2.*g,prev,f,dt,
+                           h,stress,epsp,mat.points,length/mat.cp);
+    const double nu=.5*lambda/(lambda+g);
+    return brittle_update(law.brittle,2.*g*(1.+nu),nu,length,f,h,stress,epsp);
+}
+
+template<class T>
+FHY_HD inline bool potential_foam(const Material<T>& mat,const StrengthEos* law) {
+    return mat.model==MaterialModel::LowDensityFoam && law && law->foam.damp==0. &&
+           !mat.dynamic.rate_sensitive();
+}
+
+template<class T,class Point>
+FHY_HD inline double finite_update(const Material<T>& mat,Point& s,SolidHistory<T> ext,
+                                   Vec<T> x,Vec<T> y,Vec<T> z,double dt,double weight) {
+    double prev[9]{},next[9]{};
+    for (int i=0;i<9;++i) prev[i]=ext.h[i];
+    const double* f=ext.deformation;
+    if (!f) {
+        if (!increment(next,prev,x,y,z,dt)) return 0.;
+        f=next;
+    }
+    const double j=rubber_detail::determinant(f);
+    if (!(j>0. && j<DBL_MAX)) return 0.;
+    if (rubber_model(mat.model)) {
+        const auto& r=ext.law->rubber;
+        double stress[6]{};
+        if (!rubber_stress(r,f,stress)) return 0.;
+        for (int i=0;i<6;++i) s.stress[i]=T(stress[i]);
+        s.ie+=(rubber_energy(r,f)-rubber_energy(r,prev))*weight/j;
+    } else {
+        const bool potential=potential_foam(mat,ext.law);
+        double old[5]{};
+        if (potential) {
+            old[0]=ext.h[10];
+            old[1]=ext.h[11];
+            for (int i=0;i<3;++i) old[i+2]=-double(ext.h[12+i]);
+        }
+        if (!inelastic(mat,*ext.law,prev,f,dt,cbrt(double(s.kc.V0)),ext.h,s.stress,s.epsp))
+            return 0.;
+        if (potential)
+            s.ie+=foam_detail::work_increment(ext.law->foam.tc,2.*mat.shear,old,ext.h)*weight/j;
+    }
+    for (int i=0;i<9;++i) ext.h[i]=T(f[i]);
+    return mat.cp;
+}
+
 // Existing strengths may also be used with an independent EOS. For these
 // the old return has run before entry. Only its deviatoric part survives.
 template<class T,class Point>
 FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext,
-                             const T* old,Vec<T> x,Vec<T> y,Vec<T> z,double dt) {
+                             const T* old,Vec<T> x,Vec<T> y,Vec<T> z,double dt,double weight) {
     const auto& law=*ext.law;
     const auto& eos=law.eos;
     const bool coupled=eos.model!=EosModel::None;
@@ -42,6 +114,7 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
         const auto b=eos.branch(rho,ext.h[slots+2],ext.h[slots+1]);
         return sqrt((b.bulk(ext.h[slots])+4*g/3.)/rho);
     }
+    if (finite_solid(mat.model)) return finite_update(mat,s,ext,x,y,z,dt,weight);
     const T de[]={T(dt*x.x),T(dt*y.y),T(dt*z.z),T(.5*dt*(double(x.y)+y.x)),
                   T(.5*dt*(double(y.z)+z.y)),T(.5*dt*(double(z.x)+x.z))};
     const double tr=double(de[0])+de[1]+de[2];
@@ -64,7 +137,7 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
         for (int i=0;i<6;++i) s.stress[i]=T(result.first*dev[i]-(i<3 ? p : 0.));
     }
     double speed=mat.cp, p=p0;
-    const bool soil=mat.model>=MaterialModel::SoilFoam;
+    const bool soil=mat.model>=MaterialModel::SoilFoam && mat.model<=MaterialModel::GeologicCap;
     T geo[3]{}, eh[3]{};
     const double v=eos.v0*j;
     if (coupled) p=eos.pressure(rho,v,ext.h[slots],ext.h[slots+1]);

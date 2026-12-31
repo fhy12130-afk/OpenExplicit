@@ -147,7 +147,7 @@ FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
         ly = ly+b*dv.y;
         lz = lz+b*dv.z;
     }
-    const T delta = (trace_value-(lx.x+ly.y+lz.z))/T(3);
+    const T delta = finite_solid(m.model) ? T(0) : (trace_value-(lx.x+ly.y+lz.z))/T(3);
     lx.x += delta;
     ly.y += delta;
     lz.z += delta;
@@ -163,7 +163,7 @@ FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
     for (int i=0; i<n; ++i) {
         const auto b = point.grad[i];
         const Vec<T> dev{dot(xx,b),dot(yy,b),dot(zz,b)};
-        f[i] = f[i]+(dev+bulk.grad[i]*(mean-q))*point.volume;
+        f[i] = f[i]+(dev+(finite_solid(m.model) ? b : bulk.grad[i])*(mean-q))*point.volume;
     }
     return speed;
 }
@@ -202,6 +202,24 @@ FHY_HD inline bool solid_erodes(SolidForm form, const Vec<T>* x, const Vec<T>* r
                                   volume,V0,voleps,mxeps);
 }
 
+// Form I+grad_X(u) from the actual reference interpolation at this
+// quadrature point, independent of step size or the projected B-bar rate.
+template<class T>
+FHY_HD inline void deformation_gradient(double* f,int n,const Vec<T>* x,
+                                         const Vec<T>* ref,const Geometry<T>& original) {
+    f[0]=f[4]=f[8]=1.;
+    for (int a=1;a<n;++a) {
+        const auto du=(x[a]-x[0])-(ref[a]-ref[0]);
+        const auto b=original.grad[a];
+        const double grad[]={double(b.x),double(b.y),double(b.z)};
+        for (int k=0;k<3;++k) {
+            f[k]+=du.x*grad[k];
+            f[k+3]+=du.y*grad[k];
+            f[k+6]+=du.z*grad[k];
+        }
+    }
+}
+
 template<class T,bool Extended=true>
 FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>* v,
                                    const Geometry<T>& g, const Material<T>& m, double dt,
@@ -211,6 +229,13 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
     if constexpr (Extended) {
         if (ext.law && !(ext.volume_ratio>0))
             ext.volume_ratio=form==SolidForm::Tet4_NodalPressure ? exp(nodal_ev) : double(g.volume)/s.kc.V0;
+    }
+    const bool total=Extended && ext.law && finite_solid(m.model) && ref &&
+                     !ext.law->updated_reference && dt>0.;
+    double f[9]{};
+    if (total && !solid_extra_ips(form)) {
+        deformation_gradient(f,solid_corners(form),x,ref,solid_geometry(form,ref));
+        ext.deformation=f;
     }
     if (form==SolidForm::Hex8_1Pt) {
         return (m.kc || m.cscm)
@@ -247,8 +272,16 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
         if (!(point.volume>0)) return 0;
         Vec<T> local[8]{};
         const bool check=ref && m.check_failure();
+        auto history=ext.ip(p);
+        double fp[9]{};
+        if (total) {
+            const auto g0=n==8 ? solid_detail::hex_point(ref,p) : solid_detail::wedge_point(ref,p);
+            if (!(g0.volume>0)) return 0.;
+            deformation_gradient(fp,n,x,ref,g0);
+            history.deformation=fp;
+        }
         const double cp=solid_detail::integrate<T,Extended>(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],
-                                                 check ? local : force,ext.ip(p));
+                                                 check ? local : force,history);
         if (!(cp>0)) return 0;
         if (check) {
             const auto g0=n==8 ? solid_detail::hex_point(ref,p) : solid_detail::wedge_point(ref,p);

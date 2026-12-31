@@ -2,6 +2,20 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [1.7.0] - 2026-12-31
+
+### Added
+
+- Finite-strain Mooney–Rivlin and one- to eight-term Ogden materials for solids and plane-stress shells, with a spatial elastic tangent for M12.
+- Crushable and low-density foams with tabulated loading, unloading and damping. Orthogonal brittle cracking with fracture energy, compression and closure.
+- Up to 16 orthotropic shell plies with material angles, thickness integration, mode-specific failure and all-ply erosion.
+- [Cyclic bearing](examples/m14_lrb_rubber.k) and [CFRP impact](examples/m14_cfrp_impact.k) decks and an [M14 regression suite](tests/test_m14_hyper_foam_composite.cpp).
+
+### Changed
+
+- Extended the shared CPU/CUDA material dispatch, keyword preflight, structural checkpoint v6, dynain and physical-scale output. HistoryPool keeps its nine-word descriptor and allocates only the fields required by the model.
+- See the [M14 card reference](STRUCTURAL.md#m14-finite-strain-and-layered-shells) for supported inputs, finite compressibility and numerical validation limits.
+
 ## [1.5.0] - 2026-12-31
 
 ### Added

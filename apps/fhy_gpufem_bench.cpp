@@ -705,6 +705,11 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
                           c.material==MaterialModel::MohrCoulomb ? "mohr_coulomb" :
                           c.material==MaterialModel::DruckerPrager ? "drucker_prager" :
                           c.material==MaterialModel::GeologicCap ? "geologic_cap_model" :
+                          c.material==MaterialModel::MooneyRivlin ? "mooney_rivlin_rubber" :
+                          c.material==MaterialModel::Ogden ? "ogden_rubber" :
+                          c.material==MaterialModel::CrushableFoam ? "crushable_foam" :
+                          c.material==MaterialModel::LowDensityFoam ? "low_density_foam" :
+                          c.material==MaterialModel::BrittleDamage ? "brittle_damage" :
                           !c.hardening.empty() ? "mat024" :
                           c.material==MaterialModel::J2Plastic ? "j2" : "elastic";
     const auto es = m.solid.element_count();
@@ -803,7 +808,7 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
         for (int e=0;e<es;++e) {
             const auto& law=m.material(e);
             epsp=std::max(epsp,double(a.solid_state[e].epsp));
-            if (!strength_slots(law.material)) continue;
+            if (!strength_slots(law.material) || finite_solid(law.material)) continue;
             const int n=std::max(1,solid_extra_ips(m.solid.form(e)));
             for (int k=0;k<n;++k) {
                 const int ep=law.material==MaterialModel::SoilFoam || law.material==MaterialModel::GeologicCap ? 1 : 0;

@@ -120,6 +120,8 @@ struct StructuralModel {
     std::vector<T> initial_discrete_plastic;
     // Empty tables use cfg for all elements. Otherwise IDs index the table.
     std::map<int,SectionLaw> beam_jc, shell_jc;
+    std::map<int,Laminate> laminates;
+    std::map<int,RubberConfig> shell_rubber;
     std::map<int,std::vector<T>> initial_solid_ext, initial_beam_ext, initial_shell_ext;
     std::vector<SolverConfig> solid_materials;
     std::vector<int> solid_material_id, solid_ids;
@@ -182,6 +184,27 @@ struct StructuralState : HistoryPool<T> {
     std::vector<RigidBodyState> rigid_bodies;
     std::vector<Vec<double>> rigid_centers; // rebuilt on restart, includes attached nodal masses
 };
+
+template<class T>
+int shell_history_width(const StructuralModel<T>& m,int e) {
+    return m.laminates.count(e) ? Laminate::slots : m.shell_rubber.count(e) ? 9 :
+           m.shell_jc.count(e) ? 5 : 0;
+}
+
+template<class T>
+shell_detail::Gauss shell_rule(const StructuralModel<T>& m,int e,int k) {
+    const auto it=m.laminates.find(e);
+    return shell_rule(m.shells[e],k,it==m.laminates.end() ? nullptr : &it->second);
+}
+
+// The fixed legacy record remains unchanged for v6 checkpoints and for
+// models without extended history. Laminate stresses live in the pool.
+template<class T>
+ShellPoint<T> shell_point(const StructuralModel<T>& m,const StructuralState<T>& s,int e,int k) {
+    if (!m.laminates.count(e)) return s.shell_state[e].ip[k];
+    const int offset=m.solid.element_count()+int(m.beams.size())+e;
+    return ply_point(s.point(offset,Laminate::slots).ip(k));
+}
 
 // For a fracturing metal the scalar history channel carries the most
 // damaged point (including a deleted point). Otherwise it carries epsp.

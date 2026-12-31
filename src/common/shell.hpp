@@ -1,6 +1,8 @@
 #pragma once
 
 #include "beam_hl.hpp"
+#include "composite.hpp"
+#include "hyperelastic.hpp"
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -273,9 +275,145 @@ FHY_HD inline double stable_step(const ShellElement<T>& e, const Geometry<T>& g,
 
 } // namespace shell_detail
 
+// The ordinary element record keeps only a conservative stiffness bound
+// for explicit stability and stabilization, and the actual mean density.
+// Constitutive forces always come from the plies themselves.
 template<class T>
-ShellState<T> make_shell_state(const ShellElement<T>& e, const Vec<T>* x) {
-    if ((e.count!=3 && e.count!=4) || e.nip<2 || e.nip>9 ||
+void set_laminate(ShellElement<T>& e,const Laminate& l) {
+    if (l.count<1 || l.count>Laminate::capacity || !(l.thickness>0))
+        throw std::invalid_argument("Empty or invalid laminate");
+    double bound=0.,mass=0.;
+    for (int k=0;k<l.count;++k) {
+        const auto& p=l.layers[k];
+        const auto& m=p.mat;
+        m.validate();
+        const double d=1.-m.prba*m.prba*m.ea/m.eb;
+        const double q=(.5*(m.ea+m.eb)+std::hypot(.5*(m.ea-m.eb),m.prba*m.ea))/d;
+        bound=std::max({bound,q,2.*m.gab,2.*m.gbc,2.*m.gca});
+        mass+=m.rho*p.thickness;
+    }
+    e.nip=l.count; e.h=T(l.thickness);
+    e.mat=ShellMaterial<T>{};
+    e.mat.rho=T(mass/l.thickness);
+    e.mat.nu=0; e.mat.E=T(bound);
+}
+
+// Passed by value for an individual shell. An empty law follows the
+// legacy integration rule without allocating any extended state.
+template<class T>
+struct ShellLaw {
+    const Laminate* laminate=nullptr;
+    const RubberConfig* rubber=nullptr;
+    HistoryPoint<T> history{};
+    // abscissa of the geometry supplied to advance_shell in [0,1]
+    double fraction=1.;
+    bool tangent=false;
+    const double (*modulus)[6][6]=nullptr;
+};
+
+template<class T>
+FHY_HD inline ShellPoint<T> ply_point(HistoryPoint<const T> h) {
+    ShellPoint<T> p{};
+    p.stress[0]=h[ply_detail::sxx]; p.stress[1]=h[ply_detail::syy];
+    p.stress[3]=h[ply_detail::sxy]; p.stress[4]=h[ply_detail::syz]; p.stress[5]=h[ply_detail::szx];
+    p.epsp=h[ply_detail::dead];
+    return p;
+}
+
+namespace shell_detail {
+
+// In the corotating frame the two edge vectors form an upper triangular
+// matrix U. U(new) U(old)^-1 is the exact membrane increment, including
+// finite spin, independently of the velocity gradient sampling time.
+struct MembraneMap {
+    double a=1., b=0., d=1.;
+    template<int N,class T>
+    FHY_HD bool init(const Vec<T>* x,const Vec<T>* v,double dt,double fraction) {
+        double u[2][3]{};
+        for (int n=0;n<2;++n) {
+            Vec<T> y[4]{};
+            for (int i=1;i<N;++i) y[i]=x[i]-x[0]+(v[i]-v[0])*T((n-fraction)*dt);
+            const Geometry<T> g(y,N);
+            if (!(g.length>0)) return false;
+            const auto edge=g.pos[1]-g.pos[0];
+            const auto t=g.pos[2]-g.pos[0];
+            const auto along=N==4 ? edge+g.pos[2]-g.pos[3] : edge;
+            const auto across=N==4 ? t+g.pos[3]-g.pos[1] : t;
+            u[n][0]=along.x; u[n][1]=across.x; u[n][2]=across.y;
+            if (!(along.x>0 && across.y>0)) return false;
+        }
+        a=u[1][0]/u[0][0]; b=(u[1][1]-a*u[0][1])/u[0][2]; d=u[1][2]/u[0][2];
+        return true;
+    }
+};
+
+// Solve the true Cauchy plane-stress constraint for the thickness stretch.
+// A bracket is required even for strongly compressed Ogden branches.
+FHY_HD inline bool plane_stretch(const RubberConfig& r,double* F,double* stress) {
+    const double det=F[0]*F[4]-F[1]*F[3];
+    if (!(det>0.)) return false;
+    double lo=1./det,hi=lo;
+    F[8]=lo;
+    if (!rubber_stress(r,F,stress)) return false;
+    double flo=stress[2],fhi=flo;
+    for (int j=0;j<60 && (flo>0. || fhi<0.);++j) {
+        F[8]=flo>0. ? .5*lo : 2.*hi;
+        if (!rubber_stress(r,F,stress)) return false;
+        if (flo>0.) { lo=F[8]; flo=stress[2]; }
+        else { hi=F[8]; fhi=stress[2]; }
+    }
+    if (!(flo<=0. && fhi>=0.)) return false;
+    for (int j=0;j<80;++j) {
+        if (fabs(stress[2])<=64.*DBL_EPSILON*(r.bulk+r.shear())) return true;
+        const double t=-flo/(fhi-flo);
+        F[8]=lo+(hi-lo)*(j%3==2 ? .5 : t);
+        if (!rubber_stress(r,F,stress)) return false;
+        if (stress[2]>0.) { hi=F[8]; fhi=stress[2]; }
+        else { lo=F[8]; flo=stress[2]; }
+        if (hi-lo<=8.*DBL_EPSILON*lo) return true;
+    }
+    return false;
+}
+
+template<class T>
+FHY_HD inline bool rubber_layer(ShellPoint<T>& ip,const ShellLaw<T>& law,int k,
+                                const MembraneMap& inc,Vec<T> wx,Vec<T> wy,Vec<T> shear) {
+    auto h=law.history.ip(k);
+    double F[9]{},stress[6]{};
+    // Shell-director curvature adds the signed tangential velocity
+    // gradient z d(theta)/dx to the mid-surface map.
+    for (int j=0;j<3;++j) {
+        F[j]=(inc.a+wx.y)*h[j]+(inc.b+wy.y)*h[3+j];
+        F[3+j]=-double(wx.x)*h[j]+(inc.d-wy.x)*h[3+j];
+    }
+    F[2]+=double(shear.x)*h[8]; F[5]+=double(shear.y)*h[8];
+    if (!plane_stretch(*law.rubber,F,stress)) return false;
+    for (int j=0;j<9;++j) h[j]=T(F[j]);
+    for (int j=0;j<6;++j) ip.stress[j]=j==2 ? T(0) : T(stress[j]);
+    return true;
+}
+
+template<class T>
+FHY_HD inline void rubber_column(ShellPoint<T>& ip,const double (&c)[6][6],Vec<T> e,Vec<T> shear) {
+    const double b[]={e.x,e.y,0.,e.z,shear.y,shear.x};
+    for (int i=0;i<6;++i) {
+        double value=0.;
+        for (int j=0;j<6;++j) value+=(c[i][j]-c[i][2]*c[2][j]/c[2][2])*b[j];
+        ip.stress[i]=T(value);
+    }
+}
+
+} // namespace shell_detail
+
+template<class T>
+FHY_HD inline shell_detail::Gauss shell_rule(const ShellElement<T>& e,int k,const Laminate* l) {
+    if (l) return {l->zeta(k),l->weight(k)};
+    return shell_detail::layer(e.nip,k,e.lobatto);
+}
+
+template<class T>
+ShellState<T> make_shell_state(const ShellElement<T>& e, const Vec<T>* x,bool layered=false) {
+    if ((e.count!=3 && e.count!=4) || (layered ? (e.nip<1 || e.nip>Laminate::capacity) : (e.nip<2 || e.nip>9)) ||
         !(e.h>0 && e.shrf>0 && e.qh>=0 && std::isfinite(e.h) &&
           std::isfinite(e.shrf) && std::isfinite(e.qh)))
         throw std::invalid_argument("Invalid shell geometry, shear factor or integration rule");
@@ -299,7 +437,8 @@ template<int N, class T>
 FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
                                      const Vec<T>* v, const Vec<T>* omega, double dt,
                                      ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                     const TimePoint* points, double* hg_work,jc_detail::Section<T> jc) {
+                                     const TimePoint* points, double* hg_work,jc_detail::Section<T> jc,
+                                     ShellLaw<T> law) {
     Geometry<T> g(x,N);
     if (!(g.length>0)) return 0;
     const T d=T(dt), area=g.area;
@@ -338,24 +477,6 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
     Vec<T> NF{}, M{}, Q{};
     int active=0;
     const T sh=root(e.shrf);
-    for (int k=0; k<e.nip; ++k) {
-        auto& ip=s.ip[k];
-        if (m.failed(ip.epsp) || jc.failed(k)) continue;
-        const auto q=layer(e.nip,k,e.lobatto);
-        const T z=e.h*T(.5*q.z), weight=e.h*T(.5*q.w)*area;
-        if (dt>0) {
-            if (jc.law) jc.shell(k,ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt);
-            else plane_stress(ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt,points);
-        }
-        if (m.failed(ip.epsp) || jc.failed(k)) continue;
-        ++active;
-        const Vec<T> stress{ip.stress[0],ip.stress[1],ip.stress[3]};
-        NF=NF+stress*weight;
-        M=M+stress*(weight*z);
-        Q=Q+Vec<T>{ip.stress[5],ip.stress[4],0}*(weight*sh);
-    }
-    if (jc.removed(active,e.nip)) { alive=0; return DBL_MAX; }
-
     // Projected Belytschko-Tsay hourglass modes are orthogonal to affine
     // velocity and angular velocity fields, also on non-parallelograms.
     T gamma[4]{}, gamma2=0;
@@ -364,6 +485,58 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
         gamma2+=gamma[i]*gamma[i];
     }
     const double cfl=stable_step<N>(e,g,edge,op,grad2,gamma2,s.area,shell_gyration2(e,s));
+    // Integrate the transverse moduli of surviving plies for the
+    // nonconstant edge-gap modes, in the same axes as the center shear.
+    double gx=0.,gy=0.,gxy=0.;
+    MembraneMap inc{};
+    if (law.rubber && dt>0 && !law.tangent && !inc.init<N>(x,v,dt,law.fraction)) return 0.;
+    if (law.laminate && !law.tangent && !(s.ip[0].back[0]>0)) s.ip[0].back[0]=T(cfl);
+    for (int k=0;k<e.nip;++k) {
+        const auto q=shell_rule(e,k,law.laminate);
+        const auto h=law.history.ip(k);
+        const T thick=law.rubber ? e.h*h[8] : e.h;
+        const T z=thick*T(.5*q.z);
+        ShellPoint<T> ply{};
+        auto& ip=k<9 ? s.ip[k] : ply;
+        Vec<T> correction{};
+        if (law.laminate) {
+            const auto& p=law.laminate->layers[k];
+            if (h[ply_detail::dead]) continue;
+            if (dt>0) {
+                const double step=!law.tangent && p.mat.tfail>.1 ? cfl/s.ip[0].back[0] : cfl;
+                ply_detail::update(p,h,(membrane+kappa*z)*d,kappa*d,shear*(sh*d),step,law.tangent);
+            }
+            const auto reference=s.ip[0].back[0];
+            ip=ply_point<T>({h.base,h.stride});
+            if (k==0) ip.back[0]=reference;
+            if (h[ply_detail::dead]) continue;
+            gx+=p.thickness*(p.mat.gca*p.c*p.c+p.mat.gbc*p.s*p.s);
+            gy+=p.thickness*(p.mat.gca*p.s*p.s+p.mat.gbc*p.c*p.c);
+            gxy+=p.thickness*(p.mat.gca-p.mat.gbc)*p.c*p.s;
+            const auto b=ply_detail::intrinsic(p,h);
+            correction={T(b.x),T(b.y),T(b.z)};
+        } else if (law.rubber) {
+            if (law.tangent) rubber_column(ip,law.modulus[k],(membrane+kappa*z)*d,shear*(sh*d));
+            else if (dt>0 && !rubber_layer(ip,law,k,inc,wx*(z*d),wy*(z*d),shear*(sh*d))) return 0.;
+        } else {
+            if (m.failed(ip.epsp) || jc.failed(k)) continue;
+            if (dt>0) {
+                if (jc.law) jc.shell(k,ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt);
+                else plane_stress(ip,m,(membrane+kappa*z)*d,shear*(sh*d),dt,points);
+            }
+            if (m.failed(ip.epsp) || jc.failed(k)) continue;
+        }
+        ++active;
+        const T current=law.rubber ? e.h*h[8] : e.h;
+        const T weight=current*T(.5*q.w)*area;
+        const Vec<T> stress{ip.stress[0],ip.stress[1],ip.stress[3]};
+        NF=NF+stress*weight;
+        M=M+stress*(weight*(current*T(.5*q.z)));
+        if (law.laminate) M=M+correction*weight;
+        Q=Q+Vec<T>{ip.stress[5],ip.stress[4],0}*(weight*sh);
+    }
+    if (jc.removed(active,e.nip)) { alive=0; return DBL_MAX; }
+
     if constexpr (N==4) {
         const T km=e.qh*m.E*e.h*area*grad2/T(8);
         const T kb=km*e.h*e.h/T(24);
@@ -397,12 +570,18 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
             const T rate=gap[i]+gap[i+2]-dot(shear,sum);
             auto& h=i==0 ? s.hg.z : s.bend.z;
             h+=rate*d;
-            extra[i]=extra[i+2]=h*gs/T(12);
+            T stiffness=gs;
+            if (law.laminate) {
+                const auto t=edge[i]-edge[i+2];
+                stiffness=T(e.shrf*(gx*t.x*t.x+2.*gxy*t.x*t.y+gy*t.y*t.y)/dot(t,t));
+            }
+            extra[i]=extra[i+2]=h*stiffness/T(12);
             Q=Q-sum*extra[i];
         }
     } else {
         s.hg.z+=(gap[0]+gap[1]+gap[2])*d;
-        extra[0]=extra[1]=extra[2]=s.hg.z*gs/T(12);
+        const T stiffness=law.laminate ? T(.5*e.shrf*(gx+gy)) : gs;
+        extra[0]=extra[1]=extra[2]=s.hg.z*stiffness/T(12);
     }
 
     const T spin=(ux.y-uy.x)*T(.5), kd=T(.01)*m.shear()*e.h*area/T(N);
@@ -440,12 +619,13 @@ template<class T>
 FHY_HD inline double advance_shell(const ShellElement<T>& e, const Vec<T>* x,
                                    const Vec<T>* v, const Vec<T>* omega, double dt,
                                    ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
-                                   const TimePoint* points=nullptr, double* hg_work=nullptr, jc_detail::Section<T> jc={}) {
+                                   const TimePoint* points=nullptr, double* hg_work=nullptr, jc_detail::Section<T> jc={},
+                                   ShellLaw<T> law={}) {
     out={};
     if (!alive) return DBL_MAX;
     return e.count==4
-        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc)
-        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc);
+        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law)
+        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law);
 }
 
 } // namespace fhy

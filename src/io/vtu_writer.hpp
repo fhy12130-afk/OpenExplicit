@@ -238,7 +238,7 @@ void write_vtu(const std::string& path,const StructuralModel<T>& m,const Structu
         const int pid=m.shell_part_id.empty() ? 3 : m.shell_part_id.at(e);
         for (int j=0; j<h.count; ++j) grid.connectivity.push_back(beam_index.at(h.node[j]));
         grid.finish_cell(h.count==3 ? 5 : 9,external_id(m.shell_ids,e),vtu_detail::Shell,
-                         vtk_detail::shell(pid,s.shell_alive[e]!=0,s.shell_state[e],h.nip,h.lobatto));
+                         vtk_detail::shell(pid,m,s,int(e)));
         const auto law=m.shell_jc.find(int(e));
         if (law!=m.shell_jc.end() && law->second.deletable())
             grid.damage.back()=jc_peak(s,int(es+eb+e),h.nip);

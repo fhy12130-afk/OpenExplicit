@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 1.5.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -53,13 +53,16 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m5_frontend_multimat_rigid_tet test_m6_dynamic_blast
               test_m7_shells_cables_discrete test_m8_contact_3d
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
-              test_m12_implicit_modal_state test_m13_eos_jc_geotech)
+              test_m12_implicit_modal_state test_m13_eos_jc_geotech
+              test_m14_hyper_foam_composite)
 foreach(test IN LISTS fhy_tests)
     add_executable(${test} tests/${test}.cpp)
     add_test(NAME ${test} COMMAND ${test})
     set_tests_properties(${test} PROPERTIES TIMEOUT "${OPENEXPLICIT_TEST_TIMEOUT}")
 endforeach()
 
+target_compile_definitions(test_m14_hyper_foam_composite PRIVATE
+    M14_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 target_compile_definitions(test_m13_eos_jc_geotech PRIVATE
     M13_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
 target_compile_definitions(test_m12_implicit_modal_state PRIVATE

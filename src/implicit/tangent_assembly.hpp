@@ -120,7 +120,7 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
     std::vector<Patch> patches(w.pressure.nodal.size());
     for (std::size_t u=0;u<w.pressure.tet.size();++u) {
         const int e=w.pressure.tet[u];
-        if (!s.solid_alive[e]) continue;
+        if (!s.solid_alive[e] || finite_solid(w.model.material(e).material)) continue;
         V x[4]{},current[4]{};
         for (int i=0;i<4;++i) {
             const int id=mesh.nodes[i*ne+e];
@@ -161,6 +161,47 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
     }
 }
 
+// Tabular returns, crack opening, closure and rotating principal axes make
+// the local derivative piecewise smooth. Difference the actual return in
+// double precision from the same committed state, then take the symmetric
+// part required by the M12 symmetric matrix solvers.
+template<class T>
+void finite_tangent(double (&c)[6][6],const SolverConfig& law,HistoryPoint<T> current,
+                    HistoryPoint<const T> committed,const State<T>& point,double dt) {
+    double f[9]{};
+    for (int i=0;i<9;++i) f[i]=current[i];
+    if (rubber_model(law.material)) {
+        if (!rubber_tangent(law.extended().rubber,f,c)) throw InvalidGeometry();
+        return;
+    }
+    const Material<double> mat(law);
+    const auto* s=point.stress;
+    const double sig[3][3]={{s[0],s[3],s[5]},{s[3],s[1],s[4]},{s[5],s[4],s[2]}};
+    const double delta=std::cbrt(DBL_EPSILON);
+    for (int a=0;a<6;++a) {
+        const int i=rubber_detail::row(a),k=rubber_detail::col(a);
+        double d[3][3]{};
+        d[i][k]=d[k][i]=i==k ? 1. : .5;
+        double sigma[2][6]{};
+        for (int sign=0;sign<2;++sign) {
+            double h[HistoryLayout::max_slots]{},next[9]{},damage=0.;
+            for (int r=0;r<law.history_size();++r) h[r]=committed[r];
+            for (int r=0;r<3;++r) for (int t=0;t<3;++t) {
+                next[3*r+t]=f[3*r+t];
+                for (int l=0;l<3;++l) next[3*r+t]+=(sign ? delta : -delta)*d[r][l]*f[3*l+t];
+            }
+            if (!dispatch_detail::inelastic(mat,law.extended(),h,next,dt,std::cbrt(double(point.kc.V0)),
+                                             {h,1},sigma[sign],damage)) throw InvalidGeometry();
+        }
+        for (int b=0;b<6;++b) {
+            const int r=rubber_detail::row(b),t=rubber_detail::col(b);
+            c[b][a]=(sigma[1][b]-sigma[0][b])/(2.*delta)+(i==k ? sig[r][t] : 0.);
+            for (int l=0;l<3;++l) c[b][a]-=d[r][l]*sig[l][t]+sig[r][l]*d[l][t];
+        }
+    }
+    for (int i=0;i<6;++i) for (int k=0;k<i;++k) c[i][k]=c[k][i]=.5*(c[i][k]+c[k][i]);
+}
+
 template<class T>
 void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
             const StructuralState<T>& old,StructuralState<T>& s,const Vector& dx,
@@ -184,17 +225,18 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
         Vec<T> x[8]{},mid[8]{},vel[8]{},ref[8]{},scratch[8]{};
         const auto& law=m.material(e);
         Material<T> mat(law);
+        const bool finite=finite_solid(mat.model);
         SolidHistory<T> ext{};
-        if (law.history_size()) ext={&law.extended(),s.history_view().point(e,law.history_size()),0.};
+        if (law.history_size()) ext={&w.extensions[m.solid_material_id.empty()?0:m.solid_material_id[e]],s.history_view().point(e,law.history_size()),0.};
         mat.q1=mat.q2=0;
         const int first=mesh.nodes[e];
         for (int i=0;i<n;++i) {
             const int node=mesh.nodes[i*ne+e];
             for (int j=0;j<3;++j) id[i*3+j]=d(node,j);
             ref[i]=w.x[node]-w.x[first];
-            x[i]=nonlinear?ref[i]+(s.solid_u[node]-s.solid_u[first]):ref[i];
+            x[i]=(nonlinear || finite)?ref[i]+(s.solid_u[node]-s.solid_u[first]):ref[i];
             const auto du=rigid::cast<T>(d.get(dx,node));
-            mid[i]=nonlinear ? x[i]-du*T(.5) : x[i];
+            mid[i]=nonlinear && !finite ? x[i]-du*T(.5) : x[i];
             if (dt>0) vel[i]=du*T(1/dt);
         }
         const auto geom=solid_geometry(kind,x);
@@ -202,7 +244,7 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
         auto& cell=s.solid_state[e];
         auto* ip=nip?s.solid_ip_state.data()+w.ip_offset[e]:&cell;
         const auto* previous=nip?old.solid_ip_state.data()+w.ip_offset[e]:&old.solid_state[e];
-        const bool smooth=kind==SolidForm::Tet4_NodalPressure;
+        const bool smooth=kind==SolidForm::Tet4_NodalPressure && !finite;
         if (dt>0) {
             const auto g=solid_geometry(kind,mid);
             const auto pr=smooth?pressure.average(e,ne):V{};
@@ -240,7 +282,7 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                 const auto grad=rigid::fp64(point.grad[i]);
                 for (int k=0;k<3;++k) {
                     auto& col=b[3*i+k];
-                    const double q=axis(rigid::fp64(bulk.grad[i])-grad,k)/3;
+                    const double q=finite ? 0. : axis(rigid::fp64(bulk.grad[i])-grad,k)/3;
                     col[0]=col[1]=col[2]=q;
                     col[k]+=axis(grad,k);
                     col[3+k]=axis(grad,(k+1)%3);
@@ -266,7 +308,9 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                 const double k=branch.bulk(h[i]);
                 mat.lambda=T(std::max(k,1.e-12*double(mat.shear))-2.*mat.shear/3.);
             }
-            material_tangent(c,mat,ip[p],double(ip[p].epsp-previous[p].epsp),
+            if (finite)
+                finite_tangent(c,law,ext.h.ip(p),old.point(e,law.history_size()).ip(p),ip[p],dt);
+            else material_tangent(c,mat,ip[p],double(ip[p].epsp-previous[p].epsp),
                              mat.dynamic.rate_sensitive()?effective_rate(l[0],l[1],l[2]):0,modal);
             if (smooth) for (int i=0;i<3;++i) for (int j=0;j<3;++j)
                 c[i][j]-=mat.lambda+2*mat.shear/3.;

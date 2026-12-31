@@ -124,8 +124,36 @@ void post_modal(const StructuralModel<T>& m,StructuralResult<T>& r) {
     if (!count) return;
     structural_detail::Workspace<T> w(m,nullptr,1);
     auto& intact=w.result.state;
-    for (auto& h:intact.solid_state) h={};
-    for (auto& h:intact.solid_ip_state) h={};
+    // V0 supplies the crack-band length and the viscosity time scale.
+    // It is mesh data, even for the undamaged comparison.
+    auto clear_point=[](auto& h) {
+        const T volume=h.kc.V0;
+        h={};
+        h.kc.V0=volume;
+    };
+    for (auto& h:intact.solid_state) clear_point(h);
+    for (auto& h:intact.solid_ip_state) clear_point(h);
+    auto pristine=[&](int e,int n,int width) {
+        auto points=intact.history_view().point(e,width);
+        for (int p=0;p<n;++p) {
+            auto h=points.ip(p);
+            for (int k=0;k<width;++k) h[k]=0;
+            if (width!=Laminate::slots) h[0]=h[4]=h[8]=1;
+        }
+    };
+    for (const auto& entry:m.initial_solid_ext) {
+        const int e=entry.first;
+        if (e<0 || e>=m.solid.element_count()) throw std::invalid_argument("Invalid imported solid ID");
+        if (finite_solid(m.material(e).material))
+            pristine(e,std::max(1,solid_extra_ips(m.solid.form(e))),m.material(e).history_size());
+    }
+    for (const auto& entry:m.initial_shell_ext) {
+        const int e=entry.first;
+        if (e<0 || e>=int(m.shells.size())) throw std::invalid_argument("Invalid imported shell ID");
+        const int id=m.solid.element_count()+int(m.beams.size())+e;
+        if (m.laminates.count(e)) pristine(id,m.shells[e].nip,Laminate::slots);
+        if (m.shell_rubber.count(e)) pristine(id,m.shells[e].nip,9);
+    }
     std::fill(intact.solid_alive.begin(),intact.solid_alive.end(),static_cast<unsigned char>(1));
     // Imported element histories belong to the final-state comparison
     // only. Rebuild local frames on the supplied reference mesh.
