@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.6.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.8.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -93,7 +93,8 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
               test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
-              test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit test_m21_metal_v2_r12)
+              test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit test_m21_metal_v2_r12
+              test_m22_abaqus_seismic_gpu_subcycle)
 if(APPLE AND OPENEXPLICIT_ENABLE_METAL)
     enable_language(OBJCXX)
     add_library(fhy_metal STATIC src/gpu/metal_backend.mm)
@@ -124,6 +125,12 @@ if(TARGET fhy_metal)
     set_tests_properties(test_m17_metal_gpu PROPERTIES TIMEOUT 1500)
 endif()
 
+add_dependencies(test_m22_abaqus_seismic_gpu_subcycle openexplicit)
+target_compile_definitions(test_m22_abaqus_seismic_gpu_subcycle PRIVATE
+    M22_CLI="$<TARGET_FILE:openexplicit>" M22_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
+if(TARGET fhy_gpu)
+    target_compile_definitions(test_m22_abaqus_seismic_gpu_subcycle PRIVATE FHY_ENABLE_CUDA=1)
+endif()
 add_dependencies(test_m21_metal_v2_r12 openexplicit)
 target_compile_definitions(test_m21_metal_v2_r12 PRIVATE
     M21_CLI="$<TARGET_FILE:openexplicit>" M21_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples"

@@ -2,6 +2,15 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.8.0] - 2027-01-01
+
+### M22
+
+- [Abaqus](src/io/abaqus_reader.hpp) accepts static preload followed by explicit motion, prestressed frequency extraction or Riks continuation. Added direct rubber coefficients, face and node surfaces, ties, frictional contact, isotropic thermal properties and temperature fields.
+- Added global and part Rayleigh damping, a damped explicit stability limit and the Newmark velocity tangent. [Spectral analysis](src/implicit/spectral_solver.hpp) provides SRSS and CQC envelopes, physical-scale VTU and modal or direct complex FRF sweeps.
+- [CUDA Gather](src/gpu/structural_gpu.cu) shares dyadic tier selection and interface corrections with CPU. Desktop exposes ratios 2–16 for eligible CUDA models. The plugin entry table keeps the same signatures. Rebuild the loader and plugin together for the updated C++ model layout (ABI 3).
+- Added a [rubber bearing](examples/m22_abaqus_multistep_contact.inp), a [two-storey seismic model](examples/m22_seismic_frame_rsa.k), a [spectrum](examples/m22_design_spectrum.csv) and [M22 regression tests](tests/test_m22_abaqus_seismic_gpu_subcycle.cpp).
+
 ## [2.6.0] - 2027-01-01
 
 ### M21

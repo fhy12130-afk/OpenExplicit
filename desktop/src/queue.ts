@@ -59,17 +59,24 @@ export function subcycleHint(job: Job): number | undefined {
   return ratio !== undefined && Number.isFinite(ratio) && ratio >= 2 ? ratio : undefined;
 }
 
+export const subcycleRatios = [2, 4, 8, 16] as const;
+
+export function canSubcycle(cfg: Config): boolean {
+  return (cfg.backend === "cpu" || cfg.backend === "cuda" || cfg.backend === "gpu")
+    && cfg.assembly === "gather" && cfg.postModal === undefined;
+}
+
 export function validConfig(cfg: Config, settings: Settings, hw?: HardwareInfo, format: DeckFormat = "lsdyna"): boolean {
   const whole = (n: number) => Number.isInteger(n) && n > 0 && n <= 2147483647;
   return (format !== "gmsh" || !!cfg.gmshConfig?.trim())
     && (format === "lsdyna" || (cfg.backend !== "ssh" && !cfg.dynain))
     && (cfg.subcycle === undefined || cfg.subcycle === 0 ||
-        [2, 4, 8].includes(cfg.subcycle) && cfg.backend === "cpu" && cfg.assembly === "gather")
+        subcycleRatios.includes(cfg.subcycle) && canSubcycle(cfg))
     && (cfg.threads === 0 || whole(cfg.threads))
     && (cfg.steps === undefined || whole(cfg.steps))
     && (cfg.tend === undefined || Number.isFinite(cfg.tend) && cfg.tend > 0)
     && (cfg.postModal === undefined || whole(cfg.postModal))
-    && (cfg.backend !== "gpu" || !!hw?.cuda_available)
+    && ((cfg.backend !== "gpu" && cfg.backend !== "cuda") || !!hw?.cuda_available)
     && (cfg.backend !== "metal" || cfg.precision === "fp32" && cfg.postModal === undefined && metalGpus(hw).length > 0)
     && (cfg.backend !== "ssh" || !!settings.sshHost && !cfg.dynain && !cfg.checkpoint);
 }

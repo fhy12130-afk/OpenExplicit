@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.6.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.8.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,22 @@
 OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它支持 [LS-DYNA、Abaqus 与 Gmsh 输入](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+
+## M22 · 预载、抗震反应谱与 CUDA 子循环（v2.8.0）
+
+[橡胶垫算例](examples/m22_abaqus_multistep_contact.inp)先静力预压，再对压板施加显式脉冲。Abaqus 输入还支持静力预载后提取预应力模态或做 Riks 追踪，以及单步热传导和热力耦合。[输入说明](STRUCTURAL.md#m22-preload-damping-and-frequency-response)列出了载荷继承、超弹参数、摩擦接触和阻尼的适用范围。
+
+[两层剪切框架](examples/m22_seismic_frame_rsa.k)自带加速度谱和 Rayleigh 阻尼。CPU FP64 前两阶频率为 1.967263 和 5.150362 Hz。用[同一条谱的 CSV](examples/m22_design_spectrum.csv)计算，SRSS 和 CQC 基底剪力为 94.081 和 94.128 kN，节点 30 的 CQC 位移为 37.998 mm。VTU 坐标使用 1× 物理位移。FRF 的每一行记录该频率下幅值最大的平移自由度。
+
+```sh
+./build/openexplicit --check-deck examples/m22_abaqus_multistep_contact.inp --json
+./build/openexplicit --deck examples/m22_abaqus_multistep_contact.inp --json bearing.json
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --response-spectrum examples/m22_design_spectrum.csv --spectrum-dir X --spectrum-out rsa.json --vtu roof.vtu
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --frf 0:10:101 --frf-method modal --frf-out frf.csv
+./build/openexplicit --backend cuda --assembly gather --deck examples/m19_graded_subcycle.k --subcycle 8 --json graded.json
+```
+
+最后一条命令需要可用的 CUDA 设备。JSON 中的 `eval_savings_pct` 统计减少的单元更新次数。实际加速比需在同一硬件上对比单速率和子循环耗时。新版 CUDA 插件使用 ABI 3，请与同一构建的 CLI 配套使用。
 
 ## M21 · R12 实测回归与 Metal GPU v2（v2.6.0）
 
@@ -79,13 +95,13 @@ print(oe.Binout(job.out_dir / "binout0000").read("glstat", "kinetic_energy")[-1]
 ./build/openexplicit --deck examples/m19_graded_subcycle.k --subcycle 8 --json bar.json
 ```
 
-[显式子循环](STRUCTURAL.md#explicit-cpu-multi-rate-stepping)默认关闭。在 CPU Gather 实体网格上，可按 CFL 选 2、4、8、16 倍上限。实际分层和单元更新节省比例见 JSON 的 `subcycling`。每步都要求同步输出可能抵消加速。[CUDA 热力与孔压耦合](STRUCTURAL.md#explicit-cuda-coupling)将局部更新保留在设备上。请使用同一构建的 CLI 与 CUDA 插件。
+[显式子循环](STRUCTURAL.md#explicit-cpu-multi-rate-stepping)默认关闭。在 CPU 或 CUDA Gather 实体网格上，可按 CFL 选 2、4、8、16 倍上限。实际分层和单元更新节省比例见 JSON 的 `subcycling`。每步都要求同步输出可能抵消加速。[CUDA 热力与孔压耦合](STRUCTURAL.md#explicit-cuda-coupling)将局部更新保留在设备上。请使用同一构建的 CLI 与 CUDA 插件。
 
 [Case 09 审计](STRUCTURAL.md#m19-case-09-physical-audit)列出九组对照的峰力、挠度、穿透量和冲量。显式设置 SOFT=0 后峰力接近 R12，跨中挠度仍相差约 2.31 mm。原始算例和模型默认值保持不变。
 
 ## M18 · Abaqus、Gmsh 与求解前网格体检
 
-CLI 和 [Desktop](desktop/README.md) 按扩展名识别 `.k`、`.key`、`.dyn`、`.inp` 和 `.msh`，不区分大小写。Abaqus 支持单分析步、装配实例、弹性与分段塑性等[输入子集](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。不支持的物理卡会在预检中列出文件和行号。Gmsh ASCII 2.2 / 4.1 可直接体检，裸网格使用参考钢材，求解需指定[材料与边界配置](GMSH.md)。
+CLI 和 [Desktop](desktop/README.md) 按扩展名识别 `.k`、`.key`、`.dyn`、`.inp` 和 `.msh`，不区分大小写。Abaqus 支持单步、指定两步组合、装配实例、弹性与分段塑性等[输入子集](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。不支持的物理卡会在预检中列出文件和行号。Gmsh ASCII 2.2 / 4.1 可直接体检，裸网格使用参考钢材，求解需指定[材料与边界配置](GMSH.md)。
 
 ```sh
 ./build/openexplicit --check-deck examples/m18_abaqus_cantilever.inp --json
@@ -126,7 +142,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.6.0）
+## 核心架构与已落地特性（v2.8.0）
 
 ```mermaid
 flowchart TD
@@ -538,6 +554,7 @@ OpenExplicit/
 - [x] **M19 / v2.3.0** 增加[弧长法与多步长子循环](STRUCTURAL.md#m19-arc-length-and-subcycling)。
 - [x] **M20 / v2.5.0** 增加[结果回放、曲线对账、DOE 与 Python SDK](STRUCTURAL.md#m20-post-processing-and-automation)。
 - [x] **M21 / v2.6.0** 新增[五组 R12 回归和 Metal 混合实体、CSCM 与面载荷](STRUCTURAL.md#m21-r12-regression-and-metal-v2)。
+- [x] **M22 / v2.8.0** 增加[Abaqus 两步分析、Rayleigh 阻尼、SRSS/CQC、FRF 和 CUDA 子循环](STRUCTURAL.md#m22-preload-damping-and-frequency-response)。
 - [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 
 ---

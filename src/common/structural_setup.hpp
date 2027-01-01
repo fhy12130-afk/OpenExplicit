@@ -67,7 +67,7 @@ struct Workspace {
     std::vector<T> reference_temp;
     double discrete_dt=DBL_MAX;
     std::vector<T> solid_part, beam_part, solid_phys, beam_phys, inertia;
-    std::vector<double> stable;
+    std::vector<double> stable,viscosity,nodal_alpha;
     std::vector<TimePoint> curves;
     std::vector<Dofs> sbc, bbc;
     Curve damping, gravity_x, gravity_y, gravity_z, uy, vy;
@@ -228,6 +228,21 @@ struct Workspace {
             !optional_size(m.beam_part_id,eb) || !optional_size(m.shell_part_id,nh) ||
             !optional_size(m.discrete_part_id,nd))
             throw std::invalid_argument("Incorrect element history or part ID count");
+        for (const auto* table:{&m.part_rayleigh_alpha,&m.part_rayleigh_beta})
+            for (const auto& item:*table)
+                if (item.first<=0 || !std::isfinite(item.second) || item.second<0)
+                    throw std::invalid_argument("Invalid part Rayleigh coefficient");
+        if (!m.part_rayleigh_alpha.empty() && !m.rigid_bodies.empty())
+            throw std::invalid_argument("Part mass damping on merged rigid inertia is unsupported");
+        if (m.cfg.rayleigh_beta || !m.part_rayleigh_beta.empty()) {
+            const auto pack=[&](int count,const std::vector<int>& ids,int fallback) {
+                for (int e=0;e<count;++e) viscosity.push_back(m.beta_for(ids.empty()?fallback:ids[e]));
+            };
+            pack(es,m.solid_part_id,1);
+            pack(eb,m.beam_part_id,2);
+            pack(nh,m.shell_part_id,3);
+            pack(nd,m.discrete_part_id,4);
+        }
         if (es && materials.size()>1 && m.solid_material_id.empty())
             throw std::invalid_argument("Missing solid material IDs");
         for (int id : m.solid_material_id)
@@ -268,7 +283,8 @@ struct Workspace {
         }
         if (initial) {
             check_state(*initial,m,s.contact.friction.size());
-            if (initial->step.finished(m.cfg)) throw std::invalid_argument("Restart target already reached");
+            if (initial->step.finished(m.cfg) &&
+                !(m.preload && m.implicit.neig && initial->step.time==m.preload->cfg.tend)) throw std::invalid_argument("Restart target already reached");
             s = *initial;
         } else {
             resize_state(s,m);
@@ -366,6 +382,10 @@ struct Workspace {
                 if (!initial && m.beam_v.empty()) s.beam_v[j]=s.solid_v[i];
             }
         }
+        if (m.preload) {
+            for (auto& bc:sbc) bc.incremental_velocity=true;
+            for (auto& bc:bbc) bc.incremental_velocity=true;
+        }
         // The initial viscosity and contact dashpot must see admissible
         // rates, including the zero rates of locked degrees of freedom.
         if (!initial) {
@@ -446,7 +466,12 @@ struct Workspace {
                 s.discrete_state[e]=ref;
                 if (!m.initial_discrete_plastic.empty()) s.discrete_state[e].plastic=m.initial_discrete_plastic[e];
             }
-            const auto stiffness=discrete_bounds(d,m.beam_tables);
+            auto stiffness=discrete_bounds(d,m.beam_tables);
+            if (!viscosity.empty()) {
+                auto& dashpot=viscosity[es+eb+nh+e];
+                dashpot*=stiffness.x;
+                stiffness.y+=dashpot;
+            }
             bounds[d.a]=bounds[d.a]+stiffness;
             bounds[d.b]=bounds[d.b]+stiffness;
             ++bptr[d.a+1]; ++bptr[d.b+1];
@@ -564,6 +589,43 @@ struct Workspace {
             if (nd && beam_phys[i]>0 && (bounds[i].x>0 || bounds[i].y>0)) {
                 const double d=bounds[i].y/beam_phys[i], w2=2*bounds[i].x/beam_phys[i];
                 discrete_dt=std::min(discrete_dt,2/(std::sqrt(w2+d*d)+d));
+            }
+        }
+        // A shared translation has one effective alpha, weighted by
+        // tributary mass. Angular damping instead uses rotary inertia.
+        if (!m.part_rayleigh_alpha.empty()) {
+            nodal_alpha.resize(std::size_t(ns)+2ULL*nb);
+            std::vector<double> rotary(nb);
+            for (int e=0;e<es;++e) {
+                const int count=mesh.corners(e);
+                const double a=m.alpha_for(m.solid_part_id.empty()?1:m.solid_part_id[e]);
+                for (int j=0;j<count;++j)
+                    nodal_alpha[mesh.nodes[j*es+e]]+=a*solid_part[e]/count;
+            }
+            for (const auto& pair:m.shared_nodes) nodal_alpha[ns+pair.beam]+=nodal_alpha[pair.solid];
+            for (const auto& p:m.point_masses) nodal_alpha[ns+p.node]+=m.alpha_for(p.pid)*p.mass;
+            const auto add=[&](int i,double mass,double r2,double a) {
+                nodal_alpha[ns+i]+=a*mass;
+                nodal_alpha[ns+nb+i]+=a*mass*r2;
+                rotary[i]+=mass*r2;
+            };
+            for (int e=0;e<eb;++e) {
+                const auto& b=m.beams[e];
+                const double a=m.alpha_for(m.beam_part_id.empty()?2:m.beam_part_id[e]);
+                const double half=.5*beam_part[e], r2=beam_gyration2(b.mat);
+                add(b.a,half,r2,a);
+                add(b.b,half,r2,a);
+            }
+            for (int e=0;e<nh;++e) {
+                const auto& h=m.shells[e];
+                const double a=m.alpha_for(m.shell_part_id.empty()?3:m.shell_part_id[e]);
+                for (int j=0;j<h.count;++j)
+                    add(h.node[j],double(shell_part[e])/h.count,shell_gyration2(h,s.shell_state[e]),a);
+            }
+            for (int i=0;i<ns;++i) if (solid_phys[i]>0) nodal_alpha[i]/=solid_phys[i];
+            for (int i=0;i<nb;++i) {
+                if (beam_phys[i]>0) nodal_alpha[ns+i]/=beam_phys[i];
+                if (rotary[i]>0) nodal_alpha[ns+nb+i]/=rotary[i];
             }
         }
         if (!initial) {
@@ -716,7 +778,7 @@ struct Workspace {
                 map(m.shells),map(m.discrete),map(s.shell_state),map(s.discrete_state),map(shell_force),
                 map(s.shell_alive),map(s.shell_scale),map(shell_part),map(point_mass),
                 map(shell_ptr),map(shell_idx),map(m.shared_nodes),map(to_solid),map(to_beam),discrete_dt,
-                interfaces.view(map,result),s.dynamics.view(map),map(s.beam_rotation)};
+                interfaces.view(map,result),s.dynamics.view(map),map(s.beam_rotation),map(viscosity),map(nodal_alpha)};
     }
 
     void output(StructuralOutput<T>& sink, unsigned mask) {

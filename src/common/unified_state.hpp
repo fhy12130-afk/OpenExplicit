@@ -1,5 +1,6 @@
 #pragma once
 #include "time_curve.hpp"
+#include "implicit/spectral_config.hpp"
 #include <cstdint>
 #include <string>
 
@@ -24,6 +25,7 @@ struct ImplicitConfig {
     double center=0, lftend=0, rhtend=0, shfscl=0;
     int post_modal=0;
     bool consistent_mass=false;
+    SpectralConfig spectral{};
     std::string solver="auto", eigout, d3eigv;
 
     void validate() const {
@@ -59,7 +61,9 @@ struct UnifiedState {
     double load_factor=0, implicit_dt=0;
     std::vector<double> acceleration;
     // Continuation data for the next predictor, including restarts at a fold.
-    bool arc=false;
+    bool arc=false,preloaded_arc=false;
+    std::uint64_t preload_steps=0;
+    std::vector<double> arc_dead;
     double arc_delta_lambda=0, peak_load_factor=0, arc_initial_energy=0;
     std::uint64_t post_peak_steps=0;
     std::vector<double> arc_increment, arc_reference;

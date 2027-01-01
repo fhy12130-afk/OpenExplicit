@@ -3,7 +3,7 @@ import {
   FolderOpen, Gauge, Layers3, Network, RefreshCw, Settings2, SlidersHorizontal, X,
 } from "lucide-react";
 import { useState } from "react";
-import { metalGpus, subcycleHint, validConfig } from "../queue";
+import { canSubcycle, metalGpus, subcycleHint, subcycleRatios, validConfig } from "../queue";
 import { peekLines, pick } from "../api/tauri";
 import { memory, metalLabel, useText } from "../locale";
 import { basename, busy, formats, type Blocker, type Config, type HardwareInfo, type Job, type Settings, type Snippet } from "../types";
@@ -108,13 +108,14 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
   const hint = subcycleHint(job);
   const set = (patch: Partial<Config>) => {
     const next = {...c, ...patch};
-    if (next.backend !== "cpu" || next.assembly !== "gather") next.subcycle = undefined;
+    if (!canSubcycle(next)) next.subcycle = undefined;
     update(next);
   };
   const blockers = r?.unsupported_blockers ?? [];
   const cuda = hardware?.gpus?.find(g => g.backend !== "metal");
   const metal = metalGpus(hardware)[0];
   const useMetal = c.backend === "metal";
+  const useCuda = c.backend === "cuda" || c.backend === "gpu";
   const showMetal = metal && (useMetal || !cuda);
   const remote = c.backend === "ssh";
   const automatic = t("按模型", "Deck");
@@ -169,9 +170,9 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
           <span>{t("计算设备", "Compute device")}</span>
           <div className="segments devices">
             <button onClick={() => set({backend: "cpu"})} aria-pressed={c.backend === "cpu"}><Cpu/>CPU</button>
-            {(!metal || hardware?.cuda_available || c.backend === "gpu") &&
+            {(!metal || hardware?.cuda_available || useCuda) &&
               <button disabled={!hardware?.cuda_available} title={cuda?.name ?? t("CUDA 不可用", "CUDA unavailable")}
-                onClick={() => set({backend: "gpu"})} aria-pressed={c.backend === "gpu"}><Layers3/>NVIDIA GPU</button>}
+                onClick={() => set({backend: "cuda"})} aria-pressed={useCuda}><Layers3/>NVIDIA GPU</button>}
             {job.format === "lsdyna" && <button onClick={() => set({backend: "ssh"})} aria-pressed={remote}><Network/>SSH</button>}
             {(metal || useMetal) && <button className="metal" disabled={!metal} aria-pressed={useMetal}
               title={t("仅适用于显式 Hex8 实体。含壳、梁或接触的模型请选 CPU。", "Explicit Hex8 solids only. Choose CPU for shells, beams or contact.")}
@@ -200,12 +201,12 @@ export default function PreflightConfigTab({job, hardware, settings, update, che
           <span className="row between">{t("显式多步长子循环", "Multi-rate subcycling")}
             {hint && <span className="count" title={t("中位稳定步长与最小值之比", "Median / minimum stable step")}>CFL {hint.toFixed(1)}×</span>}
           </span>
-          <select value={c.subcycle ?? 0} disabled={c.backend !== "cpu" || c.assembly !== "gather"}
+          <select value={c.subcycle ?? 0} disabled={!canSubcycle(c)}
             onChange={e => set({subcycle: Number(e.target.value) as Config["subcycle"]})}>
             <option value={0}>{t("关闭", "Off")}</option>
-            {[2, 4, 8].map(n => <option key={n} value={n}>{n}×</option>)}
+            {subcycleRatios.map(n => <option key={n} value={n}>{n}×</option>)}
           </select>
-          <span className="small muted">{t("适用于 CPU Gather 显式实体网格", "For explicit solid meshes with CPU Gather")}</span>
+          <span className="small muted">{t("适用于 CPU 或 CUDA 上的 Gather 显式实体网格", "For explicit solid meshes with CPU or CUDA Gather")}</span>
         </label>
         <div className="field">
           <div className="row"><Database/>{remote ? t("输出并下载", "Write and fetch") : t("输出格式", "Outputs")}</div>

@@ -14,6 +14,18 @@
 namespace fhy {
 namespace mixed_detail {
 
+// Apply a part override to the newly appended element block, before
+// common nodes are summed or constrained. The global term is added once
+// after rigid-body inertia replacement.
+inline void proportional(std::vector<Triplet>& dst,const std::vector<Triplet>& block,
+                         std::size_t first,double coefficient) {
+    if (!coefficient) return;
+    for (std::size_t i=first;i<block.size();++i) {
+        const auto& e=block[i];
+        dst.push_back({e.row,e.col,coefficient*e.value});
+    }
+}
+
 template<class T>
 inline T component_of(Vec<T> v,int j) {
     return j==0 ? v.x : j==1 ? v.y : v.z;
@@ -255,7 +267,7 @@ struct Assembly {
         }
     }
 
-    void discrete(std::size_t e) const {
+    void discrete(std::size_t e,std::vector<Triplet>* harmonic_rates) const {
         const auto& d=m.discrete[e];
         const int nodes[]={d.a,d.b};
         const auto ref=m.beam_x[d.b]-m.beam_x[d.a];
@@ -292,6 +304,19 @@ struct Assembly {
             if (trial>=0) k=trial>=d.curve.value(table,x) ? slope(d.curve,table,x) : ku;
         }
         if (d.scale!=0) k*=d.scale;
+        // Newmark includes these derivatives in k via dv_du. In a harmonic
+        // solve the real rate tangent multiplies i*omega independently.
+        if (harmonic_rates) {
+            double rate=0;
+            if (d.kind==2) rate=d.k;
+            else if (d.kind==4) rate=d.curve.value(table,s.extension)*slope(d.rate_scale,table,s.rate);
+            else if (d.kind==5) rate=slope(d.curve,table,s.rate);
+            else if (d.kind==7) throw std::invalid_argument("FRF does not support S07 relaxation");
+            if (d.scale!=0) rate*=d.scale;
+            if (rate) for (int i=0;i<6;++i) for (int j=0;j<6;++j)
+                entry(*harmonic_rates,index(nodes[i/3],i%3),index(nodes[j/3],j%3),
+                      (i/3==j/3 ? rate : -rate)*component_of(axis,i%3)*component_of(axis,j%3));
+        }
         for (int i=0;i<6;++i) for (int j=0;j<6;++j)
             entry(stiffness,index(nodes[i/3],i%3),index(nodes[j/3],j%3),
                   (i/3==j/3 ? k : -k)*component_of(axis,i%3)*component_of(axis,j%3));
@@ -510,13 +535,24 @@ void assemble_mixed(const StructuralModel<T>& m,const StructuralState<T>& old,St
                     std::vector<double>& internal,std::vector<Triplet>& stiffness,
                     std::vector<Triplet>& geometric,std::vector<Triplet>& mass,
                     structural_detail::Workspace<T>* setup=nullptr,bool consistent_mass=false,
-                    bool tangent=true,int use_geometry=-1) {
+                    bool tangent=true,int use_geometry=-1,std::vector<Triplet>* damping=nullptr,
+                    std::vector<Triplet>* harmonic_rates=nullptr) {
     const bool nonlinear=use_geometry<0 ? m.implicit.iform==2 && m.implicit.nsolvr!=1 : use_geometry!=0;
     mixed_detail::Assembly<T,const Dof&> a{m,old,trial,increment,dt,dv_du,dof,internal,
         stiffness,geometric,mass,setup,consistent_mass,nonlinear,tangent,m.solid.node_count(),old.step.stable_dt};
-    for (std::size_t e=0;e<m.beams.size();++e) a.beam(e);
-    for (std::size_t e=0;e<m.discrete.size();++e) a.discrete(e);
-    for (std::size_t e=0;e<m.shells.size();++e) a.shell(e);
+    const auto elements=[&](std::size_t n,const std::vector<int>& ids,int fallback,auto apply) {
+        for (std::size_t e=0;e<n;++e) {
+            const auto begin_k=stiffness.size(),begin_m=mass.size();
+            apply(e);
+            if (!damping) continue;
+            const int pid=ids.empty()?fallback:ids.at(e);
+            mixed_detail::proportional(*damping,stiffness,begin_k,m.beta_for(pid)-m.cfg.rayleigh_beta);
+            mixed_detail::proportional(*damping,mass,begin_m,m.alpha_for(pid)-m.cfg.rayleigh_alpha);
+        }
+    };
+    elements(m.beams.size(),m.beam_part_id,2,[&](std::size_t e){ a.beam(e); });
+    elements(m.discrete.size(),m.discrete_part_id,4,[&](std::size_t e){ a.discrete(e,harmonic_rates); });
+    elements(m.shells.size(),m.shell_part_id,3,[&](std::size_t e){ a.shell(e); });
     if (!setup && (m.cbis || m.contact || !m.contacts.empty()))
         throw std::invalid_argument("Implicit coupling requires structural workspace");
     if (m.cbis) a.embed();

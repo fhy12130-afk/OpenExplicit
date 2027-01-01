@@ -20,6 +20,15 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     add(checkpoint_detail::topology(m.solid));
     add(checkpoint_detail::setup(m.solid,m.cfg));
     add(m.cfg.material);
+    if (m.preload) { add('P'); add(m.preload->cfg.tend); add(fingerprint(*m.preload)); }
+    if (m.has_rayleigh()) {
+        add('R'); add(m.cfg.rayleigh_alpha); add(m.cfg.rayleigh_beta);
+        for (const auto* coefs:{&m.part_rayleigh_alpha,&m.part_rayleigh_beta}) {
+            add(std::uint64_t(coefs->size()));
+            for (const auto& entry:*coefs) { add(entry.first); add(entry.second); }
+        }
+        field(m.solid_part_id); field(m.beam_part_id); field(m.shell_part_id); field(m.discrete_part_id);
+    }
     if (subcycle_requested(m)) { add('Z'); add(m.cfg.subcycle_max_ratio); }
     // The extension is opt-in. Inactive models retain their v6 fingerprint
     // and record layout bit for bit, including the existing EXT1 histories.
@@ -64,7 +73,7 @@ std::uint64_t fingerprint(const StructuralModel<T>& m, bool legacy=false, bool o
     }
     for (const auto& entry:m.beam_jc) { add('j'); add(entry.first); add(entry.second); }
     for (const auto& entry:m.shell_jc) { add('J'); add(entry.first); add(entry.second); }
-    for (const auto& entry:m.shell_rubber) { add('R'); add(entry.first); add(entry.second); }
+    for (const auto& entry:m.shell_rubber) { add('R'); add(entry.first); h.add(entry.second); }
     for (const auto& entry:m.laminates) {
         const auto& l=entry.second;
         add('L'); add(entry.first); add(l.count); add(l.thickness);
@@ -288,6 +297,7 @@ int allocate_history(HistoryPool<T>& s,const StructuralModel<T>& m,bool layout_o
 template<class T>
 void resize_state(StructuralState<T>& s, const StructuralModel<T>& m) {
     s.unified.arc=m.implicit.arc_length();
+    s.unified.preloaded_arc=s.unified.arc && m.preload;
     allocate_history(s,m);
     const auto ns = m.solid.X0.size(), nb = m.beam_x.size();
     const auto es = m.solid.nodes.size()/8, eb = m.beams.size();
@@ -454,7 +464,15 @@ void payload(S& s, IO io, int version=6) {
             if (tag!=0x31435241 || !std::isfinite(u.arc_initial_energy) ||
                 !std::isfinite(u.arc_delta_lambda) || !std::isfinite(u.peak_load_factor))
                 throw std::runtime_error("Invalid v6 arc-length extension");
-            for (auto* values : {&u.arc_increment,&u.arc_reference}) {
+            if (u.preloaded_arc) {
+                std::uint32_t preload_tag=0x31444c50; // PLD1, two-step Riks only
+                io(&preload_tag,sizeof(preload_tag));
+                io(&u.preload_steps,sizeof(u.preload_steps));
+                if (preload_tag!=0x31444c50 || u.preload_steps>u.implicit_steps)
+                    throw std::runtime_error("Invalid Riks preload metadata");
+            }
+            for (auto* values : {&u.arc_increment,&u.arc_reference,&u.arc_dead}) {
+                if (values==&u.arc_dead && !u.preloaded_arc) continue;
                 std::uint64_t n=values->size();
                 io(&n,sizeof(n));
                 if (n>3*s.solid_u.size()+6*(s.beam_u.size()+s.rigid_bodies.size()))

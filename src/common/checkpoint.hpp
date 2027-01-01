@@ -3,6 +3,7 @@
 #include "fields.hpp"
 #include "output_schedule.hpp"
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -50,7 +51,7 @@ std::vector<int> actuator_nodes(const Mesh<T>& m, const OutputSchedule& schedule
 template<class T>
 bool free_work_needed(const Mesh<T>& m,const SolverConfig& cfg,const OutputSchedule& schedule) {
     return (schedule.enabled & OutputSchedule::databases) &&
-           (cfg.damping || !m.load_x.empty() || !m.load_y.empty() || !m.load_z.empty());
+           (cfg.damping || cfg.rayleigh_alpha || !m.load_x.empty() || !m.load_y.empty() || !m.load_z.empty());
 }
 
 // For free DOFs, power is load minus the damping force times the mean
@@ -83,6 +84,11 @@ struct Hash {
 
     template<class U>
     void add(const std::vector<U>& v) { add(v.data(),v.size()*sizeof(U)); }
+
+    void add(const RubberConfig& r) {
+        // Preserve the original v6 input fingerprint for quadratic volume laws.
+        add(&r,(r.inv_d2 || r.inv_d3) ? sizeof(r) : offsetof(RubberConfig,inv_d2));
+    }
 };
 
 template<class T>
@@ -109,6 +115,10 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
     const double input[] = {c.young,c.poisson,c.rho,c.qm,c.q1,c.q2,c.damping,c.delta,
                             c.ramp,c.tssfac,c.dt,double(c.cfl_every),double(c.profile)};
     hash.add(input,sizeof(input));
+    if (c.rayleigh_alpha || c.rayleigh_beta) {
+        const double rayleigh[]={c.rayleigh_alpha,c.rayleigh_beta};
+        hash.add(rayleigh,sizeof(rayleigh));
+    }
     if (c.material == MaterialModel::J2Plastic) {
         const double plastic[] = {c.sigy,c.etan,c.beta};
         hash.add(plastic,sizeof(plastic));
@@ -124,7 +134,7 @@ std::uint64_t setup(const Mesh<T>& m, const SolverConfig& c) {
     }
     if (c.history_size()) {
         if (c.material==MaterialModel::JohnsonCook) hash.add(&c.extended().jc,sizeof(c.extended().jc));
-        if (rubber_model(c.material)) hash.add(&c.extended().rubber,sizeof(RubberConfig));
+        if (rubber_model(c.material)) hash.add(c.extended().rubber);
         if (foam_model(c.material)) hash.add(&c.extended().foam,sizeof(FoamConfig));
         if (c.material==MaterialModel::BrittleDamage) hash.add(&c.extended().brittle,sizeof(BrittleConfig));
         if (c.material>=MaterialModel::SoilFoam && c.material<=MaterialModel::GeologicCap) {

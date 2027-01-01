@@ -222,12 +222,22 @@ FHY_HD inline double advance_point(Vec<T> lx, Vec<T> ly, Vec<T> lz,
     return speed;
 }
 
+// Add beta C_el : sym(grad v) only to the force quadrature. Neither
+// the constitutive update nor the history/energy record sees this stress.
+template<class T>
+FHY_HD inline void viscous_stress(T* s,const Material<T>& m,double beta,
+                                   Vec<T> x,Vec<T> y,Vec<T> z) {
+    const T g=T(beta*m.shear),p=T(beta*m.lambda)*(x.x+y.y+z.z);
+    s[0]+=p+T(2)*g*x.x; s[1]+=p+T(2)*g*y.y; s[2]+=p+T(2)*g*z.z;
+    s[3]+=g*(x.y+y.x); s[4]+=g*(y.z+z.y); s[5]+=g*(x.z+z.x);
+}
+
 // x is always relative to corner zero. The output is the resisting force
 // on the left of M*a + f = f_external. Both paths use the same local law.
 template<bool Plastic, bool Concrete = false, class T, bool Extended=true>
 FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
                                     const Geometry<T>& g, const Material<T>& m,
-                                    double dt, State<T>& s, Vec<T>* force, SolidHistory<T> ext={}) {
+                                    double dt, State<T>& s, Vec<T>* force, SolidHistory<T> ext={},double viscosity=0) {
     Vec<T> lx{}, ly{}, lz{};
     T grad2 = 0;
     for (int i = 0; i < 8; ++i) {
@@ -251,7 +261,9 @@ FHY_HD inline double advance_element(const Vec<T>* x, const Vec<T>* v,
         lx,ly,lz,g.volume,g.length,g.volume,m,dt,s,q,ext);
     const T xx1 = s.stress[0], yy1 = s.stress[1], zz1 = s.stress[2];
     const T xy1 = s.stress[3], yz1 = s.stress[4], zx1 = s.stress[5];
-    const Vec<T> sx{xx1-q, xy1, zx1}, sy{xy1, yy1-q, yz1}, sz{zx1, yz1, zz1-q};
+    T a[6]={xx1-q,yy1-q,zz1-q,xy1,yz1,zx1};
+    if (viscosity) viscous_stress(a,m,viscosity,lx,ly,lz);
+    const Vec<T> sx{a[0],a[3],a[5]},sy{a[3],a[1],a[4]},sz{a[5],a[4],a[2]};
     for (int i = 0; i < 8; ++i) {
         const Vec<T> bi = g.grad[i] * g.volume;
         force[i] = {dot(sx, bi), dot(sy, bi), dot(sz, bi)};

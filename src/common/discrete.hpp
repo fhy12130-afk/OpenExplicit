@@ -201,7 +201,7 @@ template<class T>
 FHY_HD inline void advance_discrete(const DiscreteElement<T>& e,Vec<T> reference,
                                      Vec<T> du,Vec<T> dv,double dt,DiscreteState<T>& s,
                                      BeamForces<T>& out,const TimePoint* points,
-                                     double time=0,double* history_tangent=nullptr) {
+                                     double time=0,double* history_tangent=nullptr,double damping=0) {
     out={};
     Vec<T> direction{};
     T extension;
@@ -245,7 +245,7 @@ FHY_HD inline void advance_discrete(const DiscreteElement<T>& e,Vec<T> reference
         force=value>0 ? sign*value : T(0);
     }
     s.force=e.pf+(e.scale==0 ? T(1) : e.scale)*force;
-    out.force[1]=direction*s.force;
+    out.force[1]=direction*(s.force+T(damping*s.rate));
     out.force[0]=out.force[1]*T(-1);
 }
 

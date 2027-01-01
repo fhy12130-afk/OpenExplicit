@@ -74,6 +74,15 @@ FHY_HD inline bool potential_foam(const Material<T>& mat,const StrengthEos* law)
            !mat.dynamic.rate_sensitive();
 }
 
+// For the higher-order Ogden penalty, K=J dp/dJ and rho=rho0/J.
+// Keep the reference CFL bound as a floor in compression.
+template<class T>
+FHY_HD inline double rubber_speed(const Material<T>& mat,const RubberConfig& r,double j) {
+    if (!r.inv_d2 && !r.inv_d3) return mat.cp;
+    const double k=(j>1. ? j*j : 1.)*r.volume_slope(j);
+    return sqrt((k+4.*mat.shear/3.)/mat.rho);
+}
+
 template<class T,class Point>
 FHY_HD inline double finite_update(const Material<T>& mat,Point& s,SolidHistory<T> ext,
                                    Vec<T> x,Vec<T> y,Vec<T> z,double dt,double weight) {
@@ -82,6 +91,12 @@ FHY_HD inline double finite_update(const Material<T>& mat,Point& s,SolidHistory<
     const double* f=ext.deformation;
     if (!f) {
         if (!increment(next,prev,x,y,z,dt)) return 0.;
+        f=next;
+    } else if (rubber_model(mat.model) && ext.thermal && ext.thermal->volume_factor!=1.) {
+        // Total deformation bypasses the thermally corrected velocity
+        // gradient. Remove the isotropic thermal stretch from F itself.
+        const double inverse_stretch=cbrt(ext.thermal->volume_factor);
+        for (int i=0;i<9;++i) next[i]=f[i]*inverse_stretch;
         f=next;
     }
     const double j=rubber_detail::determinant(f);
@@ -106,7 +121,7 @@ FHY_HD inline double finite_update(const Material<T>& mat,Point& s,SolidHistory<
             s.ie+=foam_detail::work_increment(ext.law->foam.tc,2.*mat.shear,old,ext.h)*weight/j;
     }
     for (int i=0;i<9;++i) ext.h[i]=T(f[i]);
-    return mat.cp;
+    return rubber_model(mat.model) ? rubber_speed(mat,ext.law->rubber,j) : mat.cp;
 }
 
 // Existing strengths may also be used with an independent EOS. For these
@@ -122,6 +137,11 @@ FHY_HD inline double advance(const Material<T>& mat,Point& s,SolidHistory<T> ext
     const double bulk=double(mat.lambda)+2.*g/3.;
     const double j=ext.volume_ratio*(ext.thermal ? ext.thermal->volume_factor : 1.);
     if (dt==0) {
+        if (rubber_model(mat.model) && (law.rubber.inv_d2 || law.rubber.inv_d3)) {
+            double f[9]{};
+            for (int i=0;i<9;++i) f[i]=ext.h[i];
+            return rubber_speed(mat,law.rubber,rubber_detail::determinant(f));
+        }
         if (!coupled) return mat.cp;
         const auto b=eos.branch(rho,ext.h[slots+2],ext.h[slots+1]);
         return sqrt((b.bulk(ext.h[slots])+4*g/3.)/rho);

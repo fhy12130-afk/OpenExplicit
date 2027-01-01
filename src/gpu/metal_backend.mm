@@ -168,6 +168,7 @@ bool metal_supports_bar(const SolverConfig& cfg,std::string* reason) {
         cfg.material!=MaterialModel::KCConcrete && cfg.material!=MaterialModel::CSCM)
         feature="this material (supported: MAT_001, MAT_003/024, MAT_072R3 and MAT_159)";
     else if (cfg.subcycle_max_ratio>1) feature="multi-rate subcycling";
+    else if (cfg.rayleigh_alpha || cfg.rayleigh_beta) feature="Rayleigh damping";
     else if (cfg.history_size()) feature="extended material history or EOS";
     if (feature && reason) *reason=std::string("Metal v2 does not support ")+feature;
     return !feature;
@@ -179,7 +180,8 @@ bool metal_supports_structural(const StructuralModel<float>& m,std::string* reas
         return false;
     };
     if (m.cfg.subcycle_max_ratio>1) return reject("multi-rate subcycling");
-    if (m.implicit.enabled || m.implicit.post_modal || m.implicit.neig || m.implicit.buckling_modes)
+    if (m.has_rayleigh()) return reject("Rayleigh damping");
+    if (m.preload || m.implicit.enabled || m.implicit.post_modal || m.implicit.neig || m.implicit.buckling_modes)
         return reject("implicit, modal or buckling analysis");
     if (m.multiphysics.thermal() || m.multiphysics.pore) return reject("multiphysics");
     if (m.contact || !m.contacts.empty() || !m.rigid_contact_faces.empty() ||

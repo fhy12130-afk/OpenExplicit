@@ -90,11 +90,11 @@ export interface Snippet {
 export const formats = ["d3plot", "binout", "ascii", "vtu", "csv", "dynain"] as const;
 export type Format = typeof formats[number];
 export type Config = {
-  backend: "cpu" | "gpu" | "metal" | "ssh";
+  backend: "cpu" | "gpu" | "cuda" | "metal" | "ssh";
   threads: number;
   precision: "fp32" | "fp64";
   assembly: "gather" | "atomic";
-  subcycle?: 0 | 2 | 4 | 8;
+  subcycle?: 0 | 2 | 4 | 8 | 16;
   outputs: Format[];
   tend?: number;
   steps?: number;

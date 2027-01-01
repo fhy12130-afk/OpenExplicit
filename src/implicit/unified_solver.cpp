@@ -2,6 +2,7 @@
 #include "arc_length.hpp"
 #include "eigen_solver.hpp"
 #include "eigen_output.hpp"
+#include "spectral_solver.hpp"
 #include <chrono>
 
 namespace fhy {
@@ -56,8 +57,11 @@ std::vector<EigenMode> analyze(structural_detail::Workspace<T>& w,const Structur
     if (buckle) modes=solve_buckling(k,d.matrix(a.kg),count);
     else {
         const auto mass=d.matrix(a.mass);
-        modes=solve_modal(k,mass,count,c.center,c.lflag?c.lftend:0,c.rflag?c.rhtend:0);
-        modal_participation(modes,mass,influence(d,w,s));
+        modes=solve_modal(k,mass,c.spectral.active()?std::min(count,d.count):count,c.center,c.lflag?c.lftend:0,c.rflag?c.rhtend:0);
+        const auto directions=influence(d,w,s);
+        modal_participation(modes,mass,directions);
+        if (write && c.spectral.active())
+            run_spectral(w,s,d,k,mass,modes,directions,a.damping);
     }
     if (write && !c.eigout.empty()) write_eigout(c.eigout,modes,buckle,m.title,s.step.time);
     if (write && !c.d3eigv.empty()) {
@@ -238,17 +242,49 @@ StructuralResult<T> solve_unified(const StructuralModel<T>& m,const StructuralSt
     const bool modal=c.imflag==1 && c.neig>0;
     if ((buckle || modal) && c.post_modal)
         throw std::invalid_argument("Use post-modal with a time integration deck");
-    const bool preload=modal && has_loads(m) && m.cfg.tend>c.dt0 && !initial;
+    const bool preload=modal && !m.preload && !c.spectral.active() && has_loads(m) && m.cfg.tend>c.dt0 && !initial;
     // The explicit CFL makes the end time of a cycle-count run unknown.
     // Partition at every remaining crossing, then let the cumulative
     // clock stop the last active segment, even inside a curve interval.
     const bool count_switch=m.cfg.steps>0 && (c.imflag<0 || c.imflag==2);
-    const double begin=initial?initial->step.time:0.;
+    StructuralResult<T> r;
+    bool first=true,completed=true;
+    if (m.preload && (!initial || initial->step.time<m.preload->cfg.tend)) {
+        auto prior=*m.preload;
+        if (prior.preload || prior.implicit.imflag!=1 || prior.implicit.imass ||
+            prior.implicit.neig || prior.implicit.arc_length() || prior.cfg.steps ||
+            m.solid.nodes!=prior.solid.nodes || m.solid_node_ids!=prior.solid_node_ids ||
+            m.beam_node_ids!=prior.beam_node_ids || (!modal && !(m.cfg.tend>prior.cfg.tend)))
+            throw std::invalid_argument("Invalid static preload or incompatible second procedure");
+        prior.database.enabled=m.database.enabled;
+        prior.cfg.threads=m.cfg.threads;
+        prior.cfg.sample_every=m.cfg.sample_every;
+        prior.implicit.solver=c.solver;
+        prior.implicit.validate();
+        StructuralState<T> resumed;
+        if (initial) {
+            if (initial->setup_hash!=structural_detail::fingerprint(m))
+                throw std::invalid_argument("Incompatible first-step restart");
+            resumed=*initial;
+            resumed.setup_hash=structural_detail::fingerprint(prior);
+        }
+        structural_detail::Workspace<T> w(prior,initial?&resumed:nullptr,1);
+        w.result.solid_mass=w.solid_phys;
+        w.result.beam_mass=w.beam_phys;
+        // Outputs and in-flight checkpoints identify the complete deck.
+        auto& s=w.result.state;
+        s.setup_hash=structural_detail::fingerprint(m);
+        s.unified.arc=c.arc_length();
+        s.unified.preloaded_arc=c.arc_length();
+        completed=implicit_segment(w,prior.cfg.tend,output,gpu,false,true);
+        r=w.finish();
+        if (!completed) return r;
+        first=false;
+    }
+    const double begin=first?(initial?initial->step.time:0.):r.state.step.time;
     const double end=count_switch?DBL_MAX:m.cfg.tend;
     auto segments=partition(c,begin,end);
     if (segments.empty()) throw std::invalid_argument("Restart target already reached");
-    StructuralResult<T> r;
-    bool first=true,completed=true;
     for (const auto& segment:segments) {
         const StructuralState<T>* state=first?initial:&r.state;
         StructuralResult<T> part;
@@ -259,7 +295,7 @@ StructuralResult<T> solve_unified(const StructuralModel<T>& m,const StructuralSt
             for (auto shared:m.shared_nodes) w.result.solid_mass[shared.solid]=w.beam_phys[shared.beam];
             if (modal && !preload) {
                 loads(DofMap(w,w.result.state,begin),w,w.result.state,begin);
-                record(w,output,output?output->schedule.enabled:0,true);
+                if (first) record(w,output,output?output->schedule.enabled:0,true);
             } else if (c.arc_length()) completed=arc_segment(w,output,gpu);
             else completed=implicit_segment(w,segment.end,output,gpu,buckle,first);
             if (completed && (buckle || modal)) {

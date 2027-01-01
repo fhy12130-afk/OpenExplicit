@@ -126,12 +126,14 @@ struct DofMap {
         }
     }
     CsrMatrix matrix(const Entries& stiffness,const Entries& geo={},double geo_factor=0,
-                     const Entries& inertia={},double inertial_factor=0) const {
+                     const Entries& inertia={},double inertial_factor=0,
+                     const Entries& damping={},double velocity_factor=0) const {
         Entries out;
-        out.reserve(stiffness.size()+geo.size()+inertia.size());
+        out.reserve(stiffness.size()+geo.size()+inertia.size()+damping.size());
         project(out,stiffness);
         project(out,geo,geo_factor);
         project(out,inertia,inertial_factor);
+        project(out,damping,velocity_factor);
         return CsrMatrix::from_triplets(count,std::move(out));
     }
     template<class T>

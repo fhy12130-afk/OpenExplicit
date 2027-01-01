@@ -28,6 +28,7 @@ struct SolverInputs {
     double q1 = 1.5;
     double q2 = 0.06;
     double damping = 0;
+    double rayleigh_alpha=0, rayleigh_beta=0; // 1/s and s, respectively
     double delta = 0.001;
     double ramp = 0.020;
     double tssfac = 0.80;
@@ -102,7 +103,7 @@ struct SolverConfig : SolverInputs, MaterialOptions {
     KCParams kc{};
     double voleps = 1.50, mxeps = 0.80;
     bool enable_erosion = true;
-    int subcycle_max_ratio = 0; // structural CPU only, 0 or 1 keeps single-rate integration
+    int subcycle_max_ratio = 0; // structural Gather, 0 or 1 keeps single-rate integration
     int threads = 1; // Execution only. Zero selects hardware concurrency.
 
     void validate() const {
@@ -143,13 +144,13 @@ struct SolverConfig : SolverInputs, MaterialOptions {
             (subcycle_max_ratio & (subcycle_max_ratio-1)))
             throw std::invalid_argument("Subcycle ratio must be 0, 1, 2, 4, 8 or 16");
         if (threads < 0) throw std::invalid_argument("Negative CPU thread count");
-        const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, delta, ramp,
+        const double inputs[] = {young, poisson, rho, qm, q1, q2, damping, rayleigh_alpha, rayleigh_beta, delta, ramp,
                                  tssfac, dt, steps, tend};
         for (double value : inputs) {
             if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite input");
         }
         if (young <= 0 || poisson <= -1 || poisson >= 0.5 || rho <= 0 ||
-            qm < 0 || q1 < 0 || q2 < 0 || damping < 0 || ramp <= 0 ||
+            qm < 0 || q1 < 0 || q2 < 0 || damping < 0 || rayleigh_alpha<0 || rayleigh_beta<0 || ramp <= 0 ||
             tssfac <= 0 || dt < 0 || steps < 0 || steps > 2147483647.0 ||
             std::floor(steps) != steps || (steps == 0 && tend <= 0) ||
             cfl_every < 1 || sample_every < 0) {
@@ -166,6 +167,7 @@ template<class T>
 struct Material {
     T lambda, shear, rho, cp, q1, q2, qm;
     T sigy, H, beta;
+    double rayleigh_beta=0;
     MaterialModel model;
     // Non-owning view of the solver's table (device allocation on CUDA).
     const KCParams* kc = nullptr;
@@ -197,7 +199,7 @@ struct Material {
         : lambda(T(c.young * c.poisson / ((1 + c.poisson) * (1 - 2*c.poisson)))),
           shear(T(c.young / (2 * (1 + c.poisson)))), rho(T(c.rho)),
           cp(std::sqrt((lambda + T(2)*shear) / rho)),
-          q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)), sigy(0), H(0), beta(0), model(c.material) {
+          q1(T(c.q1)), q2(T(c.q2)), qm(T(c.qm)), sigy(0), H(0), beta(0), rayleigh_beta(c.rayleigh_beta), model(c.material) {
         // For direct point/element calls the config owns both tables,
         // just as it owns the K&C and CSCM constants.
         if (c.hardening.size()>INT_MAX || c.rate.size()>INT_MAX)
@@ -275,6 +277,14 @@ FHY_HD inline double ramp_value(double t, const SolverInputs& cfg) {
     return -cfg.delta * (r*r*r) * (10 + r * (6*r - 15));
 }
 
+// Rationalized central-difference bound. Avoid subtracting nearly equal
+// large numbers when the viscous limit (dt0^2 / (2 beta)) dominates.
+FHY_HD inline double rayleigh_dt(double dt0,double beta) {
+    if (!(beta>0 && dt0>0 && dt0<DBL_MAX)) return dt0;
+    const double xi=beta/dt0;
+    return (.5*dt0)/(.5*hypot(1.,xi)+.5*xi);
+}
+
 // The step number, both step lengths and the boundary difference stay in FP64.
 struct Step {
     double step, time, dt, stable_dt, kick, prescribed_u, prescribed_v;
@@ -287,9 +297,14 @@ struct Step {
     FHY_HD bool next(const SolverInputs& c) {
         const double prev = dt;
         dt = c.dt > 0 ? c.dt : c.tssfac * stable_dt;
+        if (c.rayleigh_beta>0 || c.rayleigh_alpha>0) {
+            // The benchmark bar uses a staggered, explicit mass-damping kick.
+            const double visc=c.rayleigh_beta+.25*(c.rayleigh_alpha+c.damping)*stable_dt*stable_dt;
+            dt=fmin(dt,fmin(c.tssfac,1.)*rayleigh_dt(stable_dt,visc));
+        }
         // Compute fixed-grid times by multiplication to avoid accumulating
         // enough roundoff to create a near-zero extra step at tend.
-        double end = c.dt > 0 && time == step*c.dt ? (step + 1.0)*c.dt : time + dt;
+        double end = c.dt > 0 && dt==c.dt && time == step*c.dt ? (step + 1.0)*c.dt : time + dt;
         // A clipped run and a continuous run must share the same step grid.
         // Land on the inelastic half-ramp in continuous time-controlled runs too.
         // Fixed-dt, step-count runs retain their requested uniform grid.

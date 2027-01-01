@@ -377,7 +377,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         }
         saved.step = clock;
         saved.until_cfl = first_cfl;
-        if (cfg.dt == 0 && clock.step>start_step) {
+        if ((cfg.dt == 0 || cfg.rayleigh_beta>0) && clock.step>start_step) {
             // Inactive launches past tend must not shift the refresh phase.
             saved.until_cfl -= int(std::fmod(clock.step-start_step,double(cfg.cfl_every)));
             if (saved.until_cfl <= 0) saved.until_cfl += cfg.cfl_every;
@@ -466,8 +466,8 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
                 if (queued > 0)
                     plan<<<1,reduce ? threads : 1>>>(control,cfg,minima,reduce ? eb : 0,
                                                    double(mat.cp),queued==batch_start);
-                move_nodes<T,Gather><<<nb,threads>>>(a,control,T(cfg.damping),free_work);
-                reduce = cfg.dt == 0 && --until_cfl == 0;
+                move_nodes<T,Gather><<<nb,threads>>>(a,control,T(cfg.damping+cfg.rayleigh_alpha),free_work);
+                reduce = (cfg.dt == 0 || cfg.rayleigh_beta>0) && --until_cfl == 0;
                 if (reduce) until_cfl = cfg.cfl_every;
                 evaluate_elements<T,Gather,Plastic,Concrete><<<eb,threads>>>(a,mat,control,minima,reduce);
                 if (prescribed || free_work)
@@ -492,7 +492,7 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
             if (done<queued) {
                 queued=done;
                 until_cfl=saved.until_cfl;
-                reduce=cfg.dt==0 && until_cfl==cfg.cfl_every;
+                reduce=(cfg.dt==0 || cfg.rayleigh_beta>0) && until_cfl==cfg.cfl_every;
                 if (cfg.sample_every) {
                     const double complete=std::floor(done/cfg.sample_every);
                     outputs=int(complete-double(result.samples.size()));

@@ -1,4 +1,4 @@
-# OpenExplicit Desktop 2.6.0
+# OpenExplicit Desktop 2.8.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
@@ -43,9 +43,9 @@ Choose one or two main-deck parameters, up to 100 combinations. Include trees st
 
 ## 显式多步长子循环 / Multi-rate subcycling
 
-在 **预检与配置** 中选择 CPU 和 Gather，显式实体网格可选关闭、2×、4× 或 8×。体检发现 CFL 中位数与最小值之比 ≥ 2 时显示比值，仍由你决定是否开启。切到其他设备或 Atomic 将清空该选项。接触、CBIS、梁壳、隐式或耦合模型会回退单步长。实际分层数和节省比例见运行目录的 `summary.json`。
+在 **预检与配置** 中选择 CPU 或 NVIDIA GPU（CUDA）和 Gather，显式实体网格可选关闭、2×、4×、8× 或 16×。体检发现 CFL 中位数与最小值之比 ≥ 2 时显示比值，仍由你决定是否开启。切到 Metal、SSH、Atomic 或启用后模态分析时会清空该选项。含接触、CBIS、梁壳、隐式或耦合的模型请关闭子循环，CPU 会回退到单步长，CUDA 会报错。实际分层数和节省比例见运行目录的 `summary.json`。
 
-The optional selector sends `--subcycle N` to the local CPU solver. A CFL badge is a hint about mesh grading. The solver may use smaller ratios for stability, shared nodes and output synchronization. Inspect [scope and timing](../STRUCTURAL.md#explicit-cpu-multi-rate-stepping) before comparing runs. A deck with `*STATIC, RIKS` or NSOLVR 6/9 selects arc length automatically.
+The optional selector sends `--subcycle N` to the local CPU or CUDA Gather solver for explicit solid meshes. CUDA rejects unsupported models. A CFL badge is a hint about mesh grading. The solver may use smaller ratios for stability, shared nodes and output synchronization. Inspect [scope and timing](../STRUCTURAL.md) before comparing runs. A deck with `*STATIC, RIKS` or NSOLVR 6/9 selects arc length automatically.
 
 ## Apple GPU (Metal · FP32)
 

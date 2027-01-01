@@ -41,6 +41,7 @@ namespace {
 using namespace fhy;
 
 constexpr char usage_body[] = R"( [options]
+  --version                    Print OpenExplicit release version
   --detect-hardware [--json]   CPU, RAM, CUDA and Apple Metal availability
   --peek-lines FILE:LINE[:RADIUS]  Raw source context as JSON (1-based line, default radius 3)
   --check-deck FILE [--json [PATH]]  Preflight, exit 2 for blockers; bare --json writes stdout
@@ -54,7 +55,7 @@ constexpr char usage_body[] = R"( [options]
   --backend cpu|gpu|cuda|metal|auto
                                Default cpu. gpu prefers CUDA, then Metal.
                                auto permits fallback to multi-thread CPU.
-  --subcycle [N]               CPU Gather solid tiers, 0 off, 2/4/8/16 (bare or auto selects 8)
+  --subcycle [N]               CPU/CUDA Gather solid tiers, 0 off, 2/4/8/16 (bare or auto selects 8)
   --arc-length [DL0]           Static Crisfield continuation (bare selects automatic length)
   --max-load-factor LPF        Stop continuation at a positive load factor
   --implicit-solver auto|ldl|pcg  Linear solves for implicit equilibrium (default auto)
@@ -76,6 +77,12 @@ constexpr char usage_body[] = R"( [options]
   --dt S                       Fixed time step in seconds (default 0 selects CFL)
   --cfl-every K --tssfac F     Recompute every K steps (1), using scale F (0.8)
   --damping C                  Mass damping coefficient in 1/s (default 0)
+  --rayleigh-alpha A --rayleigh-beta B   C = A M + B K (1/s, s)
+  --response-spectrum FILE.csv  period_s or freq_hz, then sa_mps2
+  --spectrum-dir X|Y|Z|dx,dy,dz  Base excitation direction (default X)
+  --cqc-damping ZETA --spectrum-out PATH  Default 0.05 and rsa.json
+  --frf FMIN:FMAX:NPTS         Steady-state harmonic sweep in Hz
+  --frf-method modal|direct --frf-damping ZETA --frf-out PATH (default frf.csv)
   --qm Q --q1 A --q2 B         Hourglass (0.05), quadratic (1.5) and linear (0.06) viscosity
   --sample-every N             Default 100 with --csv, 10 for RC, otherwise 0 (final only)
   --load-ckpt PATH             Resume with matching mesh, precision and physical inputs
@@ -106,6 +113,8 @@ struct Options {
     std::string mesh = "s", requested_backend = "cpu", backend = "cpu", precision = "fp64";
     std::string csv, json, load_ckpt, save_ckpt, load_dynain, save_dynain;
     std::string deck, check_deck, rc_column, vtk, vtu, gmsh_config, initial_vtu;
+    std::string spectrum_file, frf_range;
+    SpectralConfig spectral;
     std::string implicit_solver="auto", eigout, d3eigv;
     int post_modal=0;
     double arclen=0, max_load_factor=0;
@@ -134,8 +143,6 @@ void fallback_to_cpu(Options& o, const std::string& reason) {
 void select_backend(Options& o) {
     const auto& request = o.requested_backend;
     if (request=="cpu") return;
-    if (o.config.subcycle_max_ratio>1)
-        return fallback_to_cpu(o,"--subcycle requires the CPU backend");
     if (request!="metal" && cuda_backend(CudaProbe::FirstUsable).available()) {
         // Keep the existing "gpu" label in CUDA summaries for that alias.
         o.backend = request=="gpu" ? "gpu" : "cuda";
@@ -145,6 +152,8 @@ void select_backend(Options& o) {
         throw std::invalid_argument("CUDA backend unavailable. Check the CUDA build, driver and device");
 #ifdef FHY_HAS_METAL
     if (request=="metal" || metal_gpu_available()) {
+        if (o.config.subcycle_max_ratio>1)
+            return fallback_to_cpu(o,"--subcycle requires CPU or CUDA Gather");
         if (o.has("--prec") && o.precision!="fp32") {
             const char* reason = "Metal supports FP32 only. Use --prec fp32 or --backend cpu for FP64";
             if (request=="auto") return fallback_to_cpu(o,reason);
@@ -300,6 +309,19 @@ Options parse(int argc, char** argv) {
         else if (key == "--cfl-every") c.cfl_every = integer(1);
         else if (key == "--tssfac") c.tssfac = real();
         else if (key == "--damping") c.damping = real();
+        else if (key=="--rayleigh-alpha") c.rayleigh_alpha=real();
+        else if (key=="--rayleigh-beta") c.rayleigh_beta=real();
+        else if (key=="--response-spectrum") o.spectrum_file=value;
+        else if (key=="--spectrum-dir") o.spectral.direction=parse_spectrum_direction(value);
+        else if (key=="--spectrum-out") o.spectral.spectrum_out=value;
+        else if (key=="--cqc-damping") o.spectral.cqc_damping=real();
+        else if (key=="--frf") o.frf_range=value;
+        else if (key=="--frf-out") o.spectral.frf_out=value;
+        else if (key=="--frf-method") o.spectral.frf_method=value;
+        else if (key=="--frf-damping") {
+            o.spectral.frf_damping=real();
+            if (o.spectral.frf_damping<0) throw invalid();
+        }
         else if (key == "--qm") c.qm = real();
         else if (key == "--q1") c.q1 = real();
         else if (key == "--q2") c.q2 = real();
@@ -336,6 +358,11 @@ Options parse(int argc, char** argv) {
         if (same_path(o.initial_vtu,o.json))
             throw std::invalid_argument("Initial VTU and JSON paths must differ");
         return o;
+    }
+    if (!o.structural()) {
+        for (const char* flag:{"--response-spectrum","--spectrum-dir","--spectrum-out","--cqc-damping",
+                              "--frf","--frf-method","--frf-damping","--frf-out"})
+            if (o.has(flag)) throw std::invalid_argument(std::string(flag)+" requires a structural model");
     }
     if (!o.structural() && (o.has("--arc-length") || o.has("--max-load-factor") || o.has("--subcycle")))
         throw std::invalid_argument("Arc length and subcycling require a structural deck or --rc-column");
@@ -411,6 +438,30 @@ void configure_implicit(const Options& o,ImplicitConfig& c) {
         if (!c.arc_length()) throw std::invalid_argument("--max-load-factor requires arc length");
         c.arcalf=o.max_load_factor;
     }
+    auto& sp=c.spectral;
+    if (!o.spectrum_file.empty()) read_spectrum_csv(o.spectrum_file,sp);
+    if (o.has("--spectrum-dir")) sp.direction=o.spectral.direction;
+    if (o.has("--cqc-damping")) sp.cqc_damping=o.spectral.cqc_damping;
+    if (o.has("--spectrum-out")) sp.spectrum_out=o.spectral.spectrum_out;
+    if (!sp.spectrum.empty()) sp.spectrum_vtu=o.vtu;
+    else if (o.has("--spectrum-out") || o.has("--cqc-damping"))
+        throw std::invalid_argument("A response spectrum is required");
+    if (!o.frf_range.empty()) {
+        sp.frf_damping=o.spectral.frf_damping;
+        sp.frf_method=o.spectral.frf_method;
+        sp.frf_out=o.spectral.frf_out;
+        parse_frf_range(o.frf_range,sp);
+    } else if (o.has("--frf-method") || o.has("--frf-out") || o.has("--frf-damping"))
+        throw std::invalid_argument("FRF options require --frf");
+    if (sp.active()) {
+        if (c.arc_length() || c.buckling_modes || c.imflag<0 || c.imflag==2 || c.imass)
+            throw std::invalid_argument("Incompatible spectral analysis procedure");
+        c.enabled=true;
+        c.imflag=1;
+        if (!c.neig) c.neig=12;
+        sp.validate();
+    } else if (o.has("--spectrum-dir"))
+        throw std::invalid_argument("--spectrum-dir requires a response spectrum or --frf");
     c.solver=o.implicit_solver;
     c.post_modal=o.post_modal;
     if (c.post_modal && (c.neig || c.buckling_modes))
@@ -432,6 +483,8 @@ void check_outputs(const Options& o,const std::string& dynain,const ImplicitConf
     const auto& out=o.output;
     std::vector<std::string> paths{o.csv,o.json,o.vtk,o.vtu,out.pvd,o.save_ckpt,dynain,out.d3plot,
                                   out.binout,out.control_file,c.eigout,c.d3eigv};
+    if (!c.spectral.spectrum.empty()) paths.push_back(c.spectral.spectrum_out);
+    if (c.spectral.frf()) paths.push_back(c.spectral.frf_out);
     if (!c.eigout.empty()) paths.push_back(c.eigout+".csv");
     if (out.ipc_jsonl!="-") paths.push_back(out.ipc_jsonl);
     const char* const tables[]={"glstat","matsum","spcforc","rcforc","rbdout","nodout","secforc","elout"};
@@ -1197,12 +1250,13 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
            <<",\"evaluations\":"<<sc.evaluations<<",\"eval_savings_pct\":"<<sc.eval_savings_pct
            <<",\"diagnostic\":"<<json_string(sc.diagnostic)<<"}";
     }
-    if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
+    if (m.preload || m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         const auto& u=a.unified;
         const char* phase=m.multiphysics.soln==1 ? "thermal" : m.implicit.buckling_modes ? "buckling" : m.implicit.neig ? "modal" :
                           u.phase==UnifiedState::Phase::Static ? "implicit_static" :
                           u.phase==UnifiedState::Phase::Dynamic ? "implicit_dynamic" : "explicit";
-        emit("imflag",m.implicit.imflag);
+        emit("imflag",m.preload && !m.implicit.enabled?5:m.implicit.imflag);
+        if (m.preload) emit("preload_duration_s",m.preload->cfg.tend);
         emit("imass",m.implicit.imass);
         emit("implicit_steps",u.implicit_steps);
         emit("implicit_dt_s",u.implicit_dt);
@@ -1231,6 +1285,8 @@ void report_structural(const Options& o, const StructuralModel<T>& m, const Stru
     emit("sample_every",c.sample_every);
     emit("qm",c.qm); emit("q1",c.q1); emit("q2",c.q2);
     emit("damping",c.damping);
+    emit("rayleigh_alpha",c.rayleigh_alpha);
+    emit("rayleigh_beta",c.rayleigh_beta);
     emit("cbis",m.cbis); emit("ncoup",m.ncoup);
     emit("contact",m.contact || !m.contacts.empty());
     if (!m.contacts.empty()) {
@@ -1342,9 +1398,22 @@ void run_structural(Options o) {
     apply_material_overrides(c);
     for (auto& cfg : m.solid_materials) apply_material_overrides(cfg);
     if (o.has("--damping")) { m.damping_global.clear(); c.damping = a.damping; }
+    if (o.has("--rayleigh-alpha")) { m.part_rayleigh_alpha.clear(); c.rayleigh_alpha=a.rayleigh_alpha; }
+    if (o.has("--rayleigh-beta")) { m.part_rayleigh_beta.clear(); c.rayleigh_beta=a.rayleigh_beta; }
     c.validate();
 
+    if (o.uses_cuda() && c.subcycle_max_ratio>1)
+        if (const auto* reason=subcycle_incompatibility(m))
+            throw std::invalid_argument(std::string("CUDA subcycling unavailable: ")+reason);
+    if (m.preload && o.has("--arc-length") && !m.implicit.arc_length())
+        throw std::invalid_argument("Cannot replace the second procedure with --arc-length");
+    const bool frequency_step=m.implicit.neig>0;
     configure_implicit(o,m.implicit);
+    if (m.implicit.spectral.active() &&
+        (m.multiphysics.thermal() || m.multiphysics.pore || (m.preload && !frequency_step) ||
+         o.has("--subcycle") || !o.load_ckpt.empty()))
+        throw std::invalid_argument("Spectral analysis requires a mechanical modal model");
+    if (!o.spectrum_file.empty()) info.input_files.push_back(o.spectrum_file);
 #ifdef FHY_HAS_METAL
     if constexpr (std::is_same_v<T,float>) {
         if (o.backend=="metal") {
@@ -1386,7 +1455,7 @@ void run_structural(Options o) {
         std::cerr<<"Subcycling inactive, using single rate. "<<result.subcycling.diagnostic<<'\n';
     }
     if (!dynain.empty()) write_structural_dynain(dynain,m,result.state);
-    if (!o.vtu.empty()) write_vtu(o.vtu,m,result.state);
+    if (!o.vtu.empty() && m.implicit.spectral.spectrum.empty()) write_vtu(o.vtu,m,result.state);
     if (!o.save_ckpt.empty()) save_structural_checkpoint(o.save_ckpt,result.state);
     if (!o.vtk.empty()) write_vtk_unstructured(o.vtk,m,result.state);
     if (!o.output.restart_dir.empty())
@@ -1401,6 +1470,10 @@ int main(int argc, char** argv) {
         ? std::filesystem::path(argv[0]).filename().string()
         : std::string("openexplicit");
     try {
+        if (argc==2 && std::string(argv[1])=="--version") {
+            std::cout<<"OpenExplicit 2.8.0\n";
+            return 0;
+        }
         if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
             std::cout << "Usage: " << prog << usage_body;
             return 0;
@@ -1423,6 +1496,9 @@ int main(int argc, char** argv) {
             report(options, result);
         }
         return 0;
+    } catch (const fhy::UnsupportedAbaqusBlocker& error) {
+        std::cerr << prog << ": " << error.what() << '\n';
+        return 2;
     } catch (const std::exception& error) {
         std::cerr << prog << ": " << error.what() << '\n';
         return 1;

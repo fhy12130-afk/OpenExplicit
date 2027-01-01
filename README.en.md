@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.6.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.8.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,22 @@
 OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads [LS-DYNA, Abaqus and Gmsh inputs](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+
+## M22 · Preload, seismic response and CUDA subcycling (v2.8.0)
+
+The [rubber bearing](examples/m22_abaqus_multistep_contact.inp) undergoes static compression followed by an explicit platen pulse. Abaqus decks can also continue from static equilibrium into prestressed modes or Riks analysis. Single-step heat conduction and coupled thermal analysis use the M15 solvers. See the [supported cards and limits](STRUCTURAL.md#m22-preload-damping-and-frequency-response).
+
+The [two-storey frame](examples/m22_seismic_frame_rsa.k) includes a design spectrum and Rayleigh damping. CPU FP64 gives 1.967263 and 5.150362 Hz. The [equivalent CSV spectrum](examples/m22_design_spectrum.csv) gives 94.081 kN SRSS and 94.128 kN CQC base shear. Node 30 has a 37.998 mm CQC envelope. VTU coordinates use physical displacement at 1×. Each FRF row reports the largest translational component at that frequency.
+
+```sh
+./build/openexplicit --check-deck examples/m22_abaqus_multistep_contact.inp --json
+./build/openexplicit --deck examples/m22_abaqus_multistep_contact.inp --json bearing.json
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --response-spectrum examples/m22_design_spectrum.csv --spectrum-dir X --spectrum-out rsa.json --vtu roof.vtu
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --frf 0:10:101 --frf-method modal --frf-out frf.csv
+./build/openexplicit --backend cuda --assembly gather --deck examples/m19_graded_subcycle.k --subcycle 8 --json graded.json
+```
+
+The last command requires CUDA hardware. The JSON `eval_savings_pct` measures avoided element evaluations. Measure wall time separately on the same device for both runs. Pair the ABI 3 CUDA plugin with the CLI from the same build.
 
 ## M21 · Measured R12 results and Metal GPU v2 (v2.6.0)
 
@@ -79,13 +95,13 @@ print(oe.Binout(job.out_dir / "binout0000").read("glstat", "kinetic_energy")[-1]
 ./build/openexplicit --deck examples/m19_graded_subcycle.k --subcycle 8 --json bar.json
 ```
 
-[Subcycling](STRUCTURAL.md#explicit-cpu-multi-rate-stepping) is opt-in for CPU Gather solids. Choose a maximum ratio of 2, 4, 8 or 16. Inspect actual tier counts and evaluation savings in the `subcycling` JSON object. Output at every tick can eliminate the savings. [CUDA coupling](STRUCTURAL.md#explicit-cuda-coupling) keeps local thermal and undrained updates on device. Pair the CLI and CUDA plugin from the same build.
+[Subcycling](STRUCTURAL.md#explicit-cpu-multi-rate-stepping) is opt-in for CPU or CUDA Gather solids. Choose a maximum ratio of 2, 4, 8 or 16. Inspect actual tier counts and evaluation savings in the `subcycling` JSON object. Output at every tick can eliminate the savings. [CUDA coupling](STRUCTURAL.md#explicit-cuda-coupling) keeps local thermal and undrained updates on device. Pair the CLI and CUDA plugin from the same build.
 
 The [Case 09 audit](STRUCTURAL.md#m19-case-09-physical-audit) measures nine variants. Explicit SOFT=0 brought the force peak close to R12, leaving a 2.31 mm midspan deflection gap. The baseline model and solver defaults are unchanged.
 
 ## M18 · Abaqus, Gmsh and pre-solve mesh quality
 
-The CLI and [Desktop](desktop/README.md) recognize `.k`, `.key`, `.dyn`, `.inp` and `.msh` case-insensitively. The [Abaqus subset](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics) covers one analysis step, assemblies and isotropic elastic or piecewise plastic materials. Preflight reports unsupported physics with source locations. Inspect raw Gmsh ASCII 2.2 or 4.1 meshes using reference steel. Supply a [JSON configuration](GMSH.md) to solve.
+The CLI and [Desktop](desktop/README.md) recognize `.k`, `.key`, `.dyn`, `.inp` and `.msh` case-insensitively. The [Abaqus subset](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics) covers single steps, selected two-step analyses, assemblies and isotropic elastic or piecewise plastic materials. Preflight reports unsupported physics with source locations. Inspect raw Gmsh ASCII 2.2 or 4.1 meshes using reference steel. Supply a [JSON configuration](GMSH.md) to solve.
 
 ```sh
 ./build/openexplicit --check-deck examples/m18_abaqus_cantilever.inp --json
@@ -126,7 +142,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.6.0)
+## Architecture & Features (v2.8.0)
 
 ```mermaid
 flowchart TD
@@ -415,6 +431,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M19 / v2.3.0** adds [arc length and multi-rate subcycling](STRUCTURAL.md#m19-arc-length-and-subcycling).
 - [x] **M20 / v2.5.0** adds [playback, curve comparison, DOE and the Python SDK](STRUCTURAL.md#m20-post-processing-and-automation).
 - [x] **M21 / v2.6.0** adds [five R12 regressions and Metal mixed solids, CSCM and surface loads](STRUCTURAL.md#m21-r12-regression-and-metal-v2).
+- [x] **M22 / v2.8.0** adds [Abaqus preload, Rayleigh damping, SRSS/CQC, FRF and CUDA subcycling](STRUCTURAL.md#m22-preload-damping-and-frequency-response).
 - [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 
 ---

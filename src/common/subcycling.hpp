@@ -11,6 +11,7 @@ namespace structural_detail {
 // The finest clock still counts ordinary explicit steps.
 template<class T>
 class Subcycling {
+public:
     static constexpr int levels=5; // 1, 2, 4, 8, 16
     struct Interface {
         int node;
@@ -21,12 +22,20 @@ class Subcycling {
         std::vector<Interface> finer; // nodes shared with the next faster grid
         Control clock{};
     };
+private:
     std::array<Tier,levels> tiers;
     std::array<Control,17> ticks;
     std::vector<int> raw, level, node_level;
     std::vector<unsigned char> pinned;
     int limit=0, highest=0, projection=0;
     std::uint64_t single_rate=0;
+
+public:
+    const Tier& tier(int k) const { return tiers[k]; }
+    int top() const { return highest; }
+    int pressure_level() const { return projection; }
+    const std::vector<int>& element_levels() const { return level; }
+    const std::vector<unsigned char>& pinned_mask() const { return pinned; }
 
     // Do not march past a sampling, rigid motion, output or termination
     // event with a coarse state. A clipped final tick runs on its own.
@@ -49,27 +58,27 @@ class Subcycling {
         return cap;
     }
 
-    // Recheck the actual per-element CFL (including material wave speed
-    // changes and erosion) at every synchronization. Rebuild the ordered
-    // lists only when the assignment changes.
-    void classify(const View<T>& v,int cap) {
-        const double h=std::max(v.clock->step.stable_dt,ticks[1].step.dt);
-        bool changed=level.empty();
-        for (int e=0;e<v.es;++e) {
-            int k=v.alive[e] ? 0 : -1;
-            if (k>=0 && !pinned[e]) {
-                while (k<cap && (2<<k)*h<=.9*v.stable[e]) ++k;
-            }
-            if (raw[e]!=k) { raw[e]=k; changed=true; }
+    FHY_HD static int candidate(bool alive,bool fixed,double stable,double h,int cap) {
+        if (!alive) return -1;
+        int k=0;
+        if (!fixed) {
+            while (k<cap && (2<<k)*h<=.9*stable) ++k;
         }
-        if (!changed) return;
+        return k;
+    }
+
+    // Recheck the actual per-element CFL (including material wave speed
+    // changes and erosion) at every synchronization. The backend scans
+    // resident live/CFL fields, passing back raw levels only if changed.
+    template<class Scan>
+    bool classify(const View<T>& v,int cap,Scan scan) {
+        const double h=std::max(v.clock->step.stable_dt,ticks[1].step.dt);
+        if (!scan(raw,h,cap) && !level.empty()) return false;
+        std::vector<int> old;
+        old.swap(level);
         level=raw;
         node_level.assign(v.ns,cap);
-        for (auto& t:tiers) {
-            t.elements.clear();
-            t.nodes.clear();
-            t.finer.clear();
-        }
+        bool changed=false;
         // Nodal pressure is a simultaneous projection. All its live
         // contributors must use the same geometry and velocity interval.
         projection=cap;
@@ -94,6 +103,12 @@ class Subcycling {
             }
         } while (changed);
 
+        if (old==level) return false;
+        for (auto& t:tiers) {
+            t.elements.clear();
+            t.nodes.clear();
+            t.finer.clear();
+        }
         highest=0;
         for (int e=0;e<v.es;++e) if (level[e]>=0) {
             tiers[level[e]].elements.push_back(e);
@@ -111,8 +126,35 @@ class Subcycling {
                 }
             }
         }
+        return true;
     }
 
+    bool classify(const View<T>& v,int cap) {
+        return classify(v,cap,[&](std::vector<int>& out,double h,int max_level) {
+            bool changed=false;
+            for (int e=0;e<v.es;++e) {
+                const int k=candidate(v.alive[e]!=0,pinned[e]!=0,v.stable[e],h,max_level);
+                if (out[e]!=k) { out[e]=k; changed=true; }
+            }
+            return changed;
+        });
+    }
+
+    // Fine tick s starts a drift of length 2^k. Both implementations
+    // integrate prescribed loads and damping over these exact intervals.
+    Control interval(const View<T>& v,int s,int k) const {
+        const auto& fine=ticks[s+1];
+        if (!k) return fine;
+        auto c=ticks[s+(1<<k)];
+        c.start=fine.start;
+        c.step.dt=(1<<k)*fine.step.dt;
+        const double mid=c.start+.5*c.step.dt;
+        c.first=v.half(c.start,mid);
+        c.second=v.half(mid,c.step.time);
+        return c;
+    }
+
+private:
     template<class Cpu,class Action>
     static void each(Cpu& cpu,const std::vector<int>& list,const Action& fn,int threshold=256) {
         if (int(list.size())<threshold) {
@@ -122,11 +164,12 @@ class Subcycling {
         }
     }
 
-    Vec<T> resistance(const View<T>& v,int i,int k) const {
+public:
+    FHY_HD static Vec<T> resistance(const View<T>& v,const int* assigned,int i,int k) {
         Vec<T> sum{};
         for (int j=v.solid.ptr[i];j<v.solid.ptr[i+1];++j) {
             const int a=v.solid.idx[j];
-            if (level[a%v.es]==k) sum=sum+v.corner_force[a];
+            if (assigned[a%v.es]==k) sum=sum+v.corner_force[a];
         }
         return sum;
     }
@@ -134,16 +177,25 @@ class Subcycling {
     // For ratio two the average of successive fine drift rates is the
     // velocity at the coarse midpoint under linear interpolation. Its
     // time integral equals the actual interface displacement increment.
-    template<bool Extended,class Cpu>
-    void forces(Cpu& cpu,const View<T>& v,int k,SubcycleStats& stats) {
-        auto& t=tiers[k];
-        for (auto& a:t.finer) {
-            auto& velocity=v.solid.v[a.node];
+    FHY_HD static void interface_velocity(const View<T>& v,const int* assigned,int k,
+                                          Interface& a,bool before) {
+        auto& velocity=v.solid.v[a.node];
+        if (before) {
             const auto second=velocity;
             velocity=(a.first+second)*T(.5);
             a.first=second;
-            a.correction=resistance(v,a.node,k);
+            a.correction=resistance(v,assigned,a.node,k);
+        } else {
+            velocity=a.first;
+            a.correction=resistance(v,assigned,a.node,k)-a.correction;
         }
+    }
+
+private:
+    template<bool Extended,class Cpu>
+    void forces(Cpu& cpu,const View<T>& v,int k,SubcycleStats& stats) {
+        auto& t=tiers[k];
+        for (auto& a:t.finer) interface_velocity(v,level.data(),k,a,true);
         if (v.pressure.ntet && k==projection) {
             cpu.template launch<Phase::ProjectPressure>(v.pressure.ntet);
             cpu.template launch<Phase::FinishPressure>(v.pressure.ndof);
@@ -153,36 +205,31 @@ class Subcycling {
             if (!(v.stable[e]>0)) throw std::runtime_error("Invalid subcycle element geometry or time step");
         },32);
         stats.evaluations+=t.elements.size();
-        for (auto& a:t.finer) {
-            v.solid.v[a.node]=a.first;
-            a.correction=resistance(v,a.node,k)-a.correction;
-        }
+        for (auto& a:t.finer) interface_velocity(v,level.data(),k,a,false);
     }
 
     // A fine node sees three half-kicks with the held coarse resistance
     // F0 and one with F1. Add F1-F0 on the last one, so the integrated
     // coarse impulse is exactly H*(F0+F1)/2 on every corner. Keep the
     // physical force and SPC reaction (not the quadrature) for output.
-    static void correct(const View<T>& v,Tier& t,bool apply) {
-        for (auto& a:t.finer) {
-            const int i=a.node;
-            if (apply) {
-                a.first=v.solid.force[i];
-                v.solid.force[i]=a.first+a.correction;
-            } else {
-                v.solid.force[i]=a.first;
-                if (v.dynamics.nodes) {
-                    auto& r=v.dynamics.nodes[i].reaction;
-                    const int mask=v.solid.bc[i].mask;
-                    if (mask&1) r.x-=a.correction.x;
-                    if (mask&2) r.y-=a.correction.y;
-                    if (mask&4) r.z-=a.correction.z;
-                }
+public:
+    FHY_HD static void correct(const View<T>& v,Interface& a,bool apply) {
+        const int i=a.node;
+        if (apply) {
+            a.first=v.solid.force[i];
+            v.solid.force[i]=a.first+a.correction;
+        } else {
+            v.solid.force[i]=a.first;
+            if (v.dynamics.nodes) {
+                auto& r=v.dynamics.nodes[i].reaction;
+                const int mask=v.solid.bc[i].mask;
+                if (mask&1) r.x-=a.correction.x;
+                if (mask&2) r.y-=a.correction.y;
+                if (mask&4) r.z-=a.correction.z;
             }
         }
     }
 
-public:
     Subcycling(const StructuralModel<T>& m,const View<T>& v) {
         while ((1<<limit)<m.cfg.subcycle_max_ratio) ++limit;
         raw.assign(v.es,-2);
@@ -199,21 +246,26 @@ public:
             for (int i=0;i<v.ns;++i) if (v.rigid.member(i)) pin(i);
     }
 
-    template<class Cpu>
-    void advance(Cpu& cpu,const View<T>& v,SubcycleStats& stats) {
-        classify(v,plan(v));
+    int account(const View<T>& v,SubcycleStats& stats) {
         const int count=1<<highest;
         single_rate+=std::uint64_t(count)*v.es;
         if (count>=stats.max_ratio) {
             stats.max_ratio=count;
             for (int k=0;k<levels;++k) stats.tier_counts[k]=tiers[k].elements.size();
         }
+        if (count==1) stats.evaluations+=v.es;
+        else stats.enabled=true;
+        return count;
+    }
+
+    template<class Cpu>
+    void advance(Cpu& cpu,const View<T>& v,SubcycleStats& stats) {
+        classify(v,plan(v));
+        const int count=account(v,stats);
         if (count==1) {
             cycle(cpu,v,false,true,[](bool){return false;});
-            stats.evaluations+=v.es;
             return;
         }
-        stats.enabled=true;
         auto local=v;
         for (int s=0;s<count;++s) {
             auto& fine=tiers[0].clock;
@@ -224,14 +276,7 @@ public:
             for (int k=0;k<=highest && s%(1<<k)==0;++k) {
                 auto& t=tiers[k];
                 auto& c=t.clock;
-                if (k) {
-                    c=ticks[s+(1<<k)];
-                    c.start=fine.start;
-                    c.step.dt=(1<<k)*fine.step.dt;
-                    const double mid=c.start+.5*c.step.dt;
-                    c.first=v.half(c.start,mid);
-                    c.second=v.half(mid,c.step.time);
-                }
+                if (k) c=interval(v,s,k);
                 local.clock=&c;
                 each(cpu,t.nodes,[&](int i) {
                     local.template run<Phase::KickFirst>(i);
@@ -260,9 +305,9 @@ public:
                 local.clock=&t.clock;
                 each(cpu,t.nodes,[&](int i){local.assemble(i,false,false);});
                 const bool reconcile=k<highest && end%(2<<k)==0;
-                if (reconcile) correct(local,tiers[k+1],true);
+                if (reconcile) for (auto& a:tiers[k+1].finer) correct(local,a,true);
                 each(cpu,t.nodes,[&](int i){local.template run<Phase::KickSecond>(i);});
-                if (reconcile) correct(local,tiers[k+1],false);
+                if (reconcile) for (auto& a:tiers[k+1].finer) correct(local,a,false);
             }
             if (v.rigid.count) cpu.template launch<Phase::RigidSecond>(v.rigid.count);
         }

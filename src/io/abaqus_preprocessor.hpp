@@ -96,6 +96,12 @@ inline const std::map<std::string,Type>& types() {
     static const std::map<std::string,Type> map={
         {"C3D8R",{Kind::Solid,8}},{"C3D8",{Kind::Solid,8,SolidForm::Hex8_8Pt}},
         {"C3D8I",{Kind::Solid,8,SolidForm::Hex8_8Pt}},
+        {"DC3D8",{Kind::Solid,8,SolidForm::Hex8_8Pt}},
+        {"C3D8T",{Kind::Solid,8,SolidForm::Hex8_8Pt}},{"C3D8RT",{Kind::Solid,8}},
+        {"DC3D4",{Kind::Solid,4,SolidForm::Tet4_NodalPressure}},
+        {"C3D4T",{Kind::Solid,4,SolidForm::Tet4_NodalPressure}},
+        {"DC3D6",{Kind::Solid,6,SolidForm::Wedge6_2Pt}},
+        {"C3D6T",{Kind::Solid,6,SolidForm::Wedge6_2Pt}},
         {"C3D4",{Kind::Solid,4,SolidForm::Tet4_NodalPressure}},
         {"C3D6",{Kind::Solid,6,SolidForm::Wedge6_2Pt}},
         {"S4R",{Kind::Shell,4}},{"S4",{Kind::Shell,4}},{"S3",{Kind::Shell,3}},
@@ -105,11 +111,29 @@ inline const std::map<std::string,Type>& types() {
     return map;
 }
 
+inline bool thermal_step(const std::string& k) {
+    return k=="*HEAT TRANSFER" || k=="*COUPLED TEMPERATURE-DISPLACEMENT";
+}
+
+inline bool analysis(const std::string& k) {
+    return k=="*STATIC" || k=="*DYNAMIC" || k=="*FREQUENCY" || k=="*BUCKLE" || thermal_step(k);
+}
+
+inline bool property(const std::string& k) {
+    return k=="*ELASTIC" || k=="*PLASTIC" || k=="*DENSITY" || k=="*HYPERELASTIC" ||
+           k=="*EXPANSION" || k=="*CONDUCTIVITY" || k=="*SPECIFIC HEAT" || k=="*DAMPING";
+}
+
 // Classify the entire input before resolving any connectivity. A missing
 // material on an unsupported element must not mask the actual blocker.
 class Input {
     k_detail::DeckSource source;
-    int steps=0, procedures=0, gravity_vectors=0;
+    int steps=0, gravity_vectors=0;
+    bool in_step=false,can_preload=false,has_procedure=false,frequency=false;
+    bool multiple=false,riks=false,heat_only=false,coupled=false;
+    bool gravity_active=false;
+    std::string gravity_target;
+    std::map<std::string,std::string> operations;
 
     // A trailing comma can also stand for an omitted optional field.
     // Continue incomplete records, but leave e.g. successive 2D nodes
@@ -122,7 +146,8 @@ class Input {
             const auto type=types().find(b.option("TYPE"));
             return type!=types().end() && int(split(previous).size())<=type->second.count;
         }
-        if (k=="*ELASTIC" || k=="*SHELL SECTION" || k=="*STATIC" || k=="*DYNAMIC") return true;
+        if (k=="*ELASTIC" || k=="*SHELL SECTION" || k=="*STATIC" || k=="*DYNAMIC" ||
+            k=="*HYPERELASTIC" || thermal_step(k)) return true;
         if (k=="*NODE" || k=="*INSTANCE" || k=="*BEAM SECTION" || k=="*BOUNDARY" ||
             k=="*CLOAD" || k=="*DLOAD" || k=="*PLASTIC" || k=="*INITIAL CONDITIONS") {
             const auto f=split(previous);
@@ -134,6 +159,7 @@ class Input {
                 return f.size()<(b.rows.size()==1 ? width : 3);
             }
             if (k=="*BOUNDARY") return f.size()<2 || (f.size()<4 && split(next).size()==1);
+            if (k=="*INITIAL CONDITIONS" && b.option("TYPE")=="TEMPERATURE") return f.size()<2;
             if (k=="*PLASTIC") return f.size()<2;
             if (k=="*DLOAD" && f.size()>=2 && uppercase(f[1])=="GRAV") return f.size()<6;
             return f.size()<3;
@@ -191,8 +217,14 @@ class Input {
             {"*MATERIAL",{"NAME"}},{"*DENSITY",{}},{"*ELASTIC",{"TYPE"}},{"*PLASTIC",{"HARDENING"}},
             {"*SOLID SECTION",{"ELSET","MATERIAL"}},{"*SHELL SECTION",{"ELSET","MATERIAL"}},
             {"*BEAM SECTION",{"ELSET","MATERIAL","SECTION"}},{"*MASS",{"ELSET","TYPE"}},
-            {"*AMPLITUDE",{"NAME","DEFINITION","TIME"}},{"*BOUNDARY",{"TYPE","AMPLITUDE"}},
-            {"*CLOAD",{"AMPLITUDE"}},{"*DLOAD",{"AMPLITUDE"}},{"*INITIAL CONDITIONS",{"TYPE"}},
+            {"*HYPERELASTIC",{"NEO HOOKE","MOONEY-RIVLIN","OGDEN","N"}},
+            {"*EXPANSION",{"TYPE"}},{"*CONDUCTIVITY",{"TYPE"}},{"*SPECIFIC HEAT",{}},
+            {"*DAMPING",{"ALPHA","BETA"}},{"*HEAT TRANSFER",{}},{"*COUPLED TEMPERATURE-DISPLACEMENT",{}},
+            {"*SURFACE",{"NAME","TYPE"}},{"*TIE",{"NAME"}},{"*CONTACT PAIR",{"INTERACTION","TYPE"}},
+            {"*SURFACE INTERACTION",{"NAME"}},{"*FRICTION",{}},
+            {"*AMPLITUDE",{"NAME","DEFINITION","TIME"}},{"*BOUNDARY",{"TYPE","AMPLITUDE","OP"}},
+            {"*CLOAD",{"AMPLITUDE","OP"}},{"*DLOAD",{"AMPLITUDE","OP"}},{"*INITIAL CONDITIONS",{"TYPE"}},
+            {"*TEMPERATURE",{"AMPLITUDE"}},
             {"*STEP",{"NAME","NLGEOM","INC","PERTURBATION"}},{"*STATIC",{"DIRECT","RIKS"}},
             {"*DYNAMIC",{"EXPLICIT","DIRECT USER CONTROL","DIRECT","ALPHA"}},
             {"*FREQUENCY",{"EIGENSOLVER","NORMALIZATION"}},{"*BUCKLE",{"EIGENSOLVER"}}
@@ -201,19 +233,98 @@ class Input {
         const auto options=allowed.find(k);
         if (options==allowed.end()) return "Unsupported Abaqus physics keyword "+k;
         const auto type=b.option("TYPE");
-        if (k=="*ELEMENT" && !types().count(b.need("TYPE"))) return "Unsupported element type "+type;
-        if (k=="*STEP" && ++steps>1) return "Only one analysis step is supported";
-        if ((k=="*STATIC" || k=="*DYNAMIC" || k=="*FREQUENCY" || k=="*BUCKLE") && ++procedures>1)
-            return "Multiple analysis procedures are unsupported";
+        if (k=="*ELEMENT") {
+            if (!types().count(b.need("TYPE"))) return "Unsupported element type "+type;
+            if (type.compare(0,4,"DC3D")==0 && !heat_only)
+                return "Diffusion elements require *HEAT TRANSFER";
+            if (type.compare(0,3,"C3D")==0 && type.back()=='T' && !coupled)
+                return "Coupled elements require *COUPLED TEMPERATURE-DISPLACEMENT";
+        }
+        if (k=="*STEP") {
+            if (in_step || (!steps && has_procedure)) return "Unexpected or nested step";
+            in_step=true;
+            operations.clear();
+            gravity_vectors=0;
+            has_procedure=false;
+            frequency=false;
+            if (++steps>2) return "At most two analysis steps are supported";
+            if (steps==2 && !can_preload) return "A two-step analysis requires an initial *STATIC preload";
+        } else if (k=="*END STEP") {
+            if (!in_step) return "Unexpected end of step";
+            in_step=false;
+            if (!has_procedure) return "Missing step procedure";
+        } else if (analysis(k)) {
+            if (has_procedure || (steps && !in_step)) return "Expected one procedure per step";
+            has_procedure=true;
+            can_preload=k=="*STATIC" && !b.options.count("RIKS");
+            frequency=k=="*FREQUENCY";
+            if (steps==2 && !frequency && !(k=="*STATIC" && b.options.count("RIKS")) &&
+                !(k=="*DYNAMIC" && b.options.count("EXPLICIT")))
+                return "After *STATIC use *DYNAMIC, EXPLICIT, *FREQUENCY or *STATIC, RIKS";
+        }
         for (const auto& entry:b.options)
             if (!options->second.count(entry.first)) return "Unsupported "+k+" option "+entry.first;
+        if (heat_only && (k=="*CLOAD" || k=="*DLOAD" || k=="*CONTACT PAIR" || k=="*TIE" ||
+                          (k=="*INITIAL CONDITIONS" && type=="VELOCITY")))
+            return "Mechanical loading or constraints are incompatible with *HEAT TRANSFER";
+        if (k=="*TEMPERATURE" && (frequency || riks || (steps && (!in_step || !has_procedure))))
+            return "Prescribed temperature requires a compatible analysis procedure";
+        if (k=="*INITIAL CONDITIONS" && type=="TEMPERATURE" && riks)
+            return "Riks requires a mechanical analysis";
+        if (k=="*INITIAL CONDITIONS" && type=="VELOCITY" && multiple)
+            return "Initial velocities are incompatible with static preload";
+        if (k=="*BOUNDARY" || k=="*CLOAD" || k=="*DLOAD") {
+            if (steps && (!in_step || !has_procedure)) return "Action outside an analysis procedure";
+            if (frequency && k!="*BOUNDARY") return "Loads cannot be changed in a frequency extraction";
+            const auto op=b.option("OP","MOD");
+            if (op!="NEW" && op!="MOD") return "Unsupported load or boundary operation "+op;
+            const auto operation=operations.emplace(k,op);
+            if (operation.first->second!=op) return "Inconsistent OP for "+k+" in one step";
+            if (k=="*DLOAD" && operation.second && op=="NEW") gravity_active=false;
+        }
+        if (k=="*HYPERELASTIC") {
+            const auto count=b.options.count("NEO HOOKE")+b.options.count("MOONEY-RIVLIN")+b.options.count("OGDEN");
+            if (count!=1 || b.rows.empty()) return "Expected direct Neo Hooke, Mooney-Rivlin or Ogden parameters";
+            if (b.options.count("N") && (!b.options.count("OGDEN") || positive(b.need("N"))>3))
+                return "Only Ogden N=1..3 is supported";
+        }
+        if (k=="*SURFACE" && !type.empty() && type!="NODE" && type!="ELEMENT")
+            return "Expected element or node surface";
+        if (k=="*SURFACE") for (const auto& row:b.rows) {
+            const auto f=split(row.data);
+            if (type=="NODE") {
+                if (f.size()>2 || field(f,1,1)!=1) return "Only unit node surface weights are supported";
+            } else {
+                const auto label=f.size()==2?uppercase(f[1]):std::string{};
+                if (label!="SPOS" && label!="SNEG" &&
+                    !(label.size()==2 && label[0]=='S' && label[1]>='1' && label[1]<='6'))
+                    return "Expected solid S1..S6 or shell SPOS/SNEG";
+            }
+        }
+        if (k=="*SURFACE INTERACTION" && !b.rows.empty() &&
+            (b.rows.size()!=1 || b.row().size()!=1 || field(b.row(),0)!=1))
+            return "Only default unit surface thickness is supported";
+        if (k=="*CONTACT PAIR" && (b.option("INTERACTION").empty() || b.rows.empty() ||
+            (!type.empty() && type!="SURFACE TO SURFACE" && type!="NODE TO SURFACE")))
+            return "Expected a named interaction and a node-to-surface or surface-to-surface pair";
+        if ((k=="*CONTACT PAIR" || k=="*TIE") && steps>1)
+            return "Changing contact topology between steps is unsupported";
+        if (k=="*FRICTION" && (b.rows.size()!=1 || b.row().size()!=1))
+            return "Only constant isotropic Coulomb friction is supported";
+        if (k=="*EXPANSION" || k=="*CONDUCTIVITY" || k=="*SPECIFIC HEAT") {
+            if (!type.empty() && type!="ISO" && type!="ISOTROPIC") return "Expected isotropic thermal property";
+            if (b.rows.size()!=1 || b.row().size()!=1) return "Only constant thermal properties are supported";
+        }
+        if (k=="*DAMPING" && (!b.rows.empty() || b.options.empty()))
+            return "Expected constant ALPHA and/or BETA";
         if (k=="*NODE" && b.option("SYSTEM","R")!="R") return "Only Cartesian nodal coordinates are supported";
         if (k=="*ELASTIC" && b.option("TYPE","ISOTROPIC")!="ISOTROPIC") return "Expected isotropic elasticity";
         if (k=="*PLASTIC" && b.option("HARDENING","ISOTROPIC")!="ISOTROPIC") return "Expected isotropic hardening";
         if (k=="*MASS" && b.option("TYPE","ISOTROPIC")!="ISOTROPIC") return "Expected isotropic point mass";
         if (k=="*BOUNDARY" && !type.empty() && type!="VELOCITY" && type!="DISPLACEMENT")
             return "Unsupported boundary type "+type;
-        if (k=="*INITIAL CONDITIONS" && type!="VELOCITY") return "Only initial velocities are supported";
+        if (k=="*INITIAL CONDITIONS" && (steps || (type!="VELOCITY" && type!="TEMPERATURE") || b.rows.empty()))
+            return "Expected initial velocities or temperatures before the first step";
         if (k=="*BEAM SECTION") {
             const auto shape=b.need("SECTION");
             if (shape!="RECT" && shape!="CIRC" && shape!="BOX" && shape!="I")
@@ -236,10 +347,23 @@ class Input {
             if (f.size()<2) continue;
             const auto name=uppercase(f[1]);
             if (k=="*DLOAD") {
-                if (name=="GRAV" && ++gravity_vectors>1) return "Only one GRAV vector is supported";
+                if (name=="GRAV") {
+                    if (++gravity_vectors>1) return "Only one GRAV vector per step is supported";
+                    const auto target=uppercase(f[0]);
+                    if (gravity_active && gravity_target!=target)
+                        return "Changing a GRAV region requires OP=NEW";
+                    gravity_target=target;
+                    gravity_active=true;
+                }
                 if (name!="GRAV" && name!="P" && !(name.size()==2 && name[0]=='P' && name[1]>='1' && name[1]<='6'))
                     return "Unsupported distributed load "+name;
-            } else if (!name.empty() && std::isalpha(static_cast<unsigned char>(name.front())) &&
+            } else if (heat_only && name!="11") return "Only temperature DOF 11 is active in heat transfer";
+            else if (name=="11" && !heat_only && !coupled) return "Temperature DOF 11 requires a thermal procedure";
+            else if (riks && field(f,3)!=0) return "Riks requires homogeneous displacement constraints";
+            else if (frequency && field(f,3)!=0) return "Frequency extraction requires homogeneous increments";
+            else if (multiple && steps<2 && type=="VELOCITY" && field(f,3)!=0)
+                return "Static preload cannot prescribe nonzero velocity";
+            else if (!name.empty() && std::isalpha(static_cast<unsigned char>(name.front())) &&
                        name!="PINNED" && name!="ENCASTRE" && name!="XSYMM" && name!="YSYMM" && name!="ZSYMM")
                 return "Unsupported boundary preset "+name;
         }
@@ -270,6 +394,7 @@ public:
     std::vector<Block> blocks;
     DeckCheckReport report;
     explicit Input(const std::string& path):source(path) { report.deck_format="abaqus"; }
+    bool chained() const { return multiple; }
 
     std::runtime_error error(const std::exception& e) const {
         return std::runtime_error(source.files.at(where.file)+":"+std::to_string(where.line)+": "+e.what());
@@ -312,10 +437,17 @@ public:
             if (defining) record(b,KeywordSupport::Supported);
             else blocks.push_back(std::move(b));
         }
+        multiple=std::count_if(blocks.begin(),blocks.end(),[](const Block& b){return b.key=="*STEP";})>1;
+        for (const auto& b:blocks) {
+            if (b.key=="*STATIC" && b.options.count("RIKS")) riks=true;
+            if (b.key=="*HEAT TRANSFER") heat_only=true;
+            if (b.key=="*COUPLED TEMPERATURE-DISPLACEMENT") coupled=true;
+        }
         for (const auto& b:blocks) {
             where=b.source;
             classify(b);
         }
+        if (in_step) record(blocks.back(),KeywordSupport::UnsupportedBlocker,"Missing *END STEP");
         report.files=source.files;
     }
 };

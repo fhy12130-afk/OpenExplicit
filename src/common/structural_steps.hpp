@@ -14,6 +14,7 @@ namespace structural_detail {
 
 struct Dofs {
     unsigned char mask = 0, velocity = 0;
+    bool incremental_velocity=false;
     Curve curve[6]{};
 };
 
@@ -68,6 +69,9 @@ struct Nodes {
         auto disp = u[i]+v[i]*T(c.step.dt);
         for (int k=0; k<3; ++k) {
             if (!(bc[i].mask & (1 << k))) continue;
+            // After a static preload the displacement offset comes from
+            // equilibrium. constrain() supplied the current interval mean.
+            if (bc[i].incremental_velocity && (bc[i].velocity & (1<<k))) continue;
             const Curve f = bc[i].curve[k];
             (k==0 ? disp.x : k==1 ? disp.y : disp.z) = T((bc[i].velocity & (1<<k))
                 ? f.integral(p,0,c.step.time) : f.value(p,c.step.time));
@@ -91,12 +95,12 @@ enum class Phase {
 // Only time integration controls belong in the device clock. Dropping
 // unused bar controls pays for the optional history pointers in this view.
 struct ClockInputs {
-    double dt, tend, steps, damping, tssfac;
+    double dt, tend, steps, damping, tssfac, alpha;
     int sample_every;
     bool phase_boundary;
     ClockInputs()=default;
     explicit ClockInputs(const SolverInputs& c):dt(c.dt),tend(c.tend),steps(c.steps),
-        damping(c.damping),tssfac(c.tssfac),sample_every(c.sample_every),phase_boundary(c.phase_boundary) {}
+        damping(c.damping),tssfac(c.tssfac),alpha(c.rayleigh_alpha),sample_every(c.sample_every),phase_boundary(c.phase_boundary) {}
 };
 
 template<class T>
@@ -163,6 +167,9 @@ struct View {
     contact3d::Engine<T> interfaces;
     DatabaseView dynamics;
     Vec<T>* rotation;
+    // Optional packed coefficients. Element order is solid, beam, shell,
+    // connector. Nodal order is solid, beam translations, beam rotations.
+    const double *viscosity,*nodal_alpha;
 
     int wave_count() const { return es+eb+nh; }
 
@@ -187,8 +194,8 @@ struct View {
         return f;
     }
 
-    FHY_HD Kick half(double a, double b) const {
-        const double d = damping.integral(curves,a,b,cfg.damping);
+    FHY_HD Kick half(double a, double b,double alpha=-1) const {
+        const double d = damping.integral(curves,a,b,cfg.damping)+(b-a)*(alpha<0?cfg.alpha:alpha);
         // Exact exponential for the homogeneous damping term. The source
         // acceleration is held at its interval average on each half step.
         return {exp(-d), (b-a)*(d > 0 ? -expm1(-d)/d : 1.), {
@@ -205,7 +212,11 @@ struct View {
         c.start = s.time;
         const double prev = s.dt;
         s.dt = cfg.dt > 0 ? cfg.dt : cfg.tssfac*fmin(discrete_dt,s.stable_dt);
-        double end = cfg.dt > 0 && s.time == s.step*cfg.dt ? (s.step+1)*cfg.dt : s.time+s.dt;
+        if (viscosity) {
+            const double limit=es || eb || nh ? fmin(discrete_dt,s.stable_dt) : discrete_dt;
+            s.dt=fmin(s.dt,fmin(cfg.tssfac,1.)*limit);
+        }
+        double end = cfg.dt > 0 && s.dt==cfg.dt && s.time == s.step*cfg.dt ? (s.step+1)*cfg.dt : s.time+s.dt;
         if ((!cfg.steps || cfg.phase_boundary) && cfg.tend-end <= 8*DBL_EPSILON*cfg.tend) {
             if (end != cfg.tend) s.dt = cfg.tend-s.time;
             end = cfg.tend;
@@ -274,6 +285,10 @@ struct View {
 
     FHY_HD void kick(int i, bool is_bar, Kick k, bool first, bool initial) const {
         const auto& n = is_bar ? beam : solid;
+        if (nodal_alpha && !initial) {
+            const double mid=clock->start+.5*clock->step.dt;
+            k=half(first?clock->start:mid,first?mid:clock->step.time,nodal_alpha[is_bar?ns+i:i]);
+        }
         const auto old=n.v[i];
         Vec<T> f = (n.load ? n.load[i] : Vec<T>{}) - n.force[i];
         if (applied.loads) f=f+rigid_detail::cast<T>(applied.loads[is_bar ? ns+i : i].force);
@@ -307,6 +322,10 @@ struct View {
             work(db,db.reaction,n.bc[i].mask,k,first,initial,n.mass[i],old,n.v[i],f,resistance);
         }
         if (is_bar) {
+            if (nodal_alpha && !initial) {
+                const double mid=clock->start+.5*clock->step.dt;
+                k=half(first?clock->start:mid,first?mid:clock->step.time,nodal_alpha[ns+nb+i]);
+            }
             const auto old_spin=omega[i];
             auto m = (torque ? torque[i] : Vec<T>{})-moment[i];
             if (applied.loads) m=m+rigid_detail::cast<T>(applied.loads[ns+i].torque);
@@ -341,6 +360,7 @@ struct View {
     FHY_HD void evaluate_solid(int e,CoupledSolid* fields=nullptr,double* work=nullptr) const {
         const int id=material_id ? material_id[e] : 0;
         const auto& mat=materials[id];
+        const double beta=viscosity?viscosity[e]:0;
         SolidHistory<T> ext{};
         if constexpr (Extended) if (extensions) {
             const int width=extensions[id].slots(mat.model);
@@ -383,7 +403,7 @@ struct View {
                         auto local=mat;
                         prepare_coupled(c,local,ext,h,points,solid_extra_ips(kind),clock->step.dt);
                         speed=advance_solid(kind,x,v,g,local,clock->step.dt,h,f,points,projected.x,
-                                            projected.y,original,clock->step.time,ext);
+                                            projected.y,original,clock->step.time,ext,beta);
                         // Return mapping, erosion and history all see effective
                         // stress. Only the weak form takes the isotropic load.
                         if (c.pore!=0.) add_pore_force(kind,ref,c.pore,f);
@@ -393,7 +413,7 @@ struct View {
                             speed=sqrt(speed*speed+c.undrained/local.rho);
                     } else {
                         speed=advance_solid<T,Extended>(kind,x,v,g,mat,clock->step.dt,h,f,points,
-                            projected.x,projected.y,original,clock->step.time,ext);
+                            projected.x,projected.y,original,clock->step.time,ext,beta);
                     }
                     if (check && (h.failed || (!solid_extra_ips(kind) &&
                         erosion_detail::fails(mat,h,clock->step.time,x,solid_geometry(kind,ref),count)))) {
@@ -407,7 +427,7 @@ struct View {
             if (interfaces.nl && !alive[e]) contact3d::exchange(interfaces.dirty,1);
         }
         if constexpr (Coupled) if (work) work[e]=fields[e].work;
-        stable[e] = scaled(dt,solid_scale[e]);
+        stable[e] = rayleigh_dt(scaled(dt,solid_scale[e]),beta);
         for (int a=0; a<count; ++a) {
             const int slot = a*es+e;
             if (corner_force) corner_force[slot] = f[a];
@@ -422,9 +442,10 @@ struct View {
         BeamForces<T> f{};
         jc_detail::Section<T> jc{};
         if constexpr (Extended) jc=section(e);
+        const double beta=viscosity?viscosity[es+e]:0;
         const double dt = advance_beam(b,chord,omega[b.a],omega[b.b],clock->step.dt,
-                                       bar[e],bar_alive[e],f,curves,clock->step.time,jc);
-        stable[es+e] = scaled(dt,beam_scale[e]);
+                                       bar[e],bar_alive[e],f,curves,clock->step.time,jc,beta,beam.v[b.b]-beam.v[b.a]);
+        stable[es+e] = rayleigh_dt(scaled(dt,beam_scale[e]),beta);
         if (dynamics.lines) {
             const auto& old=end_force[e];
             const auto dv=beam.v[b.b]-beam.v[b.a];
@@ -446,7 +467,8 @@ struct View {
         const auto& d=discrete[e];
         BeamForces<T> out{};
         advance_discrete(d,beam.x[d.b]-beam.x[d.a],beam.u[d.b]-beam.u[d.a],
-                         beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves,clock->step.time);
+                         beam.v[d.b]-beam.v[d.a],clock->step.dt,discrete_state[e],out,curves,clock->step.time,
+                         nullptr,viscosity?viscosity[es+eb+nh+e]:0);
         if (dynamics.lines) dynamics.lines[eb+e]+=.5*clock->step.dt*
             dot(out.force[1]+end_force[eb+e].force[1],beam.v[d.b]-beam.v[d.a]);
         if (end_force) end_force[eb+e]=out;
@@ -480,15 +502,16 @@ struct View {
             }
         }
         const bool live=shell_alive[e]!=0;
+        const double beta=viscosity?viscosity[es+eb+e]:0;
         const double dt=advance_shell(h,x,v,w,clock->step.dt,shell_state[e],shell_alive[e],f,curves,
-                                      dynamics.hg ? dynamics.hg+e : nullptr,jc,law);
+                                      dynamics.hg ? dynamics.hg+e : nullptr,jc,law,beta);
         if (dynamics.shells) for (int a=0; a<h.count; ++a) {
             const auto& old=shell_force[e];
             dynamics.shells[e]+=.5*clock->step.dt*(dot(f.force[a]+old.force[a],v[a]-v[0])+
                                                      dot(f.moment[a]+old.moment[a],w[a]));
         }
         if (interfaces.nl && live && !shell_alive[e]) contact3d::exchange(interfaces.dirty,1);
-        stable[es+eb+e]=scaled(dt,shell_scale[e]);
+        stable[es+eb+e]=rayleigh_dt(scaled(dt,shell_scale[e]),beta);
         if (shell_force) shell_force[e]=f;
         if (atomic) for (int a=0; a<4; ++a) if (a<h.count) {
             structural_add(beam.force+h.node[a],f.force[a]);

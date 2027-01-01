@@ -297,7 +297,7 @@ fn option(s: Option<&str>) -> Option<&str> {
 impl RunRequest {
     fn args(&self, deck: &Path, remote: bool) -> io::Result<Vec<String>> {
         let solver = self.implicit_solver.as_deref().unwrap_or("auto");
-        if (!remote && !matches!(self.backend.as_str(), "cpu" | "gpu" | "metal"))
+        if (!remote && !matches!(self.backend.as_str(), "cpu" | "gpu" | "cuda" | "metal"))
             || (remote && self.backend != "ssh")
             || !matches!(self.precision.as_str(), "fp32" | "fp64")
             || !matches!(self.assembly.as_str(), "gather" | "atomic")
@@ -321,14 +321,23 @@ impl RunRequest {
                 .ok_or_else(|| io::Error::other("Gmsh solve requires a JSON configuration"))?;
             pair("--gmsh-config", &input(config)?.to_string_lossy());
         }
-        pair("--backend", if remote { "gpu" } else { &self.backend });
+        let backend = match self.backend.as_str() {
+            "ssh" => "gpu",
+            "gpu" if self.subcycle.unwrap_or(0) > 0 => "cuda",
+            backend => backend,
+        };
+        pair("--backend", backend);
         pair("--threads", &self.threads.to_string());
         pair("--prec", &self.precision);
         pair("--assembly", &self.assembly);
         if let Some(n) = self.subcycle.filter(|&n| n != 0) {
-            if !matches!(n, 2 | 4 | 8) || self.backend != "cpu" || self.assembly != "gather" {
+            if !matches!(n, 2 | 4 | 8 | 16)
+                || !matches!(backend, "cpu" | "cuda")
+                || self.assembly != "gather"
+                || self.post_modal.is_some()
+            {
                 return Err(io::Error::other(
-                    "Subcycling requires CPU Gather and 2, 4 or 8",
+                    "Subcycling requires CPU or CUDA Gather, no post-modal analysis and 2, 4, 8 or 16",
                 ));
             }
             pair("--subcycle", &n.to_string());
@@ -678,17 +687,28 @@ mod tests {
             "precision":"fp64","assembly":"gather","threads":0,"outputs":[]
         }))?;
         assert!(!request.args(deck, false)?.iter().any(|s| s == "--subcycle"));
-        for n in [2, 4, 8] {
-            request.subcycle = Some(n);
-            assert!(request
-                .args(deck, false)?
-                .windows(2)
-                .any(|p| p[0] == "--subcycle" && p[1] == n.to_string()));
+        for backend in ["cpu", "gpu", "cuda"] {
+            request.backend = backend.into();
+            for n in [2, 4, 8, 16] {
+                request.subcycle = Some(n);
+                let args = request.args(deck, false)?;
+                let expected = if backend == "cpu" { "cpu" } else { "cuda" };
+                assert!(args
+                    .windows(2)
+                    .any(|p| p[0] == "--backend" && p[1] == expected));
+                assert!(args
+                    .windows(2)
+                    .any(|p| p[0] == "--subcycle" && p[1] == n.to_string()));
+            }
         }
         request.subcycle = Some(3);
         assert!(request.args(deck, false).is_err());
         request.subcycle = Some(8);
-        request.backend = "gpu".into();
+        request.assembly = "atomic".into();
+        assert!(request.args(deck, false).is_err());
+        request.assembly = "gather".into();
+        request.precision = "fp32".into();
+        request.backend = "metal".into();
         assert!(request.args(deck, false).is_err());
         Ok(())
     }

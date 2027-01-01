@@ -269,6 +269,12 @@ class Reader {
     std::vector<int> section_ids;
     std::set<int> deleted_parts, deleted_solids, deleted_beams;
     Card damping{}, gravity{}, gravity_x{}, gravity_z{};
+    struct FrequencyCard {
+        std::string key;
+        DeckLocation header;
+        std::vector<Card> rows;
+    };
+    std::vector<FrequencyCard> frequency_cards;
     int gravity_psid = 0;
     DeckLocation gravity_source{};
     std::vector<Card> rigid_loads, rigid_merges, extra_nodes, extra_sets, section_planes;
@@ -1758,6 +1764,94 @@ class Reader {
             for (int j=0;j<face.count;++j) face.node[j]=nodes[face.node[j]].solid;
     }
 
+    static bool frequency_card(const std::string& key) {
+        return key=="*DAMPING_FREQUENCY_RANGE" || key=="*DAMPING_PART_STIFFNESS" ||
+               key=="*FREQUENCY_DOMAIN_RESPONSE_SPECTRUM";
+    }
+
+    // Parse after part sets and LCIDs have been resolved. Record unsupported
+    // options as blockers in the same compatibility report as unknown cards.
+    void resolve_frequency() {
+        bool global=false;
+        auto& c=model.implicit;
+        auto& spec=c.spectral;
+        for (const auto& item:frequency_cards) {
+            where=item.header;
+            try {
+                const auto& a=item.rows.front();
+                if (item.key=="*DAMPING_FREQUENCY_RANGE") {
+                    if (item.rows.size()!=1 || a.count<3 || a[0]<0 || a[1]<=0 || a[2]<=a[1] ||
+                        a[4] || a[5] || a[6] || a[7])
+                        throw std::runtime_error("Expected CDAMP>=0, 0<FLOW<FHIGH, optional PSID only");
+                    const double w1=6.28318530717958647693*a[1], w2=6.28318530717958647693*a[2];
+                    const double beta=2*a[0]/(w1+w2), alpha=beta*w1*w2;
+                    if (!std::isfinite(alpha+beta)) throw std::runtime_error("Invalid Rayleigh coefficients");
+                    const int psid=integer(a[3]);
+                    if (!psid) {
+                        if (global) throw std::runtime_error("Duplicate global damping range");
+                        global=true;
+                        model.cfg.rayleigh_alpha=alpha;
+                        model.cfg.rayleigh_beta=beta;
+                    } else {
+                        const auto& ids=lookup(part_sets,psid,"damping part set");
+                        if (ids.empty()) throw std::runtime_error("Empty damping part set");
+                        for (int pid:ids) {
+                            lookup(parts,pid,"damping part");
+                            if (!model.part_rayleigh_alpha.emplace(pid,alpha).second ||
+                                !model.part_rayleigh_beta.emplace(pid,beta).second)
+                                throw std::runtime_error("Overlapping part damping specifications");
+                        }
+                    }
+                } else if (item.key=="*DAMPING_PART_STIFFNESS") {
+                    for (const auto& row:item.rows) {
+                        if (row.count<2 || row[1]>0 || row[2] || row[3] || row[4] ||
+                            row[5] || row[6] || row[7])
+                            throw std::runtime_error("Expected PID, COEF=-beta (s); positive COEF uses unsupported nonclassical damping");
+                        const int pid=integer(row[0]);
+                        lookup(parts,pid,"damping part");
+                        if (!model.part_rayleigh_beta.emplace(pid,-row[1]).second)
+                            throw std::runtime_error("Duplicate part stiffness damping");
+                    }
+                } else {
+                    // Standard single-point relative acceleration spectrum.
+                    // Cards 1, 4 and 5a. Unsupported optional cards must not
+                    // shift a load table or direction into another field.
+                    if (!spec.spectrum.empty() || item.rows.size()!=3 || a[4] ||
+                        (a[5]!=0 && a[5]!=2) || a[6] || a[7])
+                        throw std::runtime_error("Expected one relative SRSS (0) or CQC (2) spectrum, no restart");
+                    const auto& b=item.rows[1];
+                    const auto& f=item.rows[2];
+                    if (b[1] || b[2] || b[3] || b[4] || b[5] || b[6] || b[7] ||
+                        (f[0]!=1 && f[0]!=6) || f[1]<1 || f[1]>3 || f[3]<0 || f[4] || f[5] || f[6])
+                        throw std::runtime_error("Expected DAMPF and base acceleration (LCTYP=1 or 6, DOF=1..3)");
+                    if (c.arc_length() || c.buckling_modes || c.imass || (c.enabled && c.imflag!=1) ||
+                        model.multiphysics.thermal() || model.multiphysics.pore)
+                        throw std::runtime_error("Spectrum requires structural vibration modes");
+                    spec.first_mode=a[0]?integer(a[0]):1;
+                    spec.last_mode=integer(a[1]);
+                    spec.min_hz=a[2];
+                    spec.max_hz=a[3];
+                    spec.cqc=a[5]==2;
+                    spec.cqc_damping=b[0];
+                    spec.period=f[0]==6;
+                    spec.direction={{0,0,0}};
+                    spec.direction[integer(f[1])-1]=1;
+                    spec.interpolation=integer(f[7]);
+                    spec.spectrum=curve(f[2],scale(f[3]));
+                    spec.validate();
+                    c.enabled=true;
+                    c.imflag=1;
+                    if (!c.neig) c.neig=spec.last_mode ? spec.last_mode : 12;
+                    if (c.neig<spec.first_mode || (spec.last_mode && spec.last_mode>c.neig))
+                        throw std::runtime_error("Requested spectrum modes exceed NEIG");
+                }
+                classify(item.key,KeywordSupport::Supported);
+            } catch (const std::exception& e) {
+                classify(item.key,KeywordSupport::UnsupportedBlocker,e.what());
+            }
+        }
+    }
+
     void block(const std::string& key, DeckLocation header) {
         auto& cfg = model.cfg;
         if (key=="*TITLE") { require_data(); info.title = source.variables.expand(trim(line),true); }
@@ -1901,6 +1995,19 @@ class Reader {
                    key=="*BOUNDARY_PRESCRIBED_MOTION_RIGID") {
             while (data()) boundaries.push_back({key=="*BOUNDARY_PRESCRIBED_MOTION_SET",true,
                 key=="*BOUNDARY_PRESCRIBED_MOTION_RIGID",card(8,4)});
+        } else if (frequency_card(key)) {
+            FrequencyCard f{key,header,{}};
+            while (data()) {
+                double values[9]{};
+                Card row{};
+                row.source=where;
+                row.count=fields(line,values,9,10);
+                if (!row.count || row.count>8) throw std::runtime_error("Malformed frequency card");
+                std::copy_n(values,8,row.values.begin());
+                f.rows.push_back(row);
+                next();
+            }
+            frequency_cards.push_back(std::move(f));
         } else if (key=="*DAMPING_GLOBAL") damping = card(2);
         else if (key=="*LOAD_BODY_X") gravity_x = card(2);
         else if (key=="*LOAD_BODY_Y") gravity = card(2);
@@ -2018,7 +2125,7 @@ class Reader {
             const auto& name = key.name;
             // Sections are classified after reading their ELFORM field.
             if (name!="*SECTION_SOLID" && name!="*SECTION_BEAM" && name!="*SECTION_SHELL" &&
-                name!="*LOAD_BLAST_ENHANCED")
+                name!="*LOAD_BLAST_ENHANCED" && !frequency_card(name))
                 classify(name,support);
             if (name=="*END") {
                 if (!source.close()) break;
@@ -2062,6 +2169,7 @@ class Reader {
             }
             while (data()) next(); // Compat, blocker payloads and optional tails.
         }
+        resolve_frequency();
         auto& implicit=model.implicit;
         if (implicit.arc_length() && !implicit.imflag) {
             implicit.enabled=true;

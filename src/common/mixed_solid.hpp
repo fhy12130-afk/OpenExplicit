@@ -139,7 +139,7 @@ FHY_HD inline T trace(int n, const Vec<T>* v, const Geometry<T>& g) {
 template<class T,bool Extended=true>
 FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
                                 const Geometry<T>& bulk, T trace_value, T volume, T length,
-                                const Material<T>& m, double dt, State<T>& s, Vec<T>* f, SolidHistory<T> ext) {
+                                const Material<T>& m, double dt, State<T>& s, Vec<T>* f, SolidHistory<T> ext,double viscosity=0) {
     Vec<T> lx{}, ly{}, lz{};
     for (int i=1; i<n; ++i) {
         const auto dv = v[i]-v[0], b = point.grad[i];
@@ -158,6 +158,12 @@ FHY_HD inline double integrate(int n, const Vec<T>* v, const Geometry<T>& point,
           ? advance_point<true,false,true,T,Extended>(lx,ly,lz,volume,length,point.volume,m,dt,s,q,ext)
           : advance_point<false,false,true,T,Extended>(lx,ly,lz,volume,length,point.volume,m,dt,s,q,ext);
     const T* a = s.stress;
+    T total[6]{};
+    if (viscosity) {
+        for (int i=0;i<6;++i) total[i]=a[i];
+        viscous_stress(total,m,viscosity,lx,ly,lz);
+        a=total;
+    }
     const T mean = (a[0]+a[1]+a[2])/T(3);
     const Vec<T> xx{a[0]-mean,a[3],a[5]}, yy{a[3],a[1]-mean,a[4]}, zz{a[5],a[4],a[2]-mean};
     for (int i=0; i<n; ++i) {
@@ -220,29 +226,41 @@ FHY_HD inline void deformation_gradient(double* f,int n,const Vec<T>* x,
     }
 }
 
+namespace solid_detail {
+template<bool Active> struct DefGradBuf {
+    double data[9]{};
+    FHY_HD double* ptr() { return data; }
+};
+template<> struct DefGradBuf<false> {
+    FHY_HD double* ptr() { return nullptr; }
+};
+} // namespace solid_detail
+
 template<class T,bool Extended=true>
 FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>* v,
                                    const Geometry<T>& g, const Material<T>& m, double dt,
                                    State<T>& s, Vec<T>* force, State<T>* ips,
                                    double nodal_rate=0., double nodal_ev=0.,
-                                   const Vec<T>* ref=nullptr, double time=0., SolidHistory<T> ext={}) {
+                                   const Vec<T>* ref=nullptr, double time=0., SolidHistory<T> ext={},double viscosity=0) {
+    bool total=false;
+    solid_detail::DefGradBuf<Extended> f;
     if constexpr (Extended) {
         if (ext.law && !(ext.volume_ratio>0))
             ext.volume_ratio=form==SolidForm::Tet4_NodalPressure ? exp(nodal_ev) : double(g.volume)/s.kc.V0;
-    }
-    const bool total=Extended && ext.law && finite_solid(m.model) && ref &&
-                     !ext.law->updated_reference && dt>0.;
-    double f[9]{};
-    if (total && !solid_extra_ips(form)) {
-        deformation_gradient(f,solid_corners(form),x,ref,solid_geometry(form,ref));
-        ext.deformation=f;
+        total=ext.law && finite_solid(m.model) && ref && !ext.law->updated_reference && dt>0.;
+        if (total && !solid_extra_ips(form)) {
+            deformation_gradient(f.ptr(),solid_corners(form),x,ref,solid_geometry(form,ref));
+            ext.deformation=f.ptr();
+        }
+    } else {
+        ext.deformation=f.ptr();
     }
     if (form==SolidForm::Hex8_1Pt) {
         return (m.kc || m.cscm)
-            ? advance_element<false,true,T,Extended>(x,v,g,m,dt,s,force,ext)
+            ? advance_element<false,true,T,Extended>(x,v,g,m,dt,s,force,ext,viscosity)
             : m.model==MaterialModel::J2Plastic
-              ? advance_element<true,false,T,Extended>(x,v,g,m,dt,s,force,ext)
-              : advance_element<false,false,T,Extended>(x,v,g,m,dt,s,force,ext);
+              ? advance_element<true,false,T,Extended>(x,v,g,m,dt,s,force,ext,viscosity)
+              : advance_element<false,false,T,Extended>(x,v,g,m,dt,s,force,ext,viscosity);
     }
     const int n = solid_corners(form);
     for (int i=0; i<n; ++i) force[i] = {};
@@ -253,7 +271,7 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
         // for the damage length, and the work weight equal to the true V.
         if (smooth && m.kc && s.kc.V0==0) s.kc.V0 = g.volume;
         const T volume = smooth && m.kc ? T(double(s.kc.V0)*exp(nodal_ev)) : g.volume;
-        return solid_detail::integrate<T,Extended>(n,v,g,g,tr,volume,g.length,m,dt,s,force,ext);
+        return solid_detail::integrate<T,Extended>(n,v,g,g,tr,volume,g.length,m,dt,s,force,ext,viscosity);
     }
     const auto bulk = n==8 ? solid_detail::hex_point(x,-1) : g;
     if (!(bulk.volume>0)) return 0;
@@ -281,7 +299,7 @@ FHY_HD inline double advance_solid(SolidForm form, const Vec<T>* x, const Vec<T>
             history.deformation=fp;
         }
         const double cp=solid_detail::integrate<T,Extended>(n,v,point,bulk,tr,g.volume,g.length,m,dt,ips[p],
-                                                 check ? local : force,history);
+                                                 check ? local : force,history,viscosity);
         if (!(cp>0)) return 0;
         if (check) {
             const auto g0=n==8 ? solid_detail::hex_point(ref,p) : solid_detail::wedge_point(ref,p);

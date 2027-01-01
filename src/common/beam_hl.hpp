@@ -457,13 +457,24 @@ template<class T>
 FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
                                   Vec<T> wa, Vec<T> wb, double dt,
                                   BeamState<T>& s, unsigned char& alive, BeamForces<T>& out,
-                                  const TimePoint* points=nullptr,double time=0,jc_detail::Section<T> jc={}) {
+                                  const TimePoint* points=nullptr,double time=0,jc_detail::Section<T> jc={},
+                                  double viscosity=0,Vec<T> dv={}) {
     out = {};
     if (!alive) return DBL_MAX;
     const T L = root(dot(chord,chord));
     const auto& m=beam.mat;
     if (!(L<=std::numeric_limits<T>::max()) || (m.elform!=6 && !(L>0 && s.length>0))) return 0;
-    if (m.axial()) return advance_axial(beam,chord,L,dt,s,alive,out,points,time,jc);
+    if (m.axial()) {
+        const double limit=advance_axial(beam,chord,L,dt,s,alive,out,points,time,jc);
+        if (viscosity && alive && L>0 && limit>0 && (m.elform!=6 || s.fiber[0].stress.x>0)) {
+            const auto axis=chord*(T(1)/L);
+            const double E=m.cable.begin==m.cable.end?double(m.E):peak_slope(m.cable,points);
+            const auto visc=axis*T(viscosity*E*m.A*dot(dv,axis)/s.reference);
+            out.force[1]=out.force[1]+visc;
+            out.force[0]=out.force[0]-visc;
+        }
+        return limit;
+    }
     Vec<T> strain{}, curvature{};
     if (dt > 0) {
         const beam_detail::Spin<T> a(wa*T(dt)), b(wb*T(dt));
@@ -493,6 +504,15 @@ FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
     }
     strain.y*=shear; strain.z*=shear;
     curvature.x*=twist;
+    Vec<T> rate{},bend_rate{};
+    if (viscosity) {
+        const auto mean=s.frame.local(wa+wb)*T(.5);
+        rate=s.frame.local(dv)*(T(1)/L);
+        rate.y=(rate.y-mean.z)*shear;
+        rate.z=(rate.z+mean.y)*shear;
+        bend_rate=s.frame.local(wb-wa)*(T(1)/L);
+        bend_rate.x*=twist;
+    }
     Vec<T> force{}, moment{};
     int count = 0;
     for (int k = 0; k < m.fiber_count(); ++k) {
@@ -502,7 +522,12 @@ FHY_HD inline double advance_beam(const BeamElement<T>& beam, Vec<T> chord,
         else if (dt > 0) beam_return(f,strain+cross(curvature,r),m,dt,points);
         if (m.failed(f.epsp) || jc.failed(k)) { f.stress = {}; continue; }
         ++count;
-        const Vec<T> df=m.nfiber ? f.stress*m.fibers[k].x : f.stress;
+        auto stress=f.stress;
+        if (viscosity) {
+            const auto d=rate+cross(bend_rate,r);
+            stress=stress+Vec<T>{m.E*d.x,m.shear()*d.y,m.shear()*d.z}*T(viscosity);
+        }
+        const Vec<T> df=m.nfiber ? stress*m.fibers[k].x : stress;
         force = force + df;
         moment = moment + cross(r,df);
     }

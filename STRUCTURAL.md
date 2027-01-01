@@ -2,6 +2,8 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit solid subset](#m21-r12-regression-and-metal-v2). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
+See [M22 preload, damping and frequency response](#m22-preload-damping-and-frequency-response) for two-step Abaqus analyses, seismic envelopes, harmonic sweeps and CUDA Gather subcycling.
+
 See [M21 R12 regression and Metal v2](#m21-r12-regression-and-metal-v2) for the five reference decks and the Apple GPU capability matrix.
 
 See [M20 post-processing and automation](#m20-post-processing-and-automation) for binary layouts, visual scales, metrics and sweeps.
@@ -10,7 +12,7 @@ See [M19 continuation and multi-rate integration](#m19-arc-length-and-subcycling
 
 See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
 
-## v2.6.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.8.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -28,7 +30,7 @@ Use `--json` for a single JSON document on stdout or `--json PATH` to save the s
 | 1 | Input, I/O or option error, including a missing include, invalid parameter or malformed required card. | Correct the diagnostic first. A complete JSON report may be unavailable. |
 | 2 | Preflight found at least one `UnsupportedBlocker`. | Inspect every reported location, including nested files. An unknown base keyword outside the compatibility list, an unsupported solid/shell/beam ELFORM or unsupported BLAST mode blocks the deck. |
 
-A regular `--deck` load throws at the first blocker and the CLI exits 1. There is no switch to run through an unknown physics keyword. **The check covers names, selected formulations and parsed fields.** Recognized cards can have unused columns and optional trailing records. A successful check gives no assurance that those options affect the solution, that cross-references resolve or that a model is numerically suitable.
+A regular `--deck` load stops at the first blocker. Unsupported Abaqus step chains also return 2 during a solve. Other load errors normally return 1. There is no switch to run through an unknown physics keyword. **The check covers names, selected formulations and parsed fields.** Recognized cards can have unused columns and optional trailing records. A successful check gives no assurance that those options affect the solution, that cross-references resolve or that a model is numerically suitable.
 
 The **`CompatIgnored` list** below is exhaustive. Preflight counts these cards and skips their payloads.
 
@@ -144,6 +146,9 @@ The [implicit card table](#implicit-cards) lists static, dynamic, vibration, buc
 | `*CONTROL_BULK_VISCOSITY` | Quadratic and linear coefficients Q1, Q2. |
 | `*HOURGLASS` | `HGID,IHQ,QM,,Q1,Q2`. Solids use QM and viscosity coefficients. Quads use IHQ 1–3 for viscous or 4 for stiffness stabilization. A single definition can serve as the default. |
 | `*CONTROL_SHELL` | `WRPANG,ESORT` / `,INTGRD`. WRPANG is metadata. ESORT=0 and 1 both permit degenerate quads. INTGRD=0 selects Gauss, 1 selects Lobatto for NIP≥3. |
+| `*DAMPING_FREQUENCY_RANGE` | `CDAMP,FLOW,FHIGH,PSID`. Match the damping ratio at two positive frequencies in Hz, globally or on a part set. |
+| `*DAMPING_PART_STIFFNESS` | `PID,COEF`. Use the classical form with COEF = −β in seconds. Positive COEF requests a different formulation and is rejected. |
+| `*FREQUENCY_DOMAIN_RESPONSE_SPECTRUM` | Single-point relative response, SRSS or CQC. See [M22](#m22-preload-damping-and-frequency-response) for the three cards. |
 | `*DAMPING_GLOBAL` | `LCID,VALDMP`. A positive curve ID takes precedence over constant mass-proportional damping. |
 | `*BOUNDARY_SPC_NODE`, `*BOUNDARY_SPC_SET` | `NID or NSID,0,TX,TY,TZ,RX,RY,RZ`. Nonzero flags lock global axes. Solids have translations only. |
 | `*BOUNDARY_PRESCRIBED_MOTION_NODE`, `*BOUNDARY_PRESCRIBED_MOTION_SET` | `NID or NSID,DOF,VAD,LCID,SF`. Global DOFs 1–3 translate, 5–7 rotate where available. VAD=0 velocity or 2 displacement. |
@@ -1317,8 +1322,8 @@ RECT takes width and height, CIRC takes radius, BOX takes width, height and left
 
 - `*BOUNDARY` accepts a node or set, DOFs 1–6, ENCASTRE, PINNED, XSYMM, YSYMM and ZSYMM. Nonzero displacement or velocity and `*CLOAD` use an optional `*AMPLITUDE`. TABULAR is linear between samples. SMOOTH STEP uses 128 linear segments per quintic span. `*INITIAL CONDITIONS, TYPE=VELOCITY` sets nodal rates.
 - `*DLOAD` accepts one GRAV vector (all elements or a selected region) and pressure with optional amplitude. Solid P defaults to P1. Use P1–P6 on hexes, P1–P4 on tets and P1–P5 on wedges. Positive solid pressure acts inward. Shell P and P1 follow the element normal, P2 reverses it.
-- One `*STEP` / `*END STEP` procedure is supported. `*STATIC` and implicit `*DYNAMIC` take initial increment, period, minimum and maximum increment. [`*STATIC, RIKS`](#proportional-static-continuation) selects M19 arc length. Implicit dynamics uses Newmark or HHT with ALPHA. `*DYNAMIC, EXPLICIT` takes `[fixed dt], period`. `*FREQUENCY` and `*BUCKLE` take a mode count. Solver-specific eigensolver selection and normalization use OpenExplicit defaults.
-- `CompatIgnored` covers `*OUTPUT`, `*NODE OUTPUT`, `*ELEMENT OUTPUT`, `*HISTORY OUTPUT`, `*PREPRINT`, `*NODE PRINT`, `*EL PRINT`, `*FILE OUTPUT`, `*ENERGY OUTPUT`, restart output and empty `*SYSTEM`. Transformed systems, `*RESTART, READ`, unknown physics such as `*CONTACT PAIR`, `*HYPERELASTIC`, `*USER MATERIAL` and `*COHESIVE SECTION`, or unsupported types such as C3D20R and CPE4 block import.
+- Supply one `*STEP` / `*END STEP` procedure or a [supported two-step chain](#m22-preload-damping-and-frequency-response). `*STATIC` and implicit `*DYNAMIC` take initial increment, period, minimum and maximum increment. [`*STATIC, RIKS`](#proportional-static-continuation) selects M19 arc length. Implicit dynamics uses Newmark or HHT with ALPHA. `*DYNAMIC, EXPLICIT` takes `[fixed dt], period`. `*FREQUENCY` and `*BUCKLE` take a mode count. Solver-specific eigensolver selection and normalization use OpenExplicit defaults.
+- `CompatIgnored` covers `*OUTPUT`, `*NODE OUTPUT`, `*ELEMENT OUTPUT`, `*HISTORY OUTPUT`, `*PREPRINT`, `*NODE PRINT`, `*EL PRINT`, `*FILE OUTPUT`, `*ENERGY OUTPUT`, restart output and empty `*SYSTEM`. Transformed systems, `*RESTART, READ`, unsupported physics such as `*USER MATERIAL` and `*COHESIVE SECTION`, or unsupported types such as C3D20R and CPE4 block import.
 
 ### Gmsh and physical groups
 
@@ -1360,7 +1365,7 @@ Run from the repository root. The two shallow-truss decks have matching controls
 - In `*CONTROL_IMPLICIT_SOLUTION`, NSOLVR 9 reforms the tangent at each corrector. NSOLVR 6 holds the predictor tangent through the increment. The optional continuation row is `ARCLEN,ARCMTH,ARCDMP,ARCPSI,ARCALF,ARCTIM,LSMTP`. Supply it after the reserved output row or directly after the solver row in up to seven fields. A lone eight-field row is treated as output controls. Other fields in the output row have no effect here.
 - ARCLEN sets the initial radius. Zero uses the norm of the first linear displacement predictor, scaled by DT0 divided by end time when DT0 is specified. ARCMTH 1 defaults to a sphere with ψ = 1. A zero weight or ARCMTH 3 gives a cylinder. For SI loads large compared to displacements choose a consistent displacement per force scale for ψ. ARCDMP is a positive upper bound on radius. DTMIN and DTMAX on `*CONTROL_IMPLICIT_AUTO` also bound the adaptive radius. The final increment can be shorter.
 - ARCALF stops at the first increasing crossing of a positive load factor. Leave this field zero to traverse the peak. ARCTIM starts continuation after a load-controlled proportional ramp. LSMTP limits cumulative increments including preload. Zero disables each optional limit. `--arc-length [DL0]` enables continuation, with automatic radius for the bare flag. `--max-load-factor LPF` overrides ARCALF.
-- `*STEP, NLGEOM=YES, INC=N` followed by `*STATIC, RIKS` maps to NSOLVR 9. The supported row is `initial arc, total arc, min arc, max arc, optional max LPF`. INC supplies the step limit. This subset has no displacement-based stop or second Abaqus step.
+- `*STEP, NLGEOM=YES, INC=N` followed by `*STATIC, RIKS` maps to NSOLVR 9. The supported row is `initial arc, total arc, min arc, max arc, optional max LPF`. INC supplies the step limit. A preceding static step is allowed. Displacement-based termination is unsupported.
 - The [continuation solver](src/implicit/arc_length.hpp) freezes the nodal, surface and body load vector at the deck end-time ordinate in the initial geometry. The path is static, with fixed homogeneous constraints. Time-dependent prescribed motion, blast, thermal and pore-fluid evolution are outside this method. A face load retains its initial direction. A nonproportional force history cannot be reconstructed from one load parameter. Use the ordinary time-domain modes for physical rates.
 
 The predictor sign follows the previous converged increment in the metric $||Δu||² + ψ² ||f_\mathrm{ref}||² Δλ²$. The symmetric LDLᵀ solver retains negative pivots across a fold. Each correction uses the same factors for the residual and reference-load solves. Of the two quadratic roots the one most closely aligned with the trial increment is retained. A non-real intersection, invalid geometry or iteration exhaustion discards trial histories and halves the radius. KFAIL, or MAXREF when KFAIL is unset, limits retries. The next accepted radius scales by $\sqrt{\mathrm{ITEOPT}/I}$. The residual reported in JSON is normalized by $||f_\mathrm{ref}||\max(1,|λ|)$ on the free rows. LDLᵀ is used on the continuation path even with a PCG preference.
@@ -1378,7 +1383,7 @@ With $h=0.03$ m, $E=500$ Pa and $S=1$ m², the two input formats produced identi
 ctest --test-dir build -R test_m19_riks_subcycling_audit -V
 ```
 
-`--subcycle` or `--subcycle auto` requests 8×. Explicit caps are 2, 4, 8 and 16. Zero or omission uses the original single-rate loop. The CLI option applies to structural models with CPU Gather. Automatic backend selection uses CPU for this request. Explicit CUDA and Metal requests are incompatible. Contact, CBIS, line or shell nodes, springs, point masses, implicit or modal analysis, multiphysics and Atomic assembly report a single-rate fallback. The [CPU implementation](src/common/subcycling.hpp) reuses solid material returns, erosion, SPCs, prescribed motion, loads and damping on Hex8, Tet4 and Wedge6 meshes. Incident cells at loaded faces and rigid attachments stay on the fine grid. All projected Tet4 elements share a synchronized rate.
+`--subcycle` or `--subcycle auto` requests 8×. Explicit caps are 2, 4, 8 and 16. Zero or omission uses the original single-rate loop. Use CPU Gather or [CUDA Gather](#m22-preload-damping-and-frequency-response) for explicit solid meshes. Contact, CBIS, line or shell nodes, springs, point masses, implicit or modal analysis, multiphysics and Atomic assembly trigger a single-rate diagnostic on CPU and a rejection on CUDA. Metal has no subcycling path. The [CPU implementation](src/common/subcycling.hpp) reuses solid material returns, erosion, SPCs, prescribed motion, loads and damping on Hex8, Tet4 and Wedge6 meshes. Incident cells at loaded faces and rigid attachments stay on the fine grid. All projected Tet4 elements share a synchronized rate.
 
 At each macro boundary the solver classifies live cells using current wave speeds. A coarser ratio $k$ requires $k\max(Δt_\min,Δt_\mathrm{tick})≤0.9Δt_e$. The shortest-step cell stays at 1×. A node takes the finest incident rate and neighboring levels differ by at most a factor of two. Coarse corner forces persist between updates. Interface velocity uses the mean of the two fine drifts. A final half-kick correction gives the same integrated coarse impulse to every corner. CSR Gather order is independent of worker count.
 
@@ -1398,7 +1403,7 @@ The loaded energy imbalance was −0.04518%. A separate free wave changed moment
 
 [Device tables and kernels](src/gpu/coupled_fields.hpp) allocate scalar arrays only for active physics. The [CUDA driver loop](src/gpu/structural_gpu.cu) batches up to 64 adiabatic, prescribed-temperature and undrained cycles between clock checks. It computes the previous temperature, material factors, expansion, Biot projection and plastic heat on device. Each node gathers heat in CSR order. There is no per-cycle download of velocities, the full deletion mask or element plastic work, and no per-cycle upload of interpolated element fields.
 
-Conduction, thermal surface exchange, adaptive heat sources and free-field Darcy diffusion retain the M15 scalar integration cadence. Where a scalar solve is needed, the CPU assembles it using nodal temperatures or the projected pressure RHS and any newly deleted cell IDs. PCG uses [CUDA sparse products](src/gpu/implicit_gpu.cu), retaining unchanged matrices for each field. Direct factorization stays on CPU. Scheduled snapshots, control requests and final output still read the fields they require. Mechanical-only runs retain the original device allocations. The CLI and plugin must be rebuilt together for ABI 2.
+Conduction, thermal surface exchange, adaptive heat sources and free-field Darcy diffusion retain the M15 scalar integration cadence. Where a scalar solve is needed, the CPU assembles it using nodal temperatures or the projected pressure RHS and any newly deleted cell IDs. PCG uses [CUDA sparse products](src/gpu/implicit_gpu.cu), retaining unchanged matrices for each field. Direct factorization stays on CPU. Scheduled snapshots, control requests and final output still read the fields they require. Mechanical-only runs retain the original device allocations. Rebuild the CLI and plugin together for the current ABI.
 
 [Coupling tests](tests/m19_gpu.hpp) compare the shared device formulas against CPU coupling on distorted elements and exercise deletion. CUDA builds add 73-step runtime comparisons with and without diffusion, including restart after 65 steps, when a device is available. A host formula pass alone provides no GPU timing or bitwise parity evidence.
 
@@ -1536,3 +1541,70 @@ OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
 ```
 
 The [M21 test](tests/test_m21_metal_v2_r12.cpp) runs the five CPU regressions on all platforms. Metal builds also execute the embedded shader bodies through ShaderHost. A visible Apple GPU adds native checks and a CLI run that reads back the panel's d3plot, binout and VTU outputs. The M17 test reports the 100,000-cell benchmark. Require a live device for performance measurements. ShaderHost timings cannot establish GPU throughput.
+
+## M22 Preload, damping and frequency response
+
+### Abaqus procedures and material cards
+
+Run the [rubber bearing](examples/m22_abaqus_multistep_contact.inp) with the following commands.
+
+~~~sh
+./build/openexplicit --check-deck examples/m22_abaqus_multistep_contact.inp --json
+./build/openexplicit --deck examples/m22_abaqus_multistep_contact.inp --json bearing.json
+~~~
+
+[Preflight](src/io/abaqus_preprocessor.hpp) accepts one procedure or exactly two steps starting with ordinary `*STATIC`. The [reader](src/io/abaqus_reader.hpp) resolves the two sets of controls independently. The first stage converges the preload before the next procedure starts. Unsupported chains, including a third step, are blockers.
+
+| Second step | State at the transition |
+| --- | --- |
+| `*DYNAMIC, EXPLICIT` | The explicit clock continues from the static period, keeping deformations, material state and contact history. A new prescribed velocity integrates from the preloaded position. Initial velocity data are unsupported with a preload. |
+| `*FREQUENCY` | Extract modes at the equilibrated configuration. Use `NLGEOM=YES` on the static step for geometric stiffness. Additional perturbation loads are unsupported. |
+| `*STATIC, RIKS` | At load factor λ the force is F₁ + λ(F₂ − F₁), where F₁ and F₂ are the resolved end loads. Use homogeneous constraints. The second step has its own increment count and arc budget. Its checkpoint stores the dead load and preload count. |
+
+For `*BOUNDARY`, `*CLOAD` and `*DLOAD`, `OP=MOD` inherits and edits individual components or faces. `OP=NEW` clears that family once at the beginning of the step. Keep OP consistent within a family. Only one GRAV vector is supported per step. Changing its region requires NEW. A `TIME=STEP TIME` curve starts at the current step origin. Inherited step-time data hold their final value. A `TIME=TOTAL TIME` curve continues across the transition.
+
+- `*HYPERELASTIC` accepts NEO HOOKE (`C10,D1`), MOONEY-RIVLIN (`C10,C01,D1`) and OGDEN with N from 1 to 3 (`mu1,alpha1,...,muN,alphaN,D1,...,DN`). The [rubber law](src/common/hyperelastic.hpp) uses G₀ = 2(C10 + C01) for Mooney-Rivlin and C01 = 0 for Neo Hooke. Each internal Ogden coefficient is 2μᵢ/αᵢ, so its energy prefactor is 2μᵢ/αᵢ². K = 2/D1. Zero D1 selects a finite bulk modulus at ν = 0.495. Higher volume terms contribute (J − 1)⁴/D2 and (J − 1)⁶/D3 when supplied and nonzero. Test-data fitting is unsupported.
+- `*SURFACE` accepts ELEMENT faces (S1–S6 as applicable, SPOS or SNEG for shells) and NODE regions. Supply slave then master to `*TIE` or `*CONTACT PAIR, INTERACTION=name`. The master must be a face surface. A named `*SURFACE INTERACTION` may contain one constant `*FRICTION` coefficient used for both static and sliding friction. Keep contact topology fixed across steps.
+- Use isotropic constants for `*EXPANSION`, `*CONDUCTIVITY` and `*SPECIFIC HEAT`. Set initial nodal values with `*INITIAL CONDITIONS, TYPE=TEMPERATURE` and prescribe `*TEMPERATURE` with an optional amplitude. Single-step `*HEAT TRANSFER` (DC3D4/6/8) and `*COUPLED TEMPERATURE-DISPLACEMENT` (C3D4T/6T/8T/8RT) select M15 SOLN 1 and 2 respectively. Thermal boundaries also accept DOF 11.
+
+### Rayleigh damping
+
+Use `--rayleigh-alpha` (s⁻¹) and `--rayleigh-beta` (s), or material `*DAMPING, ALPHA=..., BETA=...`. Each CLI flag replaces the corresponding global and part settings. With `*DAMPING_FREQUENCY_RANGE` the fit uses ωᵢ = 2πfᵢ, β = 2 CDAMP/(ω₁ + ω₂) and α = βω₁ω₂. PSID zero selects the whole model. Part sets must resolve and overlapping assignments are rejected. For classical `*DAMPING_PART_STIFFNESS` specify a negative coefficient, for example `5,-0.0001` for β = 0.0001 s on part 5.
+
+For Newmark, the damping force is Cv with C = αM + βK at the committed configuration. The effective tangent adds γC/(β_N Δt). In explicit analysis the mass term acts on nodal velocities. The elastic rate term is separate from the material return so its stress does not update plastic history. For an undamped bound d = h/c, the [time-step limit](src/common/solver_config.hpp) uses d/(hypot(1, β/d) + β/d). This reciprocal form avoids loss of precision for large β. Other stability limits and the time-step safety factor still apply.
+
+### Response spectrum and steady-state FRF
+
+~~~sh
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --spectrum-out deck.json
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --response-spectrum examples/m22_design_spectrum.csv --spectrum-dir X --cqc-damping 0.05 --spectrum-out rsa.json --vtu roof.vtu
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --frf 0:10:101 --frf-method modal --frf-out modal.csv
+./build/openexplicit --deck examples/m22_seismic_frame_rsa.k --frf 0:10:101 --frf-method direct --frf-out direct.csv
+~~~
+
+The [spectral solver](src/implicit/spectral_solver.hpp) uses mass-normalized Lanczos modes. Supply NEIG in the deck or use the default of up to 12 modes. Use a mechanical modal model. The [frame example](examples/m22_seismic_frame_rsa.k) already defines a spectrum, so FRF commands on this deck also write the spectrum report. Choose distinct output paths when retaining multiple runs.
+
+| Spectrum card | Fields |
+| --- | --- |
+| 1 | `MDMIN,MDMAX,FNMIN,FNMAX,0,MCOMB` selects modes and frequencies. MCOMB 0 selects SRSS and 2 selects CQC. |
+| 4 | `DAMPF` is the modal damping ratio. |
+| 5a | `LCTYP,DOF,LCID,SF,0,0,0,INFLAG` selects frequency in Hz (1) or period in seconds (6), axis 1–3, acceleration curve and scale. INFLAG 0, 1 and 2 select log-log, semi-log and linear interpolation. |
+
+A CSV overrides the curve. Use `period_s,sa_mps2` or `freq_hz,sa_mps2` and increasing nonnegative abscissae. CSV interpolation is linear with constant end values. `--spectrum-dir` accepts X (default), Y, Z or a nonzero `dx,dy,dz` vector, normalized internally. `--cqc-damping` defaults to 0.05 for CSV input without deck damping settings.
+
+For each mode the pseudo-displacement is Sa/ω², the displacement vector is Γφ Sa/ω² and base shear is M* Sa. The default `rsa.json` lists modal data, cumulative effective mass as a fraction and percentage, and both SRSS and Der Kiureghian CQC results. CQC combines signed modal contributions before taking the square root. The optional VTU adds the component envelopes at 1× to reference coordinates. These maxima need not occur simultaneously. The two-storey model gives 94.081 kN SRSS and 94.128 kN CQC with 37.998 mm at node 30.
+
+`--frf fmin:fmax:npts` sweeps linearly in Hz. Excitation comes from the final load ordinate or, for a model without forces, unit base acceleration −Mr. `--frf-damping` overrides all modal ratios. Otherwise uniform Rayleigh damping gives ζᵣ = α/(2ωᵣ) + βωᵣ/2. Constant global velocity damping adds to α. Part damping and discrete viscous tangents are projected as a matrix. Time-varying damping and S07 relaxation require a different procedure or an explicit modal damping override. Without damping input the default is 0.05. Use `--frf-damping 0` for an undamped sweep. A singular resonance stops the solve. The default modal method truncates to the retained basis. The direct method solves the full complex dynamic stiffness by dense pivoted elimination and is intended for small and medium systems. Prescribing a common ratio can require a full modal basis. In `frf.csv` each `freq_hz,re,im,mag,phase_deg` row describes the largest translational component at that frequency. The controlling DOF may change during a sweep.
+
+### CUDA Gather subcycling
+
+~~~sh
+./build/openexplicit --deck examples/m19_graded_subcycle.k --backend cuda --assembly gather --subcycle 8 --json graded.json
+OPENEXPLICIT_REQUIRE_CUDA=1 ctest --test-dir build -R test_m22_abaqus_seismic_gpu_subcycle -V
+~~~
+
+The environment variable makes missing CUDA hardware or a CPU-only build a test failure. Without it, the shared planner tests run everywhere and the log reports a skipped device comparison when CUDA is unavailable.
+
+The [device implementation](src/gpu/structural_gpu.cu) shares the [dyadic planner](src/common/subcycling.hpp) with CPU Gather. FP32 and FP64 use caps 2, 4, 8 and 16. Tier element, node and interface index lists are uploaded on classification changes. The GPU holds corner forces, velocities and interface impulses through the nested Verlet steps. Synchronization occurs at macro boundaries and output points. Single-rate runs omit the tier workspaces. Desktop disables the option for Metal and Atomic. Rebuild both CLI and optional CUDA plugin from this release because their shared C++ object layouts use ABI 3.
+
+`eval_savings_pct` compares element evaluations to updating every active element on every fine tick. At cap 2 every live element still runs at least every other tick, so the theoretical ceiling is 50% and fine elements lower it further. Ratios 4 and above can exceed 60% on sufficiently graded meshes. Measure runtime separately on the target GPU, including the cost of launches and output.

@@ -438,7 +438,7 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
                                      const Vec<T>* v, const Vec<T>* omega, double dt,
                                      ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
                                      const TimePoint* points, double* hg_work,jc_detail::Section<T> jc,
-                                     ShellLaw<T> law) {
+                                     ShellLaw<T> law,double viscosity) {
     Geometry<T> g(x,N);
     if (!(g.length>0)) return 0;
     const T d=T(dt), area=g.area;
@@ -531,11 +531,19 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
         ++active;
         const T current=law.rubber ? e.h*h[8] : e.h;
         const T weight=current*T(.5*q.w)*area;
-        const Vec<T> stress{ip.stress[0],ip.stress[1],ip.stress[3]};
+        Vec<T> stress{ip.stress[0],ip.stress[1],ip.stress[3]};
+        Vec<T> transverse{ip.stress[5],ip.stress[4],0};
+        if (viscosity) {
+            const auto rate=membrane+kappa*z;
+            const T c=T(viscosity*m.E/(1.-double(m.nu)*m.nu));
+            const T gs=T(viscosity*m.shear());
+            stress=stress+Vec<T>{c*(rate.x+m.nu*rate.y),c*(rate.y+m.nu*rate.x),gs*rate.z};
+            transverse=transverse+shear*(gs*sh);
+        }
         NF=NF+stress*weight;
         M=M+stress*(weight*(current*T(.5*q.z)));
         if (law.laminate) M=M+correction*weight;
-        Q=Q+Vec<T>{ip.stress[5],ip.stress[4],0}*(weight*sh);
+        Q=Q+transverse*(weight*sh);
     }
     if (jc.removed(active,e.nip)) { alive=0; return DBL_MAX; }
 
@@ -577,20 +585,20 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
                 const auto t=edge[i]-edge[i+2];
                 stiffness=T(e.shrf*(gx*t.x*t.x+2.*gxy*t.x*t.y+gy*t.y*t.y)/dot(t,t));
             }
-            extra[i]=extra[i+2]=h*stiffness/T(12);
+            extra[i]=extra[i+2]=(h+T(viscosity)*rate)*stiffness/T(12);
             Q=Q-sum*extra[i];
         }
     } else {
         s.hg.z+=(gap[0]+gap[1]+gap[2])*d;
         const T stiffness=law.laminate ? T(.5*e.shrf*(gx+gy)) : gs;
-        extra[0]=extra[1]=extra[2]=s.hg.z*stiffness/T(12);
+        extra[0]=extra[1]=extra[2]=(s.hg.z+T(viscosity)*(gap[0]+gap[1]+gap[2]))*stiffness/T(12);
     }
 
     const T spin=(ux.y-uy.x)*T(.5), kd=T(.01)*m.shear()*e.h*area/T(N);
     T drill=0;
     for (int i=0; i<N; ++i) {
         s.drill[i]+=(w[i].z-spin)*d;
-        drill+=s.drill[i]*kd;
+        drill+=(s.drill[i]+T(viscosity)*(w[i].z-spin))*kd;
     }
     Vec<T> f[4]{}, torque[4]{};
     for (int i=0; i<N; ++i) {
@@ -608,7 +616,7 @@ FHY_HD inline double advance_shell_n(const ShellElement<T>& e, const Vec<T>* x,
         f[i].y=NF.y*b.y+(NF.z-T(.5)*drill)*b.x+gamma[i]*s.hg.y;
         torque[i].x+=-M.y*b.y-M.z*b.x+gamma[i]*s.bend.x+g.pos[i].z*f[i].y;
         torque[i].y+= M.x*b.x+M.z*b.y+gamma[i]*s.bend.y-g.pos[i].z*f[i].x;
-        torque[i].z=s.drill[i]*kd;
+        torque[i].z=(s.drill[i]+T(viscosity)*(w[i].z-spin))*kd;
         out.force[i]=g.frame.global(f[i]);
         out.moment[i]=g.frame.global(torque[i]);
     }
@@ -622,12 +630,12 @@ FHY_HD inline double advance_shell(const ShellElement<T>& e, const Vec<T>* x,
                                    const Vec<T>* v, const Vec<T>* omega, double dt,
                                    ShellState<T>& s, unsigned char& alive, ShellForces<T>& out,
                                    const TimePoint* points=nullptr, double* hg_work=nullptr, jc_detail::Section<T> jc={},
-                                   ShellLaw<T> law={}) {
+                                   ShellLaw<T> law={},double viscosity=0) {
     out={};
     if (!alive) return DBL_MAX;
     return e.count==4
-        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law)
-        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law);
+        ? shell_detail::advance_shell_n<4>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law,viscosity)
+        : shell_detail::advance_shell_n<3>(e,x,v,omega,dt,s,alive,out,points,hg_work,jc,law,viscosity);
 }
 
 } // namespace fhy

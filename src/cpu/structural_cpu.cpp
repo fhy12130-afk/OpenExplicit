@@ -59,7 +59,8 @@ StructuralResult<T> solve_structural_cpu_stream(const StructuralModel<T>& m,
                                                const StructuralState<T>* initial,
                                                StructuralOutput<T>* output) {
     using namespace structural_detail;
-    if (m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
+    const bool needs_preload=m.preload && (!initial || initial->step.time<m.preload->cfg.tend);
+    if (needs_preload || m.implicit.enabled || m.implicit.post_modal || m.multiphysics.soln==1) {
         if (m.cfg.subcycle_max_ratio<=1)
             return solve_unified(m,initial,output,solve_structural_cpu_stream<T>,nullptr);
         auto single=m;

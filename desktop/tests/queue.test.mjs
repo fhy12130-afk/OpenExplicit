@@ -107,12 +107,19 @@ test("Metal scheduling requires a live device and explicit FP32 settings", () =>
   assert.ok(!validConfig({...job.config, postModal:1}, settings, hw));
 });
 
-test("subcycling stays opt-in, validates CPU Gather tiers and shows the CFL ratio at 2x", () => {
+test("subcycling stays opt-in, validates CPU and CUDA Gather tiers and shows the CFL ratio at 2x", () => {
   const job = ready("graded.k");
   assert.equal(job.config.subcycle, undefined);
-  for (const subcycle of [0, 2, 4, 8]) assert.ok(validConfig({...job.config, subcycle}, settings));
-  for (const subcycle of [1, 3, 16, "8"]) assert.ok(!validConfig({...job.config, subcycle}, settings));
-  for (const patch of [{backend:"gpu"}, {assembly:"atomic"}])
+  for (const backend of ["cpu", "gpu", "cuda"]) {
+    for (const subcycle of [0, 2, 4, 8, 16])
+      assert.ok(validConfig({...job.config, backend, subcycle}, settings, {cuda_available:true}));
+    for (const subcycle of [1, 3, 32, "8"])
+      assert.ok(!validConfig({...job.config, backend, subcycle}, settings, {cuda_available:true}));
+  }
+  assert.ok(!validConfig({...job.config, backend:"cuda", subcycle:8}, settings));
+  assert.ok(!validConfig({...job.config, backend:"metal", precision:"fp32", subcycle:8},
+    settings, {metal_available:true, metal_gpus:[{backend:"metal"}]}));
+  for (const patch of [{backend:"cuda", assembly:"atomic"}, {assembly:"atomic"}, {postModal:1}])
     assert.ok(!validConfig({...job.config, subcycle:8, ...patch}, settings, {cuda_available:true}));
   assert.equal(subcycleHint(job), undefined);
   for (const ratio of [1.99, 2, 8.5]) {

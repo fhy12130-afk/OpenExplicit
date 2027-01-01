@@ -15,6 +15,17 @@ struct RubberConfig {
     double a=0,b=0,bulk=0,mu[8]{},alpha[8]{};
     int n=0;
     std::uint32_t reserved=0;
+    // Optional Abaqus Ogden terms of order four and six in J-1.
+    double inv_d2=0,inv_d3=0;
+
+    FHY_HD double volume_stress(double j) const {
+        const double x=j-1.,q=x*x;
+        return x*(bulk+q*(4.*inv_d2+q*6.*inv_d3));
+    }
+    FHY_HD double volume_slope(double j) const {
+        const double q=(j-1.)*(j-1.);
+        return bulk+q*(12.*inv_d2+q*30.*inv_d3);
+    }
 
     FHY_HD double shear() const {
         if (!n) return 2.*(a+b);
@@ -25,6 +36,8 @@ struct RubberConfig {
     void validate() const {
         if (n<0 || n>8 || !(bulk>0 && std::isfinite(bulk) && shear()>0 && std::isfinite(shear())))
             throw std::invalid_argument("Rubber requires positive finite shear and bulk moduli");
+        if (!(inv_d2>=0 && inv_d3>=0 && std::isfinite(inv_d2) && std::isfinite(inv_d3)))
+            throw std::invalid_argument("Invalid higher-order Ogden compressibility");
         for (int i=0;i<n;++i)
             if (!std::isfinite(mu[i]) || !std::isfinite(alpha[i]) || alpha[i]==0.)
                 throw std::invalid_argument("Invalid Ogden coefficient or zero exponent");
@@ -109,7 +122,7 @@ FHY_HD inline bool rubber_stress(const RubberConfig& law,const double* f,double*
     }
     const double mean=(s[0]+s[1]+s[2])/3.;
     for (int a=0;a<6;++a) {
-        s[a]=a<3 ? (s[a]-mean)/j+law.bulk*(j-1.) : s[a]/j;
+        s[a]=a<3 ? (s[a]-mean)/j+law.volume_stress(j) : s[a]/j;
         if (!(fabs(s[a])<=DBL_MAX)) return false;
     }
     return true;
@@ -121,7 +134,8 @@ FHY_HD inline double rubber_energy(const RubberConfig& law,const double* f) {
     const double j=rubber_detail::determinant(f);
     double b[9]{};
     rubber_detail::left_bar(f,j,b);
-    double w=.5*law.bulk*(j-1.)*(j-1.);
+    const double q=(j-1.)*(j-1.);
+    double w=.5*law.bulk*(j-1.)*(j-1.)+q*q*(law.inv_d2+q*law.inv_d3);
     if (!law.n) {
         const double i1=b[0]+b[4]+b[8];
         const double i2=b[0]*b[4]+b[4]*b[8]+b[8]*b[0]-b[1]*b[1]-b[5]*b[5]-b[6]*b[6];
@@ -151,7 +165,9 @@ inline bool rubber_tangent(const RubberConfig& law,const double* f,double (&c)[6
         if (!(d[i]>0.)) return false;
         t[i]=principal(law,d[i],g[i]);
     }
-    const double shift=law.bulk*j*(j-1.)-(t[0]+t[1]+t[2])/3.;
+    const double pressure=law.volume_stress(j);
+    const double shift=j*pressure-(t[0]+t[1]+t[2])/3.;
+    const double volumetric=j*(pressure+j*law.volume_slope(j));
     for (int a=0;a<6;++a) {
         // Symmetric perturbation in the current principal frame.
         double h[3][3]{},dtau[3][3]{};
@@ -164,7 +180,7 @@ inline bool rubber_tangent(const RubberConfig& law,const double* f,double (&c)[6
             mean+=dtau[i][i]/3.;
         }
         for (int i=0;i<3;++i) {
-            dtau[i][i]+=law.bulk*j*(2.*j-1.)*tr-mean-2.*(t[i]+shift)*h[i][i];
+            dtau[i][i]+=volumetric*tr-mean-2.*(t[i]+shift)*h[i][i];
             for (int k=0;k<i;++k) {
                 // Repeated stretches use the analytic divided-difference limit.
                 const double gap=d[i]-d[k], sum=d[i]+d[k];

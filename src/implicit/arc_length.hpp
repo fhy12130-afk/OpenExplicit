@@ -53,12 +53,23 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
     const bool timed=!m.cfg.steps;
     const double end=m.cfg.tend;
     DofMap d(w,s,s.step.time);
+    // A two-step deck defines a dead load and a final target. Only their
+    // difference is proportional to the arc-length parameter.
     if (u.arc_reference.empty()) {
         u.arc_reference=loads(d,w,s,end);
+        if (m.preload) {
+            structural_detail::Workspace<T> prior(*m.preload,nullptr,1);
+            u.arc_dead=loads(d,prior,s,m.preload->cfg.tend);
+            axpy(u.arc_reference,-1,u.arc_dead);
+            u.preload_steps=u.implicit_steps;
+            u.load_factor=0;
+            u.implicit_dt=0;
+        }
         const auto initial=database_detail::Samples<T>(m).energy(s);
         u.arc_initial_energy=initial.total-initial.work;
     }
-    if (u.arc_reference.size()!=std::size_t(d.size) ||
+    if ((m.preload && u.arc_dead.size()!=std::size_t(d.size)) ||
+        u.arc_reference.size()!=std::size_t(d.size) ||
         (!u.arc_increment.empty() && u.arc_increment.size()!=std::size_t(d.count)))
         throw std::invalid_argument("Arc restart DOFs changed");
     Vector f=d.reduce(u.arc_reference);
@@ -85,11 +96,11 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
         }
         u.peak_load_factor=u.load_factor;
         u.implicit_dt=0;
-    } else {
+    } else if (!m.preload) {
         record(w,out,written,false);
     }
     const auto finished=[&] {
-        return s.step.finished(m.cfg) || (c.lsmtp && u.implicit_steps>=std::uint64_t(c.lsmtp)) ||
+        return s.step.finished(m.cfg) || (c.lsmtp && u.implicit_steps-u.preload_steps>=std::uint64_t(c.lsmtp)) ||
                (c.arcalf && u.load_factor>=c.arcalf*(1-1.e-10));
     };
     if (finished()) {
@@ -98,10 +109,11 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
     }
     // The legacy sample stream also reports the instantaneous resultant.
     // Count a shared translation only once, including loads on locked DOFs.
-    V resultant{};
+    V resultant{},constant{};
     for (int i=0;i<d.body(d.nr);++i) {
         if (i<d.ns && !w.to_beam.empty() && w.to_beam[i]>=0) continue;
         resultant=resultant+d.get(u.arc_reference,i);
+        if (m.preload) constant=constant+d.get(u.arc_dead,i);
     }
     double upper=c.dtmax?c.dtmax:DBL_MAX;
     if (c.arcdmp) upper=std::min(upper,c.arcdmp);
@@ -150,6 +162,7 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
                 const ArcMetric metric{scale*scale};
                 eq.previous_load=u.arc_reference;
                 for (double& v:eq.previous_load) v*=base;
+                if (m.preload) axpy(eq.previous_load,1,u.arc_dead);
                 Vector x(d.count),q,r;
                 SparseLDLSolver solver;
                 const auto factor=[&](const System& a) {
@@ -166,6 +179,7 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
                     const double lambda=base+dl;
                     t.a.external=u.arc_reference;
                     for (double& v:t.a.external) v*=lambda;
+                    if (m.preload) axpy(t.a.external,1,u.arc_dead);
                     t.net=t.a.external;
                     axpy(t.net,-1,t.a.internal);
                     t.r=eq.d.reduce(t.net);
@@ -210,7 +224,7 @@ bool arc_segment(structural_detail::Workspace<T>& w,StructuralOutput<T>* out,con
         written=schedule.due(start,s.step,final);
         const bool sample=final || (m.cfg.sample_every && int(s.step.step)%m.cfg.sample_every==0);
         record(w,out,written,sample);
-        if (sample) result.samples.back().applied_force=resultant*u.load_factor;
+        if (sample) result.samples.back().applied_force=constant+resultant*u.load_factor;
     }
     return true;
 }

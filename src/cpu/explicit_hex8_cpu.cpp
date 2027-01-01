@@ -103,10 +103,10 @@ Result integrate(const Mesh<T>& m, const SolverConfig& cfg, const Checkpoint<T>*
         // kicks consume the forces from the preceding stress update.
         pool.parallel_for(nn,[&](int n, int) {
             const auto resistance = gather ? a.gather(n) : a.f.get(n);
-            checkpoint_detail::bar_move(a,n,resistance,step,T(cfg.damping),work_data);
+            checkpoint_detail::bar_move(a,n,resistance,step,T(cfg.damping+cfg.rayleigh_alpha),work_data);
             if (!gather) a.f.set(n, {});
         });
-        const bool refresh = cfg.dt == 0 && --until_cfl == 0;
+        const bool refresh = (cfg.dt == 0 || cfg.rayleigh_beta>0) && --until_cfl == 0;
         pool.parallel_chunks(ne,[&](int begin, int end, int tid) {
             double shortest = DBL_MAX;
             for (int e=begin; e<end; ++e) {

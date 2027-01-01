@@ -76,6 +76,23 @@ template<class T>
 struct StructuralModel {
     SolverConfig cfg{};
     ImplicitConfig implicit{};
+    // The final procedure owns this model. A static first step has its own
+    // loading and constraints on the same ordered mesh and material domains.
+    std::shared_ptr<const StructuralModel<T>> preload;
+    std::map<int,double> part_rayleigh_alpha, part_rayleigh_beta;
+
+    bool has_rayleigh() const {
+        return cfg.rayleigh_alpha || cfg.rayleigh_beta ||
+               !part_rayleigh_alpha.empty() || !part_rayleigh_beta.empty();
+    }
+    double alpha_for(int pid) const {
+        const auto it=part_rayleigh_alpha.find(pid);
+        return it==part_rayleigh_alpha.end()?cfg.rayleigh_alpha:it->second;
+    }
+    double beta_for(int pid) const {
+        const auto it=part_rayleigh_beta.find(pid);
+        return it==part_rayleigh_beta.end()?cfg.rayleigh_beta:it->second;
+    }
     MultiphysicsConfig multiphysics{};
     Mesh<T> solid{};
     std::vector<Vec<T>> beam_x;
@@ -177,7 +194,7 @@ struct SubcycleStats {
 
 template<class T>
 const char* subcycle_incompatibility(const StructuralModel<T>& m) {
-    if (m.implicit.enabled || m.implicit.post_modal) return "implicit or modal analysis";
+    if (m.preload || m.implicit.enabled || m.implicit.post_modal) return "implicit or modal analysis";
     if (m.multiphysics.thermal() || m.multiphysics.pore) return "multiphysics";
     if (m.contact || !m.contacts.empty()) return "contact";
     if (m.cbis) return "CBIS";

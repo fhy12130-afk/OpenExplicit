@@ -53,6 +53,7 @@ struct Equilibrium {
     DofMap d;
     bool nonlinear,dynamic;
     double alpha=0, a0=0, a1=0, damping=0;
+    Entries rayleigh;
     Vector imposed,previous_v,previous_a,predictor,previous_net,previous_load;
     std::unique_ptr<PoreStep> pore;
     std::vector<T> conducted;
@@ -74,9 +75,10 @@ struct Equilibrium {
         // The arc corrector supplies the previous proportional load.
         if (cfg.arc_length() && old.step.time>=cfg.arctim) return;
         auto start=old;
-        auto initial=assemble(d,w,old,start,Vector(d.size),0,0,nonlinear,false,false,cfg.consistent_mass);
+        auto initial=assemble(d,w,old,start,Vector(d.size),0,0,nonlinear,dynamic && w.model.has_rayleigh(),false,cfg.consistent_mass);
         previous_load=initial.external;
         if (!dynamic) return;
+        rayleigh=std::move(initial.damping);
         alpha=cfg.alpha;
         const double gamma=!cfg.gamma_specified && cfg.gamma==.5 ? .5-alpha : cfg.gamma;
         const double beta=!cfg.beta_specified && cfg.beta==.25 ? .25*(1-alpha)*(1-alpha) : cfg.beta;
@@ -86,6 +88,7 @@ struct Equilibrium {
         axpy(previous_net,-1,initial.internal);
         multiply_add(previous_net,-w.damping.value(w.curves.data(),old.step.time,w.model.cfg.damping),
                      initial.mass,previous_v);
+        multiply_add(previous_net,-1,rayleigh,previous_v);
         if (old.unified.phase==UnifiedState::Phase::Dynamic && old.unified.acceleration.size()==previous_a.size())
             previous_a=old.unified.acceleration;
         else if (d.count) {
@@ -130,6 +133,7 @@ struct Equilibrium {
         axpy(t.net,-1,t.a.internal);
         if (dynamic) {
             multiply_add(t.net,-damping,t.a.mass,v);
+            multiply_add(t.net,-1,rayleigh,v);
             for (int i=0;i<d.size;++i) t.net[i]=(1+alpha)*t.net[i]-alpha*previous_net[i];
             multiply_add(t.net,-1,t.a.mass,acc);
         }
@@ -206,7 +210,7 @@ struct Equilibrium {
                 if (++reformations>cfg.maxref) return 0;
                 if (it) current=evaluate(x,true);
                 effective=d.matrix(current.a.k,current.a.kg,nonlinear && cfg.igs?1:0,
-                                   current.a.mass,a0/(1+alpha)+damping*a1);
+                                   current.a.mass,a0/(1+alpha)+damping*a1,rayleigh,a1);
                 if (biot) biot->factorize(effective,cfg.solver,gpu,pool);
                 else solver.factorize(effective,cfg.solver,false,d.rotational,gpu,&pool);
                 secants.history.clear();

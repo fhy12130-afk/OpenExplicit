@@ -11,7 +11,7 @@ namespace fhy {
 namespace implicit_detail {
 
 struct System {
-    Entries k,kg,mass;
+    Entries k,kg,mass,damping;
     Vector internal,external;
     explicit System(int n):internal(n),external(n) {}
 };
@@ -117,7 +117,7 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
                      const StructuralState<T>& s,const Vector& dx,double dt,bool nonlinear,bool tangent) {
     const auto& mesh=w.model.solid;
     const int ne=mesh.element_count();
-    struct Patch { double weight=0,ref=0,bulk=0,current=0; std::map<int,double> b; };
+    struct Patch { double weight=0,ref=0,bulk=0,current=0,viscosity=0; std::map<int,double> b; };
     std::vector<Patch> patches(w.pressure.nodal.size());
     for (std::size_t u=0;u<w.pressure.tet.size();++u) {
         const int e=w.pressure.tet[u];
@@ -151,6 +151,10 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
             p.ref+=w.pressure.reference[u]/4;
             p.current+=volume/4;
             p.bulk+=k*g.volume/4;
+            if (tangent && dt==0 && !w.model.part_rayleigh_beta.empty()) {
+                const int pid=w.model.solid_part_id.empty()?1:w.model.solid_part_id[e];
+                p.viscosity+=(w.model.beta_for(pid)-w.model.cfg.rayleigh_beta)*k*g.volume/4;
+            }
             for (int j=0;j<4;++j) for (int ax=0;ax<3;++ax)
                 p.b[d(mesh.nodes[j*ne+e],ax)]+=g.volume*.25*axis(g.grad[j],ax);
         }
@@ -161,7 +165,10 @@ void smooth_pressure(System& a,const DofMap& d,structural_detail::Workspace<T>& 
         double tr=0;
         for (auto x:p.b) {
             tr+=x.second*dx[x.first];
-            if (tangent) for (auto y:p.b) a.k.push_back({x.first,y.first,(p.bulk/p.weight)*x.second*y.second/p.weight});
+            if (tangent) for (auto y:p.b) {
+                a.k.push_back({x.first,y.first,(p.bulk/p.weight)*x.second*y.second/p.weight});
+                if (p.viscosity) a.damping.push_back({x.first,y.first,(p.viscosity/p.weight)*x.second*y.second/p.weight});
+            }
         }
         w.pressure.nodal[i]={dt>0?tr/(p.weight*dt):0,std::log(p.current/p.ref),0};
     }
@@ -226,7 +233,11 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
     for (int e=0;e<ne;++e) {
         const auto kind=mesh.form(e);
         const int n=mesh.corners(e), nip=solid_extra_ips(kind);
+        const auto begin_m=a.mass.size(),begin_k=a.k.size();
+        const int pid=m.solid_part_id.empty()?1:m.solid_part_id[e];
         solid_mass(a.mass,d,w,e,consistent);
+        if (tangent && dt==0 && !m.part_rayleigh_alpha.empty())
+            mixed_detail::proportional(a.damping,a.mass,begin_m,m.alpha_for(pid)-m.cfg.rayleigh_alpha);
         if (!s.solid_alive[e]) {
             if (!w.corner_force.empty()) for (int j=0;j<n;++j) w.corner_force[j*ne+e]={};
             continue;
@@ -386,6 +397,8 @@ void solids(System& a,const DofMap& d,structural_detail::Workspace<T>& w,
                 if (g!=0) a.kg.push_back({id[i],id[j],g});
             }
         }
+        if (dt==0 && !m.part_rayleigh_beta.empty())
+            mixed_detail::proportional(a.damping,a.k,begin_k,m.beta_for(pid)-m.cfg.rayleigh_beta);
     }
     if (!work.empty()) deposit_plastic_heat(m,s,work);
 }
@@ -442,10 +455,19 @@ System assemble(const DofMap& d,structural_detail::Workspace<T>& w,
                 double dt,double dv_du,bool nonlinear,bool tangent,bool modal=false,bool consistent=false) {
     System a(d.size);
     solids(a,d,w,old,s,dx,dt,nonlinear,tangent,modal,consistent);
-    assemble_mixed(w.model,old,s,dx,dt,dv_du,d,a.internal,a.k,a.kg,a.mass,&w,consistent,tangent,nonlinear);
+    // Rayleigh K is frozen at the committed configuration for each
+    // increment. This zero-rate assembly excludes intrinsic dashpot tangents.
+    const bool damp=tangent && dt==0 && w.model.has_rayleigh() &&
+        (!modal || !w.model.part_rayleigh_alpha.empty() || !w.model.part_rayleigh_beta.empty());
+    const auto& spectral=w.model.implicit.spectral;
+    const bool rates=modal && spectral.frf() && spectral.frf_damping<0;
+    assemble_mixed(w.model,old,s,dx,dt,dv_du,d,a.internal,a.k,a.kg,a.mass,&w,consistent,tangent,nonlinear,
+                   damp?&a.damping:nullptr,rates?&a.damping:nullptr);
     for (const auto& p:w.model.point_masses) for (int j=0;j<3;++j) {
         const int k=d(d.ns+p.node,j);
         a.mass.push_back({k,k,double(p.mass)});
+        if (damp) mixed_detail::proportional(a.damping,a.mass,a.mass.size()-1,
+                                            w.model.alpha_for(p.pid)-w.model.cfg.rayleigh_alpha);
     }
     if (d.nr) {
         // RigidWorkspace already integrated attached deformable tributaries.
@@ -464,6 +486,10 @@ System assemble(const DofMap& d,structural_detail::Workspace<T>& w,
                 for (int k=0;k<3;++k) a.mass.push_back({d(node,k+3),d(node,j+3),axis(col,k)});
             }
         }
+    }
+    if (damp) {
+        mixed_detail::proportional(a.damping,a.mass,0,w.model.cfg.rayleigh_alpha);
+        mixed_detail::proportional(a.damping,a.k,0,w.model.cfg.rayleigh_beta);
     }
     a.external=loads(d,w,s,s.step.time);
     return a;
