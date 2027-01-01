@@ -2,7 +2,9 @@ mod bridge;
 mod compare;
 mod d3plot_preview;
 mod doe;
+mod png_export;
 mod solver;
+mod templates;
 mod vtu_preview;
 
 use serde::Serialize;
@@ -317,14 +319,16 @@ pub fn run() {
             send_sense_switch,
             cancel_job,
             list_artifacts,
-            vtu_preview::read_vtu_preview,
+            vtu_preview::read_vtu_preview_with_options,
             d3plot_preview::inspect_d3plot,
             d3plot_preview::read_d3plot_frame,
+            png_export::save_png_export,
             compare::read_curve_file,
             compare::export_curve,
             doe::scan_deck_parameters,
             doe::generate_doe_sweep,
             doe::export_doe_summary,
+            templates::write_generated_deck,
             open_external_tool,
             generate_d3dump_bridge,
             run_remote_ssh_job,

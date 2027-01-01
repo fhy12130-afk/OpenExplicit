@@ -2,6 +2,17 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [3.0.0] - 2027-01-01
+
+### M23 · OpenExplicit Desktop engineering workstation
+
+- Added a [native WebGL2 viewport](desktop/src/components/WebGL3DViewport.tsx) for VTU, d3plot, d3eigv and CFL inspection. It draws double-sided shaded surfaces, beams, masses and optional edges with depth testing. A color-ID framebuffer picks the visible element and its field value. Orbit, pan, zoom, Home and four standard views work in both WebGL2 and Canvas 2D. No 3D package was added.
+- The two Rust preview commands accept optional `maxFaces` and `includeVolumes`. WebGL2 requests 150,000 logical faces. Existing clients retain the 18,000 default. Pinned cells survive surface sampling. X/Y/Z cuts intersect solid edges on demand, with a visible surface-only warning above 250,000 solids.
+- Physical coordinates stay at **1×**. Only normalized modes have an amplitude control. Manual limits disclose both the displayed and true unfiltered ranges. The [transparent PNG export](desktop/src-tauri/src/png_export.rs) re-renders at 2× or 4× with ticks, field, units and scale.
+- [Template Studio](desktop/src/templates.ts) generates solid concrete column, cantilever or box girder, Taylor rod, lead-rubber bearing, heated column and Riks decks. Beam and Riks cases support both keyword and Abaqus input. Bilingual validation, counts, backend hints and card preview precede saving in an isolated directory, queue insertion and automatic keyword and mesh checks.
+- [Native integration tests](desktop/src-tauri/src/templates.rs) run the production generator, preflight, export an initial VTU and solve all 24 default option combinations through the CLI. Added coverage for large eroded meshes, section topology, CPU and framebuffer picking, true scale and legend disclosure.
+- Aligned the CLI, Desktop, citation metadata and Python SDK at 3.0.0. The release matrix retains Windows x64 MSI, macOS arm64 DMG and Linux x64 AppImage/DEB targets. See the [workstation guide](desktop/README.md) and [model assumptions](STRUCTURAL.md#m23-engineering-workstation).
+
 ## [2.8.0] - 2027-01-01
 
 ### M22

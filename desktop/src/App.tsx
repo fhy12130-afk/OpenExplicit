@@ -10,6 +10,7 @@ import ConsoleLogTab from "./components/ConsoleLogTab";
 import ArtifactsPreviewTab from "./components/ArtifactsPreviewTab";
 import CompareCurvesTab from "./components/CompareCurvesTab";
 import DoeSweepModal, { DoeSummaries } from "./components/DoeSweepModal";
+import TemplateStudioModal from "./components/TemplateStudioModal";
 import SettingsModal from "./components/SettingsModal";
 import D3dumpWizardModal from "./components/D3dumpWizardModal";
 import { StatusBadge } from "./components/Shared";
@@ -42,7 +43,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
   const [jobs, setJobs] = useState<Job[]>(() => api.preview ? samples.map(createJob) : []);
   const [selected, choose] = useState("");
   const [tab, show] = useState(0);
-  const [modal, open] = useState<"settings" | "bridge" | "doe" | null>(null);
+  const [modal, open] = useState<"settings" | "bridge" | "doe" | "studio" | null>(null);
   const [hardware, detect] = useState<HardwareInfo>();
   const [lastQuery, refresh] = useState(0);
   const [error, warn] = useState("");
@@ -60,6 +61,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
     refresh(n => n + 1);
     setJobs(list => [...list, ...batch]);
     choose(batch[0].id); show(0);
+    return batch[0];
   }, []);
   const importPaths = useCallback(async (paths: string[]) => {
     if (!paths.length) return;
@@ -152,12 +154,12 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
   const configure = () => open("settings");
   const close = () => open(null);
   const recheck = () => change(current.id, recheckJob(current.config));
-  const inspect = async () => {
+  const inspect = async (job: Job) => {
     const request: QualityState = {status: "loading"};
-    change(current.id, {quality: request});
+    change(job.id, {quality: request});
     let quality: QualityState;
     try {
-      const result = await api.inspectMeshQuality(settings.solver, current.deck, current.config.gmshConfig);
+      const result = await api.inspectMeshQuality(settings.solver, job.deck, job.config.gmshConfig);
       quality = {status: "ready", result};
     } catch (e) { quality = {status: "error", message: String(e)}; }
     // A recheck or changed Gmsh binding invalidates an in-flight result.
@@ -172,6 +174,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
     }
   }}>
     <TopBar hardware={hardware} settings={settings} update={update} add={add} configure={configure}
+      studio={() => open("studio")}
       sweep={current && current.format !== "gmsh" ? () => open("doe") : undefined}
       bridge={() => open("bridge")} busy={!!mode || jobs.some(busy)}/>
     {error && <div className="banner row error" role="alert">
@@ -207,7 +210,7 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
         <div className="tab-body" key={current.id}>
           {tab === 0 && <PreflightConfigTab job={current} hardware={hardware} settings={settings} configure={configure}
             update={config => change(current.id, config.gmshConfig !== current.config.gmshConfig ? recheckJob(config) : {config})}
-            inspectQuality={inspect} check={recheck} refresh={() => refresh(n => n + 1)}/>}
+            inspectQuality={() => inspect(current)} check={recheck} refresh={() => refresh(n => n + 1)}/>}
           {tab === 1 && <LiveMonitorTab job={current} dark={settings.dark}/>}
           {tab === 2 && <ConsoleLogTab logs={current.logs}/>}
           {tab === 3 && <ArtifactsPreviewTab job={current} settings={settings} enqueue={path => enqueue([path])}/>}
@@ -216,6 +219,11 @@ function Workbench({settings, update}: {settings: Settings; update: (patch: Part
       </main>}
     </div>
     <DoeSummaries jobs={jobs} warn={warn}/>
+    {modal === "studio" && <TemplateStudioModal close={close} enqueue={path => {
+      const job = enqueue([path]);
+      if (job) void inspect(job);
+      close();
+    }}/>}
     {modal === "doe" && current && <DoeSweepModal key={current.id} job={current} jobs={jobs} close={close} enqueue={cases => {
       const batch = cases.map(doe => ({...createJob(doe.deck_path), config: current.config, doe}));
       setJobs(list => [...list, ...batch]);

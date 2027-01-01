@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useText } from "../locale";
 import { modeGain, type Vec } from "../preview";
 import type { Lang } from "../types";
-import { MeshCanvas, type Preview } from "./VtuCanvas3D";
+import { defaults, MeshCanvas, type Preview, type PreviewOptions } from "./VtuCanvas3D";
 
 interface Info {
   word_size: number;
@@ -21,7 +21,8 @@ interface Info {
 export default function D3plotPlayer({path, lang}: {path: string; lang: Lang}) {
   const t = useText();
   const [info, setInfo] = useState<Info>();
-  const [loaded, setLoaded] = useState<{frame: Preview; index: number}>();
+  const [options, configure] = useState(defaults);
+  const [loaded, setLoaded] = useState<{frame: Preview; index: number; options: PreviewOptions}>();
   const [error, fail] = useState("");
   const [index, seek] = useState(0);
   const [playing, play] = useState(false);
@@ -39,21 +40,21 @@ export default function D3plotPlayer({path, lang}: {path: string; lang: Lang}) {
   }, [path]);
 
   useEffect(() => {
-    if (!info?.frame_count || loaded?.index === index) return;
+    if (!info?.frame_count || (loaded?.index === index && loaded.options === options)) return;
     let active = true;
     // Coalesce scrubbing. Fetch each mode once at unit amplitude and oscillate
     // its sampled vertices locally, without streaming the mesh at display rate.
     const timer = setTimeout(() => {
-      invoke<Preview>("read_d3plot_frame", {path, frameIndex: index, priorityElements: [],
+      invoke<Preview>("read_d3plot_frame", {path, frameIndex: index, priorityElements: [], ...options,
         eigenScale: info.is_eigen ? 1 : null}).then(frame => {
-        if (active) setLoaded({frame, index});
+        if (active) setLoaded({frame, index, options});
       }, e => { if (active) { play(false); fail(String(e)); } });
     }, playing ? 0 : 25);
     return () => { active = false; clearTimeout(timer); };
-  }, [path, info, index, loaded, playing]);
+  }, [path, info, index, loaded, playing, options]);
 
   useEffect(() => {
-    if (!playing || !info || loaded?.index !== index) return;
+    if (!playing || !info || loaded?.index !== index || loaded.options !== options) return;
     if (!info.is_eigen) {
       // Backpressure keeps the timestamp tied to the displayed state and
       // prevents concurrent frame reads on large models.
@@ -69,7 +70,7 @@ export default function D3plotPlayer({path, lang}: {path: string; lang: Lang}) {
     }
     id = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(id);
-  }, [playing, speed, info, index, loaded]);
+  }, [playing, speed, info, index, loaded, options]);
 
   if (error) return <div className="preview-empty error" role="alert">{error}</div>;
   if (!info || !loaded) return <div className="preview-empty muted">{info && !info.frame_count
@@ -104,7 +105,7 @@ export default function D3plotPlayer({path, lang}: {path: string; lang: Lang}) {
         <span className="mono">{amplitude}% D</span>
       </label>}
     </section>
-    <MeshCanvas lang={lang} frame={loaded.frame} camera={camera}
+    <MeshCanvas lang={lang} frame={loaded.frame} camera={camera} configure={configure}
       gain={eigen ? modeGain(phase, amplitude, info.bbox_diameter, loaded.frame.ranges[2][1]) : 1}/>
   </div>;
 }

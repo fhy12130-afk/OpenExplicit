@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.8.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v3.0.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,16 @@
 OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它支持 [LS-DYNA、Abaqus 与 Gmsh 输入](STRUCTURAL.md)，可在多核 CPU 或 CUDA GPU 上求解冲击、爆炸荷载及受损结构残余承载力问题。两种后端共用[单元、本构、接触和耦合代码](src/common/)。CPU 构建只需 CMake 和 C++17 编译器。
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
+
+## M23 · OpenExplicit Desktop v3.0 工程工作站
+
+从 M0 的 CUDA 环境检查到 M23，OpenExplicit 已走过 [24 个里程碑](ROADMAP.md)。[桌面工作站](desktop/README.md)把结构、冲击、抗震与热力分析的建模、预检、求解和结果回放放在同一窗口。
+
+1. 打开**模板工作室**，选择混凝土柱爆炸或轴压、悬臂梁或箱梁、Taylor 铜杆、铅芯橡胶支座、受火柱、Riks 浅拱或软化柱。调整参数后可核对输入卡、节点数、单元数和可用后端。梁与 Riks 支持 `.k` 和 `.inp`。
+2. 点击**生成并加入队列**。工作站保存独立输入文件，自动运行 `--check-deck` 和 `--mesh-quality`。默认柱为纯混凝土实体，可选多核 CPU、CUDA 或 Apple Silicon Metal v2 FP32。[模型假设与适用范围](STRUCTURAL.md#m23-engineering-workstation)列出了其他模板的限制。
+3. 在**结果与预览**旋转模型，沿 X、Y、Z 剖切，点击表面或截面读取单元号与场值。原生 WebGL2 视口无需第三方 3D 库，可切换至 Canvas 2D。物理帧保持 **1× 真实变形**。色标截断时，画面和 **2× / 4× 透明 PNG** 同时标出显示区间与全场真实极值。
+
+[原生安装包](https://github.com/fhy12130-afk/OpenExplicit/releases)覆盖 Windows x64（MSI）、macOS arm64（DMG）与 Linux x64（AppImage、DEB）。具体版本和校验值以发布页为准。
 
 ## M22 · 预载、抗震反应谱与 CUDA 子循环（v2.8.0）
 
@@ -70,7 +80,7 @@ OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
 
 ## M20 · 结果回放、曲线对账与参数扫描
 
-[Desktop 2.6](desktop/README.md) 可直接播放 `d3plot` 分卷，按 **1× 真实坐标**显示变形和侵蚀后露出的内表面。选择 `d3eigv` 可逐阶查看归一化振型。只有振型有视觉振幅控制。手动调整色标时，图例同时标明显示区间和全场原始范围。
+[Desktop 3.0](desktop/README.md) 可直接播放 `d3plot` 分卷，按 **1× 真实坐标**显示变形和侵蚀后露出的内表面。选择 `d3eigv` 可逐阶查看归一化振型。只有振型有视觉振幅控制。手动调整色标时，图例同时标明显示区间和全场原始范围。
 
 在**曲线对账**中选择两份时程的列和对象，叠加 CSV 或 LS-DYNA ASCII，查看峰值、RMSE、NRMSE、最大绝对误差和冲量误差，导出 CSV 或 SVG。**DOE 扫描**从主文件的数值参数生成一维或二维网格，最多 100 组。生成的模型逐个进入预检队列，全部结束后自动输出 `doe_summary.csv`。
 
@@ -142,10 +152,11 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.8.0）
+## 核心架构与已落地特性（v3.0.0）
 
 ```mermaid
 flowchart TD
+    Studio["Template Studio · 6"] --> Deck
     Gen["12 份验证输入卡<br/>tools/gen_v1_validation_matrix.py"] --> IO
     Deck[".k + dynain / .inp / .msh"] --> IO["预检与解析<br/>src/io"]
     IO --> Core["实体、壳、梁索、离散与刚体<br/>材料、CBIS、接触、载荷<br/>src/common"]
@@ -160,6 +171,8 @@ flowchart TD
     Scalars --> Implicit
     Implicit --> Output
     Implicit --> Eigen["eigout · CSV · d3eigv"]
+    Output --> View["WebGL2 / Canvas 2D · XYZ · PNG"]
+    Eigen --> View
     Output --> Check["R12 对照与同精度后端对比<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
@@ -536,6 +549,7 @@ OpenExplicit/
 
 完整技术进展见 [ROADMAP.md](ROADMAP.md)：
 
+- [x] **M0** 用 [CUDA 冒烟测试](check.cu)检查编译和设备执行。
 - [x] **M1 · 线弹性显式内核与双后端地基**：更新拉格朗日 Hex8、精确体积刚度沙漏、`X0 + u` 防单精度吃步、`CPU / CUDA` × `Gather / Atomic` 四方对账。
 - [x] **M2 · 非线性历史状态与无损断点续算**：混合硬化 J2 弹塑性、客观 Jaumann 率与背应力张量、逐比特无损二进制 Checkpoint/Restart。
 - [x] **M3 · 钢筋混凝土非线性损伤、梁固耦合与百万单元结构推覆**：K&C 三强度面混凝土 + 压实 EOS + 侵蚀 + 15 槽 `dynain`、6-DOF 4-IP Hughes-Liu 钢筋梁 + `CBIS` 浸入动量耦合、`RZ` 自由刚性加载板双向摩擦接触、三工况受损 RC 柱与 `120 万` 单元实产爆后桥墩 GPU 验证。
@@ -550,12 +564,13 @@ OpenExplicit/
 - [x] **M14 / v1.7.0** 支持有限变形橡胶、两种泡沫、分层复合壳和脆性损伤。
 - [x] **M15 / v1.9.0** 支持实体热力双向耦合、饱和土有效应力、孔压消散与场变量续算。
 - [x] **M16 / v2.0.0** 增加可选 CUDA 插件、桌面工作站、硬件探测、内存估算和三平台发布流程。
+- [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 - [x] **M18 / v2.2.0** 增加 [Abaqus、Gmsh 读卡和 CFL 体检](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。
 - [x] **M19 / v2.3.0** 增加[弧长法与多步长子循环](STRUCTURAL.md#m19-arc-length-and-subcycling)。
 - [x] **M20 / v2.5.0** 增加[结果回放、曲线对账、DOE 与 Python SDK](STRUCTURAL.md#m20-post-processing-and-automation)。
 - [x] **M21 / v2.6.0** 新增[五组 R12 回归和 Metal 混合实体、CSCM 与面载荷](STRUCTURAL.md#m21-r12-regression-and-metal-v2)。
 - [x] **M22 / v2.8.0** 增加[Abaqus 两步分析、Rayleigh 阻尼、SRSS/CQC、FRF 和 CUDA 子循环](STRUCTURAL.md#m22-preload-damping-and-frequency-response)。
-- [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
+- [x] **M23 / v3.0.0** 增加[WebGL2 视口、XYZ 剖切、透明 PNG 与六类参数化模板](STRUCTURAL.md#m23-engineering-workstation)。
 
 ---
 

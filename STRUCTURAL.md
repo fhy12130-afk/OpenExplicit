@@ -2,6 +2,8 @@
 
 The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit solid subset](#m21-r12-regression-and-metal-v2). The CLI uses the structural solver for `--rc-column` and `--deck`.
 
+[M23 engineering workstation](#m23-engineering-workstation) connects six deck generators, preflight, simulation and true-scale inspection. The [24 milestones from M0 to M23](ROADMAP.md) cover the solver and Desktop. The [release workflow](.github/workflows/release.yml) targets Windows x64 MSI, macOS arm64 DMG and Linux x64 AppImage and DEB.
+
 See [M22 preload, damping and frequency response](#m22-preload-damping-and-frequency-response) for two-step Abaqus analyses, seismic envelopes, harmonic sweeps and CUDA Gather subcycling.
 
 See [M21 R12 regression and Metal v2](#m21-r12-regression-and-metal-v2) for the five reference decks and the Apple GPU capability matrix.
@@ -12,7 +14,7 @@ See [M19 continuation and multi-rate integration](#m19-arc-length-and-subcycling
 
 See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
 
-## v2.8.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v3.0.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -1469,7 +1471,7 @@ The [Rust preview](desktop/src-tauri/src/d3plot_preview.rs) and [Python reader](
 - Transient coordinates are already deformed. The preview uses the stored positions and derives displacement by subtracting the reference once. SP positions can lose small differences when a large coordinate offset is present. Select `--d3plot-prec dp` when this matters. Riks uses cumulative arc length as the output clock. Desktop recognizes this via the run's `summary.json`.
 - The first six solid and middle-surface shell values give Cauchy stresses. The displayed von Mises stress is the square root of half the sum of the three squared pairwise normal-stress differences plus three times the sum of squared shear stresses. Slot 6 carries effective plastic strain or a material-specific scalar. Beam resultants have different dimensions and are omitted from these ranges. The displacement legend covers all nodes. Faces use mean nodal magnitudes.
 - For `d3eigv`, the clock holds frequency or buckling load factor. The CLI writes a DP family with the normalized vector added to the reference positions. Desktop uses the sibling `eigout.csv` header to choose Hz or λ. If the header is unavailable the quantity stays unclassified. The Rust frame API accepts a multiplier on the stored mode vector. The player requests unit gain once per mode and normalizes by the largest nodal vector norm for display. For diagonal D and slider fraction a, peak travel is aD (default 0.05D) and the phase factor is sin(2πφ). A zero translational mode stays fixed. The color field is the original modal magnitude.
-- Desktop samples at most 18,000 faces, lines and points after computing full-field extrema. Its binary preview checks a 1 GiB estimated decoded mesh budget and indexes at most one million frames. Manual limits affect the color mapping alone. Hidden cells and unsampled values remain in the reported true data range.
+- Desktop computes full-field extrema before [surface sampling](#m23-engineering-workstation). WebGL2 requests 150,000 logical faces, lines and points. Canvas 2D defaults to 18,000. Its binary preview checks a 1 GiB estimated decoded mesh budget and indexes at most one million frames. Manual limits affect the color mapping alone. Hidden cells and unsampled values remain in the reported true data range.
 
 ### Comparable histories
 
@@ -1608,3 +1610,34 @@ The environment variable makes missing CUDA hardware or a CPU-only build a test 
 The [device implementation](src/gpu/structural_gpu.cu) shares the [dyadic planner](src/common/subcycling.hpp) with CPU Gather. FP32 and FP64 use caps 2, 4, 8 and 16. Tier element, node and interface index lists are uploaded on classification changes. The GPU holds corner forces, velocities and interface impulses through the nested Verlet steps. Synchronization occurs at macro boundaries and output points. Single-rate runs omit the tier workspaces. Desktop disables the option for Metal and Atomic. Rebuild both CLI and optional CUDA plugin from this release because their shared C++ object layouts use ABI 3.
 
 `eval_savings_pct` compares element evaluations to updating every active element on every fine tick. At cap 2 every live element still runs at least every other tick, so the theoretical ceiling is 50% and fine elements lower it further. Ratios 4 and above can exceed 60% on sufficiently graded meshes. Measure runtime separately on the target GPU, including the cost of launches and output.
+
+## M23 Engineering workstation
+
+### Parametric input and verification
+
+[Template Studio](desktop/src/templates.ts) emits self-contained SI decks. The generator rejects nonfinite values, invalid section dimensions and unsupported choices before meshing. Adjustable column and rod meshes are limited to 100,000 elements. The preview counts the actual one-based node and element records. Keyword node sets use at most eight IDs per line. The [native writer and integration tests](desktop/src-tauri/src/templates.rs) use the same deck strings as the editor.
+
+| Model | Inputs and boundary conditions | Default option combinations |
+|---|---|---:|
+| Column | Hex8 form 2, fixed base, CSCM `*MAT_159` or K&C `*MAT_072R3`. The charge faces the y = 0 surface at mid-height. The pushdown alternative prescribes a downward top displacement. No discrete reinforcement or CBIS. | 4 |
+| Cantilever | Solid rectangle or hollow box with four walls. Clamp x = 0. Static and explicit cases ramp a point load in Z at the tip. Modal extraction requests ten modes. Both readers use the same mesh. | 12 |
+| Taylor rod | Quarter-symmetry copper rod with `*MAT_015` and `*EOS_GRUNEISEN`. The impact end is restrained in Z from the start. The remaining nodes travel toward it. | 1 |
+| Lead-rubber bearing | Two Mooney–Rivlin rubber layers, a 10 mm steel shim and a continuous square `*MAT_024` lead core. Apply compression, then cyclic shear by stroke or force. | 2 |
+| Heated column | `*CONTROL_SOLUTION` 2, isotropic steel conduction and thermal expansion. Four lateral faces exchange heat with a constant-temperature gas by convection and radiation. The column can extend axially. | 1 |
+| Riks | Two-bar Mises arch or J2 column in tension with descending yield stress. Keyword NSOLVR 9 and Abaqus `*STATIC, RIKS` use corresponding arc increments and step limits. | 4 |
+
+The column and explicit beam use the solid subset shared by CPU, CUDA and Metal v2 FP32. Taylor uses the CPU or CUDA material path. Implicit CUDA support concerns specific solver operations as described under [M12](#m12-implicit-analysis-and-phase-transfer). Use CPU for the modal and continuation examples. The default Riks parameters reproduce small-scale teaching models. Load normalization, arc size and convergence require review after changing stiffness or units.
+
+**Generate & Add to Queue** creates a fresh `<slug>-<timestamp>` folder under the selected directory or the default `OpenExplicit/Runs/Templates`. The queue checks keywords and runs mesh quality inspection with an initial VTU. The user starts the solve separately. Rust tests call Node to generate all 24 combinations, check CLI exit status and empty `unsupported_blockers`, compare counts, check mesh orientation and exercise the CPU queue command through normal completion. These checks establish input compatibility at the defaults. They do not validate arbitrary parameter combinations against physical measurements.
+
+### Coordinates, picking and clipping
+
+The [shared geometry code](desktop/src/webgl3d.ts) keeps physical coordinates at **1×**. Only frames carrying `mode_reference` apply the [normalized mode gain](#binary-frames-and-visualization). Camera zoom uses the same scale on each axis. To preserve small variations around a large datum, the renderer subtracts the same floating origin from vertices, camera center and plane position before conversion to Float32.
+
+The Rust commands `read_vtu_preview` and `read_d3plot_frame` accept optional `maxFaces` (default 18,000, capped at 250,000) and `includeVolumes` (default false). WebGL2 requests 150,000 faces before quad triangulation. Priority elements retain every side, including internal faces, even if the requested sample is smaller. An excessive pinned set raises an error. Alive-only rendering shows the surviving side at erosion interfaces. When eroded elements are shown, those internal interfaces are suppressed.
+
+For axis i, position fraction r and displayed world bounds, the plane is `c = min[i] + r (max[i] − min[i])`. With s = +1 normally and −1 for the inverted cut, discard exactly where `s (p[i] − c) > 0`. The boundary remains visible. The [WebGL2 renderer](desktop/src/webglRenderer.ts) uses this rule for both shaded fragments and the depth-tested RGBA8 pick pass. The 24-bit color indexes a face record containing the original element number. Zero denotes background. Red CFL cells occupy a foreground depth range. The [Canvas fallback](desktop/src/canvas3d.ts) clips edges before projection and tests the resulting paths in reverse draw order.
+
+Enabling slicing requests the connectivity of Tet4, Wedge6 and Hex8 solids. Intersections use straight element edges. Filled sections inherit the cell stress and damage or plastic strain. Displacement magnitude is the mean of nodal magnitudes on a surface face or over the parent cell for a filled section. This display does not interpolate a continuous stress solution. Above 250,000 solids the viewer explicitly falls back to surface-only clipping. The `True data` range still includes hidden and unsampled records.
+
+The transparent PNG export re-renders the current view at 2× or 4× resolution and draws the legend at that density. Manual limits add `Clamped [min, max] · True data [lo, hi]` to the on-screen and exported legends. The scale annotation is `1× True Scale` or `Normalized Mode`.

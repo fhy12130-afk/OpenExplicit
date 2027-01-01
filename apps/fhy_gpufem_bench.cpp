@@ -1471,7 +1471,7 @@ int main(int argc, char** argv) {
         : std::string("openexplicit");
     try {
         if (argc==2 && std::string(argv[1])=="--version") {
-            std::cout<<"OpenExplicit 2.8.0\n";
+            std::cout<<"OpenExplicit 3.0.0\n";
             return 0;
         }
         if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {

@@ -1,6 +1,6 @@
 //! Unpacked little-endian structural families, following src/io/d3plot_reader.hpp.
 //! Read the root geometry once. Index only timestamps and seek to one frame per request.
-use crate::vtu_preview::{surface, Mesh, Preview, MAX_FACES};
+use crate::vtu_preview::{surface, Mesh, Preview, PreviewOptions};
 use serde::Serialize;
 use std::{
     fs::{self, File},
@@ -374,7 +374,18 @@ impl Family {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read(&self, index: usize, priority: &[u32], eigen_scale: Option<f64>) -> Result<Preview> {
+        self.read_with_options(index, priority, eigen_scale, PreviewOptions::default())
+    }
+
+    fn read_with_options(
+        &self,
+        index: usize,
+        priority: &[u32],
+        eigen_scale: Option<f64>,
+        options: PreviewOptions,
+    ) -> Result<Preview> {
         let &(number, pos) = self
             .frames
             .get(index)
@@ -454,7 +465,7 @@ impl Family {
                 mode_reference: self.info.is_eigen.then_some(&self.reference),
             },
             priority,
-            MAX_FACES,
+            options,
         )
         .map_err(io::Error::other)
     }
@@ -483,19 +494,26 @@ pub async fn read_d3plot_frame(
     frame_index: usize,
     priority_elements: Vec<u32>,
     eigen_scale: Option<f64>,
+    max_faces: Option<usize>,
+    include_volumes: Option<bool>,
 ) -> crate::Response<Preview> {
     crate::blocking(move || {
         let root = crate::solver::input(path)?;
         let modified = fs::metadata(&root)?.modified()?;
+        let options = PreviewOptions {
+            max_faces,
+            include_volumes: include_volumes.unwrap_or_default(),
+        };
         let mut cache = CACHE.lock().map_err(|_| invalid("Preview lock failed"))?;
         if let Some(f) = cache.as_ref() {
             if f.root == root && f.modified == modified && frame_index < f.frames.len() {
-                return f.read(frame_index, &priority_elements, eigen_scale);
+                return f.read_with_options(frame_index, &priority_elements, eigen_scale, options);
             }
         }
         *cache = None;
         let family = Family::open(root)?;
-        let frame = family.read(frame_index, &priority_elements, eigen_scale)?;
+        let frame =
+            family.read_with_options(frame_index, &priority_elements, eigen_scale, options)?;
         *cache = Some(family);
         Ok(frame)
     })
@@ -650,6 +668,48 @@ mod tests {
                         .unwrap();
                     assert!((p["points"][i][0].as_f64().unwrap() - x).abs() < 1e-14);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn section_connectivity_and_modes_do_not_depend_on_surface_sampling() {
+        let dir = Scratch::new();
+        for name in ["d3plot", "d3eigv"] {
+            let root = dir.0.join(name);
+            fixture(8, false, &root);
+            let read = |limit, include| {
+                let p = tauri::async_runtime::block_on(read_d3plot_frame(
+                    root.to_string_lossy().into_owned(),
+                    1,
+                    vec![],
+                    Some(2.),
+                    limit,
+                    include,
+                ))
+                .unwrap();
+                to_value(p).unwrap()
+            };
+            let p = read(Some(1), Some(true));
+            let full = read(None, None);
+            assert_eq!(p["sampled_count"], 1);
+            assert_eq!(full["sampled_count"], 7);
+            assert_eq!(p["ranges"], full["ranges"]);
+            assert!(full.get("volumes").is_none());
+            assert_eq!(p["volumes"].as_array().unwrap().len(), 2);
+            let cell = &p["volumes"][0];
+            assert_eq!(cell["values"], json!([75f64.sqrt(), 0.125, 0.0625]));
+            assert_eq!(cell["alive"], true);
+            assert_eq!(p["volumes"][1]["alive"], false);
+            let i = cell["nodes"][0].as_u64().unwrap() as usize;
+            assert_eq!(p["points"].as_array().unwrap().len(), 5);
+            if name == "d3eigv" {
+                assert_eq!(p["mode_reference"].as_array().unwrap().len(), 5);
+                assert_eq!(p["mode_reference"][i], json!([0., 0., 0.]));
+                assert_eq!(p["points"][i], json!([0.5, 0., 0.]));
+            } else {
+                assert!(p.get("mode_reference").is_none());
+                assert_eq!(p["points"][i], json!([0.25, 0., 0.]));
             }
         }
     }

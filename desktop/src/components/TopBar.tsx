@@ -1,11 +1,12 @@
-import { Box, Cpu, FilePlus2, FolderPlus, Grid2X2, Import, Moon, Settings2, Sun } from "lucide-react";
+import { Box, Cpu, FilePlus2, FolderPlus, Grid2X2, Import, Moon, PanelsTopLeft, Settings2, Sun } from "lucide-react";
 import { preview } from "../api/tauri";
 import { metalLabel, useText } from "../locale";
 import { metalGpus } from "../queue";
 import type { HardwareInfo, Settings } from "../types";
 
-export default function TopBar({hardware, settings, update, add, configure, bridge, sweep, busy}: {
+export default function TopBar({hardware, settings, update, add, configure, bridge, studio, sweep, busy}: {
   sweep?: () => void;
+  studio: () => void;
   hardware?: HardwareInfo; settings: Settings; update: (patch: Partial<Settings>) => void;
   add: (folder: boolean) => void; configure: () => void; bridge: () => void; busy: boolean;
 }) {
@@ -14,7 +15,8 @@ export default function TopBar({hardware, settings, update, add, configure, brid
   const badge = metal ? metalLabel(metal, t)
     : hardware ? hardware.cpu_cores + " CPU" + (hardware.cuda_available ? " · CUDA" : "") : t("硬件", "Hardware");
   return <header className="topbar row">
-    <div className="brand row"><Box/>OpenExplicit<span className="mono">2.5</span></div>
+    <div className="brand row"><Box/>OpenExplicit<span className="mono">3.0</span></div>
+    <button className="studio-launcher" onClick={studio} disabled={busy}><PanelsTopLeft/>{t("模板工作室", "Template Studio")}</button>
     <button onClick={() => add(false)}><FilePlus2/>{t("添加模型", "Add decks")}</button>
     <button onClick={() => add(true)}><FolderPlus/>{t("批量导入", "Batch folder")}</button>
     <button onClick={bridge} disabled={busy}><Import/>{t("导入 d3dump", "Import d3dump")}</button>

@@ -8,8 +8,18 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
-pub(crate) const MAX_FACES: usize = 18000;
+pub(crate) const MAX_FACES: usize = 18_000;
+// Limits on serialized geometry, independent of the raw input size. Count a
+// quad once, before splitting for the GPU, as in face_count/sampled_count.
+const FACE_LIMIT: usize = 250_000;
+const VOLUME_LIMIT: usize = 250_000;
 const RAW: &[u8] = b"<AppendedData encoding=\"raw\">_";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PreviewOptions {
+    pub max_faces: Option<usize>,
+    pub include_volumes: bool,
+}
 
 #[derive(Serialize)]
 pub struct Preview {
@@ -22,8 +32,25 @@ pub struct Preview {
     #[serde(skip_serializing_if = "Option::is_none")]
     mode_reference: Option<Vec<[f64; 3]>>,
     faces: Vec<Face>,
+    // Only sent for interactive sections. Partial volume connectivity would
+    // create artificial holes, so report an explicit surface-only fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    volumes: Option<Vec<Volume>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    volumes_truncated: bool,
     // Full-resolution, unfiltered ranges for VM stress, damage/epsp, and |u|.
     ranges: [[f64; 2]; 3],
+}
+
+#[derive(Serialize)]
+struct Volume {
+    // VTK order, indexing the same points and mode_reference as the surface.
+    nodes: Vec<usize>,
+    element: u32,
+    alive: bool,
+    values: [f64; 3],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_tensor: bool,
 }
 
 #[derive(Serialize)]
@@ -171,7 +198,11 @@ fn extend(range: &mut [f64; 2], value: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Preview, String> {
+fn parse_with_options(
+    bytes: &[u8],
+    priority_elements: &[u32],
+    options: PreviewOptions,
+) -> Result<Preview, String> {
     let v = Vtu::open(bytes)?;
     let np = number(v.header, "NumberOfPoints")?;
     let nc = number(v.header, "NumberOfCells")?;
@@ -220,7 +251,7 @@ fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Pr
             mode_reference: None,
         },
         priority_elements,
-        max_faces,
+        options,
     )
 }
 
@@ -241,8 +272,9 @@ pub(crate) struct Mesh<'a> {
 pub(crate) fn surface(
     mesh: Mesh<'_>,
     priority_elements: &[u32],
-    max_faces: usize,
+    options: PreviewOptions,
 ) -> Result<Preview, String> {
+    let max_faces = options.max_faces.unwrap_or(MAX_FACES).clamp(1, FACE_LIMIT);
     let Mesh {
         np,
         kinds,
@@ -277,6 +309,7 @@ pub(crate) fn surface(
     let priority: HashSet<_> = priority_elements.iter().copied().collect();
     let mut pinned = Vec::new();
     let mut surface = Vec::new();
+    let mut solid_count = 0;
     for (i, &kind) in kinds.iter().enumerate() {
         let (size, faces) = topology(kind)?;
         if (0..size).any(|j| node(i, j) as usize >= np) {
@@ -290,13 +323,14 @@ pub(crate) fn surface(
         // interior. Still use its keys for culling the neighboring faces.
         if priority.contains(&element(i)) {
             pinned.extend((0..faces.len()).map(|j| (i as u32, j as u8, false)));
-            if pinned.len() > max_faces {
+            if pinned.len() > FACE_LIMIT {
                 return Err("Too many priority element faces for the preview".into());
             }
         }
         if kind < 10 {
             surface.push((i as u32, 0u8, false));
         } else {
+            solid_count += 1;
             for (j, face) in faces.iter().enumerate() {
                 let mut key = [u32::MAX; 4];
                 for (k, &local) in face.iter().enumerate() {
@@ -334,25 +368,26 @@ pub(crate) fn surface(
     if !pinned.is_empty() {
         surface.retain(|&(i, _, _)| !priority.contains(&element(i as usize)));
     }
-    let remaining = surface.len().min(max_faces - pinned.len());
+    // Even a small caller-supplied sample budget must not split a pinned cell.
+    let remaining = surface.len().min(max_faces.saturating_sub(pinned.len()));
+    let sampled_count = remaining + pinned.len();
     let mut result = Preview {
         point_count: np,
         cell_count: nc,
         face_count: surface.len() + pinned.len(),
-        sampled_count: remaining + pinned.len(),
+        sampled_count,
         points: vec![],
         mode_reference: mode_reference.map(|_| vec![]),
-        faces: vec![],
+        faces: Vec::with_capacity(sampled_count),
+        volumes: None,
+        volumes_truncated: options.include_volumes && solid_count > VOLUME_LIMIT,
         ranges,
     };
     let mut remap = HashMap::new();
-    let samples = (0..remaining).map(|sample| surface[sample * surface.len() / remaining]);
-    for (cell, side, exposed) in samples.chain(pinned) {
-        let c = cell as usize;
-        let (_, faces) = topology(kinds[c])?;
-        let mut nodes = Vec::new();
+    let mut vertices = |c: usize, order: &[usize]| {
+        let mut nodes = Vec::with_capacity(order.len());
         let mut displacement = 0.;
-        for &local in faces[side as usize] {
+        for &local in order {
             let vertex = node(c, local) as usize;
             displacement += magnitude(vertex);
             nodes.push(*remap.entry(vertex).or_insert_with(|| {
@@ -363,9 +398,19 @@ pub(crate) fn surface(
                 result.points.len() - 1
             }));
         }
+        (nodes, displacement / order.len() as f64)
+    };
+    let samples = (0..remaining).map(|sample| {
+        let index = (sample as u64 * surface.len() as u64 / remaining as u64) as usize;
+        surface[index]
+    });
+    for (cell, side, exposed) in samples.chain(pinned) {
+        let c = cell as usize;
+        let (_, faces) = topology(kinds[c])?;
+        let (mut nodes, displacement) = vertices(c, faces[side as usize]);
         let fields = scalars(c);
         let [vm, damage] = fields.unwrap_or_default();
-        let values = [vm, damage, displacement / nodes.len() as f64];
+        let values = [vm, damage, displacement];
         let half_quad = nodes.len() == 4;
         let mut emit = |vertices| {
             result.faces.push(Face {
@@ -384,13 +429,40 @@ pub(crate) fn surface(
         }
         emit(nodes);
     }
+    if options.include_volumes && !result.volumes_truncated {
+        let mut cells = Vec::with_capacity(solid_count);
+        for (c, &kind) in kinds.iter().enumerate().filter(|&(_, k)| *k >= 10) {
+            let (size, _) = topology(kind)?;
+            let (nodes, mean) = vertices(c, &[0, 1, 2, 3, 4, 5, 6, 7][..size]);
+            let fields = scalars(c);
+            let [vm, damage] = fields.unwrap_or_default();
+            cells.push(Volume {
+                nodes,
+                element: element(c),
+                alive: alive[c] != 0,
+                values: [vm, damage, mean],
+                no_tensor: fields.is_none(),
+            });
+        }
+        result.volumes = Some(cells);
+    }
     Ok(result)
 }
 
-#[tauri::command]
+#[cfg(test)]
 pub async fn read_vtu_preview(
     path: String,
     priority_elements: Option<Vec<u32>>,
+) -> Result<Preview, String> {
+    read_vtu_preview_with_options(path, priority_elements, None, None).await
+}
+
+#[tauri::command(rename = "read_vtu_preview")]
+pub async fn read_vtu_preview_with_options(
+    path: String,
+    priority_elements: Option<Vec<u32>>,
+    max_faces: Option<usize>,
+    include_volumes: Option<bool>,
 ) -> Result<Preview, String> {
     // Switching frames rapidly must not load several large arrays at once.
     static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -405,7 +477,14 @@ pub async fn read_vtu_preview(
         file.take(len)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        parse(&bytes, &priority_elements.unwrap_or_default(), MAX_FACES)
+        parse_with_options(
+            &bytes,
+            &priority_elements.unwrap_or_default(),
+            PreviewOptions {
+                max_faces,
+                include_volumes: include_volumes.unwrap_or_default(),
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -416,6 +495,16 @@ mod tests {
     use super::*;
     // openexplicit --deck examples/m9_impact.k --steps 120 --vtu m9_impact_120.vtu
     const IMPACT: &[u8] = include_bytes!("../tests/fixtures/m9_impact_120.vtu");
+    fn parse(bytes: &[u8], priority_elements: &[u32], max_faces: usize) -> Result<Preview, String> {
+        parse_with_options(
+            bytes,
+            priority_elements,
+            PreviewOptions {
+                max_faces: Some(max_faces),
+                ..Default::default()
+            },
+        )
+    }
     #[test]
     fn mixed_impact_true_coordinates_and_full_ranges() {
         let p = parse(IMPACT, &[], MAX_FACES).unwrap();
@@ -461,6 +550,128 @@ mod tests {
         assert_eq!(p.faces.iter().filter(|f| f.element == 2).count(), 12);
         assert!(p.faces.iter().any(|f| f.element != 2));
     }
+
+    #[test]
+    fn gpu_budget_increases_capacity_without_changing_extrema() {
+        const N: usize = 150_001;
+        let kinds = vec![1; N];
+        let alive = vec![1; N];
+        let read = |max_faces| {
+            surface(
+                Mesh {
+                    np: N,
+                    kinds: &kinds,
+                    alive: &alive,
+                    element: &|i| i as u32 + 1,
+                    node: &|i, _| i as u32,
+                    point: &|i| [i as f64, 0., 0.],
+                    magnitude: &|i| i as f64,
+                    scalars: &|i| Some([i as f64, -(i as f64)]),
+                    mode_reference: None,
+                },
+                &[],
+                PreviewOptions {
+                    max_faces,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let default = read(None);
+        let gpu = read(Some(150_000));
+        assert_eq!(default.sampled_count, 18_000);
+        assert_eq!(gpu.sampled_count, 150_000);
+        assert_eq!(gpu.face_count, N);
+        assert!(gpu.faces.iter().all(|face| face.element < N as u32));
+        assert_eq!(gpu.ranges, default.ranges);
+        assert_eq!(
+            gpu.ranges,
+            [[0., 150_000.], [-150_000., 0.], [0., 150_000.]]
+        );
+    }
+
+    #[test]
+    fn large_hex_grid_keeps_eroded_interfaces_and_buried_quality_cell() {
+        const NX: usize = 100;
+        const NY: usize = 100;
+        const NZ: usize = 11;
+        const NC: usize = NX * NY * NZ;
+        const NP: usize = (NX + 1) * (NY + 1) * (NZ + 1);
+        const ROW: usize = NX + 1;
+        const SLAB: usize = ROW * (NY + 1);
+        const VOID: usize = 5 * NX * NY + 50 * NX + 50;
+        const PIN: u32 = VOID as u32 + 10;
+        let mut alive = vec![1; NC];
+        alive[VOID] = 0;
+        let p = surface(
+            Mesh {
+                np: NP,
+                kinds: &vec![12; NC],
+                alive: &alive,
+                element: &|i| i as u32 + 1,
+                node: &|i, j| {
+                    let base = i % NX + (i / NX % NY) * ROW + (i / (NX * NY)) * SLAB;
+                    (base + [0, 1, ROW + 1, ROW][j % 4] + j / 4 * SLAB) as u32
+                },
+                point: &|i| {
+                    [
+                        (i % ROW) as f64,
+                        (i / ROW % (NY + 1)) as f64,
+                        (i / SLAB) as f64,
+                    ]
+                },
+                magnitude: &|_| 0.,
+                scalars: &|i| Some([1., f64::from(i == VOID)]),
+                mode_reference: None,
+            },
+            &[PIN],
+            PreviewOptions {
+                max_faces: Some(150_000),
+                include_volumes: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.face_count, 2 * (NX * NY + NX * NZ + NY * NZ) + 6 + 6);
+        assert_eq!(p.sampled_count, p.face_count);
+        assert_eq!(p.faces.iter().filter(|f| f.exposed).count(), 12);
+        assert_eq!(p.faces.iter().filter(|f| f.element == PIN).count(), 12);
+        assert_eq!(p.ranges[1], [0., 1.]);
+        assert_eq!(p.points.len(), NP);
+        let cells = p.volumes.unwrap();
+        assert_eq!(cells.len(), NC);
+        assert!(!cells[VOID].alive);
+    }
+
+    #[test]
+    fn vtu_sections_share_points_and_preserve_priority_beyond_budget() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/m9_impact_120.vtu"
+        );
+        let p = tauri::async_runtime::block_on(read_vtu_preview_with_options(
+            path.into(),
+            Some(vec![2]),
+            Some(1),
+            Some(true),
+        ))
+        .unwrap();
+        assert_eq!(p.sampled_count, 6);
+        assert_eq!(p.faces.len(), 12);
+        assert!(p.faces.iter().all(|f| f.element == 2));
+        let full = parse(IMPACT, &[], MAX_FACES).unwrap();
+        assert_eq!(p.ranges, full.ranges);
+        assert!(full.volumes.is_none() && !p.volumes_truncated);
+        let cells = p.volumes.unwrap();
+        assert_eq!(cells.len(), 4);
+        assert_eq!(p.points.len(), 21);
+        assert_eq!(cells.iter().map(|c| c.nodes.len()).sum::<usize>(), 28);
+        let target = cells.iter().find(|c| c.element == 2).unwrap();
+        for f in &p.faces {
+            assert!(f.nodes.iter().all(|n| target.nodes.contains(n)));
+            assert_eq!(f.values[..2], target.values[..2]);
+        }
+    }
+
     #[test]
     fn fp32_sidecar_fields_use_double_precision_points() -> Result<(), String> {
         let Some(cli) = std::env::var_os("OPENEXPLICIT_TEST_CLI") else {

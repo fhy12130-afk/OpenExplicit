@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.8.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v3.0.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -23,6 +23,16 @@
 OpenExplicit is a C++17 implicit and explicit finite element solver for impact, blast loads and residual capacity analysis. It reads [LS-DYNA, Abaqus and Gmsh inputs](STRUCTURAL.md). Multi-core CPU and CUDA GPU execution share [element, constitutive, coupling and contact code](src/common/). A CPU build needs only CMake and a C++17 compiler.
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
+
+## M23 · OpenExplicit Desktop v3.0 engineering workstation
+
+[24 milestones from M0 through M23](ROADMAP.md) span the first CUDA smoke test to an integrated [Desktop workflow](desktop/README.md) for structural, impact, seismic and thermal analysis.
+
+1. In **Template Studio**, choose a concrete column under blast or compression, cantilever or box girder, Taylor rod, lead-rubber bearing, fire-exposed column or Riks arch or softening column. Edit parameters and review the cards, mesh counts and supported backends. Beam and Riks templates write either `.k` or `.inp`.
+2. **Generate & Add to Queue** saves an isolated deck and runs `--check-deck` and `--mesh-quality`. The default concrete column uses solids only, compatible with multi-core CPU, CUDA and Apple Silicon Metal v2 FP32. See [model assumptions and limits](STRUCTURAL.md#m23-engineering-workstation).
+3. Under **Artifacts & preview**, slice along X, Y or Z and pick a surface or section to read its element ID and field value. Native WebGL2 uses no external 3D library and falls back to Canvas 2D. Physical frames stay at **true 1× deformation**. A manual color range displays the clamped limits and true extrema on screen and in **2× / 4× transparent PNGs**.
+
+The [release matrix](https://github.com/fhy12130-afk/OpenExplicit/releases) targets Windows x64 (MSI), macOS arm64 (DMG) and Linux x64 (AppImage and DEB). Check each release for published files and checksums.
 
 ## M22 · Preload, seismic response and CUDA subcycling (v2.8.0)
 
@@ -70,7 +80,7 @@ OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
 
 ## M20 · Playback, curve comparison and parameter sweeps
 
-[Desktop 2.6](desktop/README.md) plays multi-volume `d3plot` histories at **true 1× deformation**, exposing live interior faces after erosion. Select `d3eigv` to animate a normalized mode. Only modes have a visual amplitude control. Manual color limits display the chosen range alongside the original full-field extrema.
+[Desktop 3.0](desktop/README.md) plays multi-volume `d3plot` histories at **true 1× deformation**, exposing live interior faces after erosion. Select `d3eigv` to animate a normalized mode. Only modes have a visual amplitude control. Manual color limits display the chosen range alongside the original full-field extrema.
 
 **Curve Compare** overlays CSV or LS-DYNA ASCII histories by entity and column. Inspect peak error, RMSE, NRMSE, maximum absolute error and impulse error, then export CSV or SVG. **DOE sweep** generates up to 100 cases from one or two numeric parameters in the main deck, queues each for preflight and writes `doe_summary.csv` after all cases finish.
 
@@ -142,10 +152,11 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.8.0)
+## Architecture & Features (v3.0.0)
 
 ```mermaid
 flowchart TD
+    Studio["Template Studio · 6"] --> Deck
     Gen["12 validation decks<br/>tools/gen_v1_validation_matrix.py"] --> IO
     Deck[".k + dynain / .inp / .msh"] --> IO["Preflight and parsing<br/>src/io"]
     IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
@@ -160,6 +171,8 @@ flowchart TD
     Scalars --> Implicit
     Implicit --> Output
     Implicit --> Eigen["eigout · CSV · d3eigv"]
+    Output --> View["WebGL2 / Canvas 2D · XYZ · PNG"]
+    Eigen --> View
     Output --> Check["R12 checks and same-precision backend comparisons<br/>test_m10_v1_validation"]
     Ref["SCNet R12.1-190"] --> Check
 ```
@@ -413,6 +426,7 @@ python3 tools/gen_m3d_rc_column_deck.py --preset pre_damaged --out rc_predamaged
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md) for details:
+- [x] **M0** checks the CUDA build and device with a [smoke test](check.cu).
 - [x] **M1**: Updated-Lagrangian Hex8, exact-volume FB stiffness hourglass, `X0 + u` FP32 shift invariance, `CPU / CUDA` × `Gather / Atomic` parity.
 - [x] **M2**: Mixed-hardening J2 elastoplasticity, objective Jaumann integration, bit-exact binary checkpoint/restart.
 - [x] **M3**: K&C three-surface concrete damage + tabulated compaction EOS + erosion + 15-slot `dynain`, 6-DOF 4-IP Hughes-Liu rebar beams + `CBIS` coupling, `RZ` rigid-plate frictional contact, R12-verified RC column presets, and `1.20M`-element production bridge-pier GPU validation.
@@ -427,12 +441,13 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M14 / v1.7.0** adds finite-strain rubber, two foams, layered composite shells and brittle damage.
 - [x] **M15 / v1.9.0** adds thermal and Biot coupling for solids, with scalar histories and restart.
 - [x] **M16 / v2.0.0** adds the optional CUDA plugin, desktop workbench, hardware inventory, memory estimates and three-platform release workflow.
+- [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 - [x] **M18 / v2.2.0** adds [Abaqus and Gmsh readers and CFL diagnostics](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics).
 - [x] **M19 / v2.3.0** adds [arc length and multi-rate subcycling](STRUCTURAL.md#m19-arc-length-and-subcycling).
 - [x] **M20 / v2.5.0** adds [playback, curve comparison, DOE and the Python SDK](STRUCTURAL.md#m20-post-processing-and-automation).
 - [x] **M21 / v2.6.0** adds [five R12 regressions and Metal mixed solids, CSCM and surface loads](STRUCTURAL.md#m21-r12-regression-and-metal-v2).
 - [x] **M22 / v2.8.0** adds [Abaqus preload, Rayleigh damping, SRSS/CQC, FRF and CUDA subcycling](STRUCTURAL.md#m22-preload-damping-and-frequency-response).
-- [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
+- [x] **M23 / v3.0.0** adds [WebGL2, XYZ sections, transparent PNGs and six parametric templates](STRUCTURAL.md#m23-engineering-workstation).
 
 ---
 

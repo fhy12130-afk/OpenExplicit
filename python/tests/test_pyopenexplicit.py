@@ -26,7 +26,7 @@ class SolverTests(unittest.TestCase):
         self.tmp = Path(tmp.name)
 
     def test_preflight(self):
-        self.assertEqual(oe.__version__, "2.8.0")
+        self.assertEqual(oe.__version__, "3.0.0")
         self.assertEqual(oe.find_solver(oe.find_solver()), oe.find_solver())
         self.assertGreater(oe.detect_hardware()["cpu_cores"], 0)
         config = EXAMPLES / "m18_gmsh_beam_config.json"

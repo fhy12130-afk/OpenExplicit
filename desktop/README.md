@@ -1,6 +1,8 @@
-# OpenExplicit Desktop 2.8.0
+# OpenExplicit Desktop 3.0.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
+
+M23 将结构、冲击、抗震和热力分析接入同一个工作站。[M0–M23 的 24 个里程碑](../ROADMAP.md)记录了求解器、输入格式和验证范围。[发布流程](../.github/workflows/release.yml)生成 Windows x64 MSI、macOS arm64 DMG 和 Linux x64 AppImage / DEB。
 
 ## 第一次运行
 
@@ -9,11 +11,37 @@
 3. 展开支持和兼容忽略列表。阻塞项会禁止运行，点击可查看源文件中的原始行和上下文。修改输入后重新检查。预检不能保证求解收敛或所有引用有效。
 4. 选 CPU、NVIDIA GPU、Apple GPU 或 SSH，再选精度、装配和输出。内存栏显示**本机**最近一次探测的可用量，黄色表示估算值超出预算。可手动刷新。隐式分解、接触和材料历史可能显著增加峰值。多个 GPU 的信息可在设置中查看，求解器使用首个可用设备。
 5. 运行单个作业或启动队列。队列按顺序等待预检、跳过阻塞和失败项。暂停派发只影响后续作业。切换到实时监测可暂停当前求解。进度按累计步数或终止时间计算，ETA 为按运行进度外推的估计。
-6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览仅提供模拟数据。
+6. 每个作业写到系统文档目录下独立的 `OpenExplicit/Runs/oe-…` 目录，无法定位文档目录时使用应用本地数据目录。结果页可刷新、打开目录、启动 ParaView 或 LS-PrePost。外部程序在设置中指定，也可由 PATH 查找。浏览器预览可生成并下载输入卡，任务队列采用模拟数据。
+
+## 模板工作室 / Template Studio
+
+打开顶栏**模板工作室**。左侧切换模型与工况，右侧同步显示卡片、节点数、单元数和后端提示。长度用 m，时间用 s，温度用 K，标有 MPa 的输入会换算成 Pa。请在生成前核对材料、载荷方向、约束和网格。红色校验信息会指出无效输入。
+
+| 模板 | 格式 | 主要选项 |
+|---|---|---|
+| RC 柱爆炸 / 轴压 | `.k` | CSCM 或 K&C，TNT 质量与距受载面的爆距，或顶端轴向行程。纯混凝土实体，未离散配筋 |
+| 悬臂梁 / 箱梁 | `.k`、`.inp` | 实心或箱形截面，静力、模态或显式动力，集中力沿 Z 方向 |
+| Taylor 铜杆 | `.k` | 四分之一圆截面，径向和轴向剖分，初速沿 −Z，端面法向受约束 |
+| 铅芯橡胶支座 | `.k` | 铅芯尺寸、橡胶总厚、轴压及水平往复位移或剪力 |
+| 受火柱 | `.k` | 四侧对流与辐射，气体温度、导热、膨胀系数与受火时长 |
+| Riks 弧长追踪 | `.k`、`.inp` | Mises 双杆浅拱或 J2 软化柱，刚度、面积与最大步数 |
+
+点击**生成并加入队列**，输入卡默认写到系统文档目录的 `OpenExplicit/Runs/Templates/<slug>-<timestamp>/`。选择其他目录时，也会在其中新建独立子目录。队列自动执行 `--check-deck` 和 `--mesh-quality` 并导出初始 VTU。核对预检结果后再启动求解。每次计算的输出目录与模板目录分开。
+
+**Generate & Add to Queue** writes the displayed deck, queues it for both checks and opens its preflight panel. Backend badges describe the model's supported routes. The hardware picker reports devices detected locally. The concrete column supports CPU, CUDA and Metal v2 FP32. Review the [assumptions](../STRUCTURAL.md#m23-engineering-workstation) before changing loads or stiffness. The browser demo downloads a deck without running a solver.
+
+## 三维视口 / WebGL2 and Canvas 2D
+
+- 左键拖动旋转，滚轮缩放，右键或 Shift 加左键拖动平移。Home 复位，ISO、XY、XZ 和 YZ 切换标准视角。切换**线框**可查看网格边界。
+- 选择 X、Y 或 Z，拖动**剖切位置**滑块。比例按该轴上包围盒的最小值到最大值计算。勾选**反向**保留另一侧。实体截面按原单元赋值，梁和壳只裁切可见部分。点击后读取 EID 和当前场值。
+- 手动输入 Min 或 Max 时，画布和导出图都会显示 `Clamped [min, max] · True data [lo, hi]`。无效区间会提示并恢复全场映射。只有归一化振型允许视觉缩放。
+- 点击**导出 PNG** 下的 **2×** 或 **4×**，选择保存位置。透明背景上重新绘制当前视角、坐标轴、物理量、单位、刻度、截断说明和比例标记。该倍数只改变图像分辨率。
+
+The GPU viewport is independent of the simulation backend. It uses native WebGL2 with two-sided diffuse shading, a depth buffer and color-ID picking. Use the **2D** switch for the depth-sorted Canvas renderer. A missing or lost GL context also selects 2D. Clip planes and PNG legends are shared. When more than 250,000 solids are present, Desktop warns that slicing clips the surface only.
 
 ## 结果回放 / Timeline and modes
 
-在**预检与配置**勾选 `d3plot`，运行 [冲击算例](../examples/m9_impact.k)。在**结果与预览**选择根文件或任一分卷，拖动进度条查看时间，选择 0.25× 至 2× 调节播放速度。求解过程中点击刷新可重新索引已写完的帧。点击单元读数，取消“仅存活单元”可查看被侵蚀的单元。手动设置色标下限或上限时，`Clamped` 和 `True data` 同时显示，重置为自动即可恢复全范围。
+在**预检与配置**勾选 `d3plot`，运行 [冲击算例](../examples/m9_impact.k)。在**结果与预览**选择根文件或任一分卷，拖动进度条查看时间，选择 0.25× 至 2× 调节播放速度。求解过程中点击刷新可重新索引已写完的帧。点击单元读数，取消“仅存活”可查看被侵蚀的单元。手动设置色标下限或上限时，`Clamped` 和 `True data` 同时显示，重置为自动即可恢复全范围。
 
 运行 [悬臂梁模态算例](../examples/m12_modal.k)，选择 `d3eigv`。进度条选择阶次，播放键让该阶振型正弦往复。振幅默认设为初始包围盒对角线 D 的 5%。振型颜色表示原始振型幅值，显示缩放不改变数值。保留同目录的 `eigout.csv` 可区分频率和屈曲因子。
 
@@ -39,7 +67,7 @@ Choose one or two main-deck parameters, up to 100 combinations. Include trees st
 
 **Preflight & config** runs `--mesh-quality` with the same optional [Gmsh configuration](../GMSH.md) as the solve. The report compares the minimum and median positive CFL steps and flags scaled Jacobians below 0.2 and edge aspect ratios above 10. Each DT2MS card estimates the speedup for 1% or 5% added mass. It displays the negative target step for LS-DYNA. These estimates do not change the deck or job settings. Recheck and inspect again after editing a file.
 
-**Highlight in 3D** opens the temporary initial VTU. The viewer reserves room within the 18,000-face limit for all sides of the selected cells, including buried ones. It draws them last with a red fill and a 2.6 px red outline. Select a row to locate just one EID. Browser demo mode cannot run the inspector.
+**Highlight in 3D** opens the temporary initial VTU. The viewer retains every side of the selected cells during sampling. WebGL2 reserves a foreground depth range for these red cells. Canvas draws them last. Both obey the active section plane. Select a row to locate just one EID. Browser demo mode cannot run the inspector.
 
 ## 显式多步长子循环 / Multi-rate subcycling
 
@@ -73,9 +101,9 @@ Advanced settings select a cumulative step count or an end time in seconds, the 
 
 ### 1× mesh preview
 
-Select an OpenExplicit `.vtu` frame. Drag to orbit, scroll to zoom, click to inspect an element and reset the camera with the circular arrow. The [Rust reader](src-tauri/src/vtu_preview.rs) reads the writer's uncompressed little-endian appended arrays with UInt64 lengths. `Points` already contains `X0 + u`. The camera uses one scale for all three axes. It never reapplies or amplifies displacement.
+Select an OpenExplicit `.vtu` frame. Drag to orbit, scroll to zoom, click to inspect an element and reset the camera with Home. The [Rust reader](src-tauri/src/vtu_preview.rs) reads the writer's uncompressed little-endian appended arrays with UInt64 lengths. `Points` already contains `X0 + u`. The camera uses one scale for all three axes. It never reapplies or amplifies displacement.
 
-The preview removes shared solid faces and exposes live/dead interfaces when filtering eroded cells. It keeps shell edges, beams and points. Colors show cell von Mises stress, damage or equivalent plastic strain, or the mean nodal displacement magnitude on each face. Legend extrema cover the original arrays including eroded cells. The Canvas preview splits quads into triangles, hides their diagonals, sorts by depth and samples up to 18,000 faces, lines or points. Small features can be missed. Open the full PVD in ParaView for detailed inspection, other VTU encodings or individual frames over 1 GiB.
+The preview removes shared solid faces and exposes live/dead interfaces when filtering eroded cells. It keeps shell edges, beams and points. Colors show cell von Mises stress, damage or equivalent plastic strain, or the mean nodal displacement magnitude on each face. Legend extrema cover the original arrays including eroded cells. WebGL2 requests 150,000 logical faces, lines or points. Canvas 2D defaults to 18,000. Sampling precedes splitting the quads and hiding their diagonals. The counter identifies a sampled frame. Small features can be missed. Open the full PVD in ParaView for detailed inspection, other VTU encodings or individual frames over 1 GiB.
 
 ### Import an LS-DYNA dump
 
@@ -90,6 +118,8 @@ The preview removes shared solid faces and exposes live/dead interfaces when fil
 Supply an OpenSSH alias or `user@host` with working noninteractive authentication and a known host key. The host needs a POSIX shell and `openexplicit` on its noninteractive PATH. SSH mode streams a single self-contained `.k` to a new private `~/oe-…` directory, requests the GPU backend and streams JSONL and logs back. Local checkpoints, separate dynain paths and `*INCLUDE` trees are rejected. Hardware readings remain local. Set the required output formats before launch. On completion SCP copies the results tree, including solver defaults and sense-switch files, into the local run directory. Remote files remain for recovery. Check the host after a connection loss before restarting a job.
 
 ## Build from source
+
+The Rust suite requires Node and a real CLI for all 24 Template Studio variants. Build the CLI in `build/` or `build/Release/`, stage it under `src-tauri/resources/` or set `OPENEXPLICIT_TEST_CLI` to its absolute path.
 
 Use Node 22.13+ in the 22.x line, npm, current stable Rust, CMake 3.24+, C++17 and the [Tauri v2 platform prerequisites](https://v2.tauri.app/start/prerequisites/). Run from the repository root on macOS or Linux. On macOS the sidecar includes Metal by default. Set `-DOPENEXPLICIT_ENABLE_METAL=OFF` for a build without it.
 

@@ -35,7 +35,7 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite through M22 including pyopenexplicit
+      - name: Run full solver CTest suite including pyopenexplicit
         shell: bash
         run: |
           ctest --test-dir build -C Release -N -R '^test_m20_pyopenexplicit$' | grep 'Total Tests: 1'
@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python -m pip install './python[hdf5]'
-          python -c 'import pyopenexplicit, h5py, numpy; assert pyopenexplicit.__version__ == "2.8.0"'
+          python -c 'import pyopenexplicit, h5py, numpy; assert pyopenexplicit.__version__ == "3.0.0"'
           ctest --test-dir build -C Release -R '^test_m20_pyopenexplicit$' --no-tests=error --output-on-failure -V
 
       - name: Check Metal target and hardware inventory
@@ -363,6 +363,8 @@ jobs:
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Prepare native libraries and driverless CLI
         run: |
           sudo apt-get update
@@ -381,7 +383,9 @@ jobs:
         working-directory: desktop/src-tauri
         env:
           OPENEXPLICIT_TEST_CLI: ${{ github.workspace }}/portable/openexplicit
-        run: cargo test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
       - name: Check native desktop build
         working-directory: desktop
         run: npm run tauri -- build --no-bundle

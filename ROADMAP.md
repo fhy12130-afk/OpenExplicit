@@ -1,8 +1,12 @@
 # OpenExplicit 演进路线图 (Roadmap)
 
-各里程碑按单元、材料、耦合和整体验证分层记录。CPU 与 CUDA 共用物理内核，具体运行环境及验证范围见[结构求解器手册](STRUCTURAL.md)。
+M0–M23 共 24 个里程碑，按单元、材料、耦合和整体验证分层记录。CPU 与 CUDA 共用物理内核，具体运行环境及验证范围见[结构求解器手册](STRUCTURAL.md)。
 
 ---
+
+## M0 · CUDA 构建与设备检查
+
+- [x] 用 [CUDA 冒烟测试](check.cu)核验编译、设备执行和 CTest 接线。
 
 ## M1 · 线弹性显式内核与跨后端数值地基（已完成 · `v0.1`）
 - [x] 更新拉格朗日单点积分三线性六面体（`Hex8`），双线性面精确体积与精确面法向积分梯度。
@@ -135,3 +139,16 @@
 - [x] 对齐 CSV、TSV 或原生 ASCII 时程，按对象叠加曲线与残差，计算[统一指标](STRUCTURAL.md#m20-post-processing-and-automation)并导出 CSV 和 SVG。
 - [x] 从 LS-DYNA 与 Abaqus 的主文件参数生成最多 100 组一维或二维工况，接入预检与作业队列，自动输出 `doe_summary.csv`。
 - [x] [pyopenexplicit](python/README.md)支持求解、批量运行、原生 d3plot 和 binout 读取，提供可选的 NPZ / HDF5 导出。标准库核心纳入 CTest。
+
+## M21 · R12 实测回归与 Metal GPU v2（`v2.6.0`）
+
+- [x] [五组 R12 参考数据与 Metal v2](STRUCTURAL.md#m21-r12-regression-and-metal-v2)分别覆盖 CPU FP64 结果回归，以及 Apple GPU 上的混合实体、CSCM、K&C 与 ConWep。
+
+## M22 · 预载、抗震反应谱与 CUDA 子循环（`v2.8.0`）
+
+- [x] [Abaqus 两步分析与频域求解](STRUCTURAL.md#m22-preload-damping-and-frequency-response)加入预载继承、Rayleigh 阻尼、SRSS / CQC、FRF 与 CUDA Gather 子循环。
+
+## M23 · 工程工作站（`v3.0.0`）
+
+- [x] [模板工作室](desktop/README.md)生成六类工程输入卡，自动检查关键字与网格质量。Rust 集成测试覆盖 24 个默认组合的写入、预检与求解。
+- [x] [WebGL2 与 Canvas 2D](STRUCTURAL.md#m23-engineering-workstation)共享 1× 物理坐标、XYZ 剖切与色标披露，支持拾取、瓶颈高亮与 2× / 4× 透明 PNG。
