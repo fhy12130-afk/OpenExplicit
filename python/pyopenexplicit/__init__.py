@@ -14,7 +14,7 @@ from .runner import (
     run_doe,
 )
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 __all__ = [
     "Binout",
     "CurveMetrics",

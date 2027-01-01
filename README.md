@@ -8,7 +8,7 @@
 [English](README.en.md) · [演进路线图](ROADMAP.md) · [耦合结构求解器与格式规范](STRUCTURAL.md) · [更新日志](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.5.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.6.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -24,9 +24,37 @@ OpenExplicit 是一个 C++17 隐式与显式有限元求解器。它支持 [LS-D
 
 仓库随附 12 份工程工况的[生成器](tools/gen_v1_validation_matrix.py)。从[快速开始](#快速开始)编译后，可查看[每个工况的实测结果与误差范围](STRUCTURAL.md#m10-validation-matrix)，或用 `--check-deck` 先检查自己的输入卡。
 
+## M21 · R12 实测回归与 Metal GPU v2（v2.6.0）
+
+[五组双精度 R12 实测数据](tests/data/r12_m13_m15_refs.json)来自 ANSYS v221 双进程 MPP 计算。下表列出 OpenExplicit CPU FP64 复算的代表性指标。[完整验收表](STRUCTURAL.md#m21-r12-regression-and-metal-v2)列出全部误差、容差和模型差异。
+
+| 算例 | 指标 | R12 实测 | OpenExplicit | 相对误差 |
+|---|---|---:|---:|---:|
+| [Taylor 铜杆](examples/m13_taylor_jc.k) | 终长比 | 0.670256 | 0.660162 | 1.506% |
+| [桩土 SSI](examples/m13_geotech_ssi.k) | 峰值水平位移 (mm) | 5.16733 | 5.13502 | 0.625% |
+| [铅芯支座](examples/m14_lrb_rubber.k) | 终态内能 (J) | 377.536 | 377.697 | 0.0427% |
+| [CFRP 撞击](examples/m14_cfrp_impact.k) | 撞击体末速 (m/s) | −143.342 | −145.180 | 1.282% |
+| [热膨胀杆](examples/m15_thermal_bar.k) | 节点 9 轴向位移 (mm) | 0.601401 | 0.601402 | 0.000232% |
+
+Metal v2 面向 Apple Silicon 上的显式实体模型。五组 R12 回归使用 CPU FP64。Metal 测试另选显式实体算例，逐项核对各自的 CPU FP32 结果。
+
+| 能力 | Metal v2 |
+|---|---|
+| 混合实体 | Hex8 (1/2)、Tet4 (10/13，含节点压力投影)、Wedge6 (15) |
+| 本构 | 弹性、J2、K&C、CSCM（自动或显式参数、率效应、损伤和侵蚀） |
+| 表面与节点 | ConWep、随动压力、无反射边界、点载荷叠加 |
+| 运行 | Gather / Atomic、质量缩放、CPU ↔ Metal FP32 续算 |
+| 仍需其他后端 | 梁壳、接触、刚体、隐式、多物理场、子循环 |
+
+```sh
+./build/openexplicit --backend metal --deck examples/m21_cscm_conwep.k \
+  --d3plot d3plot --binout binout0000 --vtu panel.vtu
+OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
+```
+
 ## M20 · 结果回放、曲线对账与参数扫描
 
-[Desktop 2.5](desktop/README.md) 可直接播放 `d3plot` 分卷，按 **1× 真实坐标**显示变形和侵蚀后露出的内表面。选择 `d3eigv` 可逐阶查看归一化振型。只有振型有视觉振幅控制。手动调整色标时，图例同时标明显示区间和全场原始范围。
+[Desktop 2.6](desktop/README.md) 可直接播放 `d3plot` 分卷，按 **1× 真实坐标**显示变形和侵蚀后露出的内表面。选择 `d3eigv` 可逐阶查看归一化振型。只有振型有视觉振幅控制。手动调整色标时，图例同时标明显示区间和全场原始范围。
 
 在**曲线对账**中选择两份时程的列和对象，叠加 CSV 或 LS-DYNA ASCII，查看峰值、RMSE、NRMSE、最大绝对误差和冲量误差，导出 CSV 或 SVG。**DOE 扫描**从主文件的数值参数生成一维或二维网格，最多 100 组。生成的模型逐个进入预检队列，全部结束后自动输出 `doe_summary.csv`。
 
@@ -80,7 +108,7 @@ cmake --build build_metal --target openexplicit --parallel 4
 ./build_metal/openexplicit --backend metal --deck examples/m17_hex8.k --pvd beam.pvd
 ```
 
-[桌面工作站](desktop/README.md)选择 **Apple GPU (Metal · FP32)** 后会锁定单精度。顶栏的共享显存数值是 Metal 建议工作集大小。Metal 支持弹性、J2 与 K&C 材料的纯 Hex8 显式模型。指定 Metal 时请求 FP64 会报错。含壳、梁、接触或隐式分析的模型可用 `--backend auto` 回退到多线程 CPU。在 10 核 **Apple M5** 真机实测（100,000 个 Hex8 × 500 步，`FP32`，含初始化总耗时）中，弹性 Atomic 达 **`6.47 ns/zone-cycle`**（相对 10 线程 CPU `33.27 ns` 提速 **`5.14×`**），J2 弹塑性 Atomic 达 **`7.32 ns/zone-cycle`**（提速 **`5.03×`**），且与 CPU `FP32` 检查点无损双向接续。详见[适用范围、跨后端续算与实机测试](STRUCTURAL.md#m17-apple-silicon-metal)。
+[桌面工作站](desktop/README.md)选择 **Apple GPU (Metal · FP32)** 后会锁定单精度。顶栏的共享显存数值是 Metal 建议工作集大小。Metal v2 支持上述混合实体与载荷。指定 Metal 时请求 FP64 会报错。含壳、梁、接触或隐式分析的模型可用 `--backend auto` 回退到多线程 CPU。在 M17 的 10 核 **Apple M5** 真机实测（100,000 个 Hex8 × 500 步，`FP32`，含初始化总耗时）中，弹性 Atomic 达 **`6.47 ns/zone-cycle`**（相对 10 线程 CPU `33.27 ns` 提速 **`5.14×`**），J2 弹塑性 Atomic 达 **`7.32 ns/zone-cycle`**（提速 **`5.03×`**），且与 CPU `FP32` 检查点无损双向接续。详见[适用范围、跨后端续算与实机测试](STRUCTURAL.md#m17-apple-silicon-metal)。
 
 ## M16 · OpenExplicit Desktop 与便携版求解器
 
@@ -98,7 +126,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 CUDA 动态加载默认关闭，发布构建开启。若构建时检测到 CUDA，保留与 CLI 同目录的 `openexplicit_cuda.dll` 或 `libopenexplicit_cuda.so`。无可用 GPU 时，动态版将 `--backend gpu` 请求切换到 CPU，保留指定线程数，未指定时使用全部逻辑处理器。详见[探测字段、估算权重和插件兼容边界](STRUCTURAL.md#m16-portable-backend-and-inspection)。
 
-## 核心架构与已落地特性（v2.5.0）
+## 核心架构与已落地特性（v2.6.0）
 
 ```mermaid
 flowchart TD
@@ -107,7 +135,7 @@ flowchart TD
     IO --> Core["实体、壳、梁索、离散与刚体<br/>材料、CBIS、接触、载荷<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
-    Core --> Metal["Metal · 显式 Hex8<br/>FP32"]
+    Core --> Metal["Metal v2 · 显式混合实体<br/>FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>动态接续 · JSONL 与运行控制"]
     GPU --> Output
     Metal --> Output
@@ -478,7 +506,7 @@ OpenExplicit/
 │   ├── implicit/                    # 稀疏求解、切线装配、隐式积分、特征值与阶段切换
 │   ├── cpu/                         # 纯 C++17 常驻线程池与多线程显式求解器
 │   └── gpu/                         # CUDA 显式求解与隐式 PCG、Metal 显式求解和内嵌着色器
-├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件 (CPU 20 项，CUDA 或 Metal 各加 1 项)
+├── tests/                           # CTest 自动化物理、耦合、多线程与 I/O 验收套件
 └── tools/                           # 独立验证辅助脚本（生成同网格 LS-DYNA R12 对照 .k 输入卡）
     ├── gen_m1_lsdyna_deck.py
     ├── gen_m2_lsdyna_deck.py
@@ -509,6 +537,7 @@ OpenExplicit/
 - [x] **M18 / v2.2.0** 增加 [Abaqus、Gmsh 读卡和 CFL 体检](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics)。
 - [x] **M19 / v2.3.0** 增加[弧长法与多步长子循环](STRUCTURAL.md#m19-arc-length-and-subcycling)。
 - [x] **M20 / v2.5.0** 增加[结果回放、曲线对账、DOE 与 Python SDK](STRUCTURAL.md#m20-post-processing-and-automation)。
+- [x] **M21 / v2.6.0** 新增[五组 R12 回归和 Metal 混合实体、CSCM 与面载荷](STRUCTURAL.md#m21-r12-regression-and-metal-v2)。
 - [x] **M17 / v2.1.0** 增加 [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) 显式 Hex8 求解和桌面 Apple GPU 选项。
 
 ---

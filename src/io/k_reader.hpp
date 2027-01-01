@@ -954,8 +954,21 @@ class Reader {
                 if (data()) {
                     const bool default_cutoff=blank_column(line,0);
                     const auto b=card();
-                    if (!default_cutoff) g.tval=b[0];
-                    g.et=b[1];
+                    // R12 MAT_173 Card 2 starts with NVOID and NPLANES.
+                    // Its all-default row leaves the natural tensile apex.
+                    if (kind==Kind::MohrCoulomb && b.count==8 && !nonzero(b)) {
+                        if (data()) {
+                            const auto c=card();
+                            for (int i=0;i<c.count;++i)
+                                if (c[i]!=(i==7 ? 1. : 0.))
+                                    throw std::runtime_error("Only default MAT_173 Card 3 is supported");
+                        }
+                    } else {
+                        // Retain the compact OpenExplicit TVAL,ET convention,
+                        // including the distinction between blank and zero.
+                        if (!default_cutoff) g.tval=b[0];
+                        g.et=b[1];
+                    }
                 }
             }
         }

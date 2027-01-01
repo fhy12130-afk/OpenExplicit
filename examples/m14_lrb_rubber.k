@@ -14,14 +14,19 @@ $ Guide both faces of the middle shim at half the top displacement.
 1,2
 *MAT_027
 1,1100,.495,350000,150000
+0,0,0,0,0,0
 *MAT_077_O
-2,1100,.495,2
+$ Direct MU and ALPHA rows (no curve fitting)
+2,1100,.495,0
 700000,-300000
 2,-2
 *MAT_ELASTIC
 3,7850,2.0e11,.3
 *MAT_024
 4,11340,1.6e10,.44,1.0e7,1.0e6
+0,0,0,0,0
+0,0,0,0,0,0,0,0
+0,0,0,0,0,0,0,0
 *PART
 Lower rubber
 1,1,1

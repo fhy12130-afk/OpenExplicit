@@ -35,17 +35,18 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel 4
 
-      - name: Run full CTest suite through M20 including pyopenexplicit
+      - name: Run full CTest suite through M21 including pyopenexplicit
         shell: bash
         run: |
           ctest --test-dir build -C Release -N -R '^test_m20_pyopenexplicit$' | grep 'Total Tests: 1'
+          ctest --test-dir build -C Release -N -R '^test_m21_metal_v2_r12$' | grep 'Total Tests: 1'
           ctest --test-dir build -C Release --output-on-failure -V
 
       - name: Install SDK and verify NPZ and HDF5 round trips
         if: runner.os == 'Linux'
         run: |
           python -m pip install './python[hdf5]'
-          python -c 'import pyopenexplicit, h5py, numpy; assert pyopenexplicit.__version__ == "2.5.0"'
+          python -c 'import pyopenexplicit, h5py, numpy; assert pyopenexplicit.__version__ == "2.6.0"'
           ctest --test-dir build -C Release -R '^test_m20_pyopenexplicit$' --no-tests=error --output-on-failure -V
 
       - name: Check Metal target and hardware inventory

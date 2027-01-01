@@ -100,7 +100,8 @@ void guards() {
     auto rejects=[&](auto add,const std::string& word) {
         auto m=base;
         add(m);
-        check(!metal_supports_structural(m,&why) && why.find(word)!=std::string::npos,word+" guard");
+        check(!metal_supports_structural(m,&why) && why.find("Metal v2 does not support ")==0 &&
+              why.find(word)!=std::string::npos,word+" guard");
         try { solve_metal_structural_fp32(m); }
         catch (const std::invalid_argument& e) {
             check(why==e.what(),word+" inconsistent diagnosis");
@@ -113,9 +114,16 @@ void guards() {
     rejects([](auto& m){m.contacts.resize(1);},"contact");
     rejects([](auto& m){m.implicit.enabled=true;},"implicit");
     rejects([](auto& m){m.multiphysics.pore=true;},"multiphysics");
-    rejects([](auto& m){m.solid.forms={SolidForm::Tet4_1Pt};},"Hex8");
-    rejects([](auto& m){m.cfg.material=MaterialModel::CSCM;},"material");
-    rejects([](auto& m){m.applied.faces.resize(1);},"surface");
+    rejects([](auto& m){m.rigid_bodies.resize(1);},"rigid");
+    rejects([](auto& m){m.cfg.subcycle_max_ratio=2;},"subcycling");
+    rejects([](auto& m){m.cfg.material=MaterialModel::JohnsonCook;},"material");
+    base.cfg.material=MaterialModel::CSCM;
+    base.applied.faces.resize(1);
+    base.applied.blasts.resize(1);
+    for (auto form:{SolidForm::Tet4_1Pt,SolidForm::Tet4_NodalPressure,SolidForm::Wedge6_2Pt}) {
+        base.solid.forms={form};
+        check(metal_supports_structural(base,&why) && why.empty(),"Metal v2 feature guard");
+    }
 }
 
 struct Observer final : StructuralOutput<float> {

@@ -8,7 +8,7 @@
 [简体中文](README.md) · [Roadmap](ROADMAP.md) · [Structural Solver & Deck Spec](STRUCTURAL.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-crimson.svg)](LICENSE)
-![Version](https://img.shields.io/badge/Release-v2.5.0-0ea5e9)
+![Version](https://img.shields.io/badge/Release-v2.6.0-0ea5e9)
 ![C++17](https://img.shields.io/badge/Standard-C%2B%2B17%20%7C%20CUDA%2017-2563eb)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-059669)
 ![Backends](https://img.shields.io/badge/Backends-Multi--Thread%20CPU%20%7C%20CUDA%20%7C%20Metal-7c3aed)
@@ -24,9 +24,37 @@ OpenExplicit is a C++17 implicit and explicit finite element solver for impact, 
 
 The distribution includes a [generator for 12 engineering cases](tools/gen_v1_validation_matrix.py). After the [quick start](#quick-start), compare the [measured results and tolerances](STRUCTURAL.md#m10-validation-matrix) or use `--check-deck` to inspect your own input.
 
+## M21 · Measured R12 results and Metal GPU v2 (v2.6.0)
+
+The [five double-precision R12 references](tests/data/r12_m13_m15_refs.json) come from two-rank ANSYS v221 MPP runs. The table shows one CPU FP64 regression metric per deck. See the [full acceptance table](STRUCTURAL.md#m21-r12-regression-and-metal-v2) for the other checks, limits and model differences.
+
+| Deck | Metric | Measured R12 | OpenExplicit | Relative error |
+|---|---|---:|---:|---:|
+| [Taylor rod](examples/m13_taylor_jc.k) | Final length ratio | 0.670256 | 0.660162 | 1.506% |
+| [Pile and soil](examples/m13_geotech_ssi.k) | Peak horizontal displacement (mm) | 5.16733 | 5.13502 | 0.625% |
+| [Lead-rubber bearing](examples/m14_lrb_rubber.k) | Final internal energy (J) | 377.536 | 377.697 | 0.0427% |
+| [CFRP impact](examples/m14_cfrp_impact.k) | Striker end velocity (m/s) | −143.342 | −145.180 | 1.282% |
+| [Thermal bar](examples/m15_thermal_bar.k) | Node 9 axial expansion (mm) | 0.601401 | 0.601402 | 0.000232% |
+
+Metal v2 runs explicit solid models on Apple Silicon. Separate tests compare its results with CPU FP32 on the same models.
+
+| Capability | Metal v2 |
+|---|---|
+| Mixed solids | Hex8 (1/2), Tet4 (10/13 with nodal pressure projection for 13), Wedge6 (15) |
+| Materials | Elastic, J2, K&C and CSCM with generated or direct parameters, rate effects, damage and erosion |
+| Loads | ConWep, follower pressure, non-reflecting boundaries and superimposed nodal loads |
+| Execution | Gather / Atomic, mass scaling, CPU ↔ Metal FP32 restart |
+| Requires another backend | Beams, shells, contact, rigid bodies, implicit solves, multiphysics and subcycling |
+
+```sh
+./build/openexplicit --backend metal --deck examples/m21_cscm_conwep.k \
+  --d3plot d3plot --binout binout0000 --vtu panel.vtu
+OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
+```
+
 ## M20 · Playback, curve comparison and parameter sweeps
 
-[Desktop 2.5](desktop/README.md) plays multi-volume `d3plot` histories at **true 1× deformation**, exposing live interior faces after erosion. Select `d3eigv` to animate a normalized mode. Only modes have a visual amplitude control. Manual color limits display the chosen range alongside the original full-field extrema.
+[Desktop 2.6](desktop/README.md) plays multi-volume `d3plot` histories at **true 1× deformation**, exposing live interior faces after erosion. Select `d3eigv` to animate a normalized mode. Only modes have a visual amplitude control. Manual color limits display the chosen range alongside the original full-field extrema.
 
 **Curve Compare** overlays CSV or LS-DYNA ASCII histories by entity and column. Inspect peak error, RMSE, NRMSE, maximum absolute error and impulse error, then export CSV or SVG. **DOE sweep** generates up to 100 cases from one or two numeric parameters in the main deck, queues each for preflight and writes `doe_summary.csv` after all cases finish.
 
@@ -80,7 +108,7 @@ cmake --build build_metal --target openexplicit --parallel 4
 ./build_metal/openexplicit --backend metal --deck examples/m17_hex8.k --pvd beam.pvd
 ```
 
-In [Desktop](desktop/README.md), choose **Apple GPU (Metal · FP32)**. The badge shows Metal’s recommended working set in shared RAM. Metal runs explicit Hex8 solid models with elastic, J2 or K&C materials. Use `--backend auto` to allow CPU fallback for unsupported models, including shells, beams, contact and implicit analysis. Explicit Metal requests reject FP64. On a 10-core **Apple M5** (`100,000` Hex8 × `500` steps, `FP32`, wall time including setup), Metal reaches **`6.47 ns/zone-cycle`** (**`5.14×`** vs 10-thread CPU `33.27 ns`) for Elastic Atomic and **`7.32 ns/zone-cycle`** (**`5.03×`**) for J2 Plasticity Atomic, with seamless Metal↔CPU FP32 checkpoint exchange. See [supported features, restart and live GPU tests](STRUCTURAL.md#m17-apple-silicon-metal).
+In [Desktop](desktop/README.md), choose **Apple GPU (Metal · FP32)**. The badge shows Metal’s recommended working set in shared RAM. Metal v2 supports the mixed solids and loads listed above. Use `--backend auto` to allow CPU fallback for unsupported models, including shells, beams, contact and implicit analysis. Explicit Metal requests reject FP64. In the M17 measurements on a 10-core **Apple M5** (`100,000` Hex8 × `500` steps, `FP32`, wall time including setup), Metal reaches **`6.47 ns/zone-cycle`** (**`5.14×`** vs 10-thread CPU `33.27 ns`) for Elastic Atomic and **`7.32 ns/zone-cycle`** (**`5.03×`**) for J2 Plasticity Atomic, with seamless Metal↔CPU FP32 checkpoint exchange. See [supported features, restart and live GPU tests](STRUCTURAL.md#m17-apple-silicon-metal).
 
 ## M16 · OpenExplicit Desktop and portable CLI
 
@@ -98,7 +126,7 @@ cmake --build build_portable --config Release --target openexplicit --parallel 4
 
 Dynamic CUDA loading defaults to OFF for development and is ON in release packaging. Keep the matching `openexplicit_cuda.dll` or `libopenexplicit_cuda.so` alongside the executable. With no usable GPU, the portable CLI handles `--backend gpu` on CPU using the specified thread count or all logical CPUs by default. See [inventory fields, memory weights and plugin compatibility](STRUCTURAL.md#m16-portable-backend-and-inspection).
 
-## Architecture & Features (v2.5.0)
+## Architecture & Features (v2.6.0)
 
 ```mermaid
 flowchart TD
@@ -107,7 +135,7 @@ flowchart TD
     IO --> Core["Solids, shells, beams, cables, discrete and rigid bodies<br/>Materials, CBIS, contact and loads<br/>src/common"]
     Core --> CPU["C++17 ThreadPool<br/>FP64 / FP32"]
     Core --> GPU["CUDA 17<br/>FP64 / FP32"]
-    Core --> Metal["Metal · explicit Hex8<br/>FP32"]
+    Core --> Metal["Metal v2 · mixed solids<br/>FP32"]
     CPU --> Output["d3plot · LSDA · ASCII · VTU/PVD · CSV<br/>Dynamic restart · JSONL + controls"]
     GPU --> Output
     Metal --> Output
@@ -205,7 +233,7 @@ M7 adds quadrilateral and triangular shells, general beam sections, trusses, pre
 M6 adds rate-sensitive steel and concrete, MAT_159 CSCM, ConWep pulses, pressure loads, initial velocities, multi-criterion erosion and absorbing boundaries. Start with the [reinforced concrete panel](examples/m6_rc_panel.k) and review the [unit conventions and R12 comparisons](STRUCTURAL.md#m6-dynamic-materials-and-loads).
 
 - **CPU and CUDA** share the core physics code. The C++17 worker pool (`--threads N|auto`) uses a fixed Gather order across thread counts and lock-free atomic CAS for Atomic assembly. Mechanical-only explicit cycles stay resident on CUDA. Coupled cycles synchronize at scalar solves and can use CUDA SpMV for PCG.
-- **Apple Metal** uses unified memory for nodal fields and element histories. Explicit Hex8 models support Gather and Atomic assembly and FP32 checkpoint exchange with CPU.
+- **Apple Metal** uses unified memory for nodal fields and element histories. Explicit solid models support Gather and Atomic assembly and FP32 checkpoint exchange with CPU.
 - **Large-Coordinate `FP32` Shift Invariance (`X0 + u` Split)**: Separates reference coordinates `X0` from displacements `u` while keeping the step clock and prescribed motion in `FP64`, preventing sub-micron quasi-static increments from being swallowed by `FP32` ULP rounding at meter-scale coordinates (`y = 3.0 m`).
 - **K&C Release III Concrete (`--material kc`), Compaction EOS, Erosion & `dynain` Bridge**: Three-surface (`yield / maximum / residual`) pressure-dependent concrete damage (`40.43 MPa` baseline + auto-scaling for arbitrary `A0 < 0`), Willam-Warnke Lode-angle section, non-associative dilation, crack-band fracture-energy regularization (`wc`), 10-point tabulated compaction EOS, volumetric/principal-strain erosion (`*MAT_ADD_EROSION`), and 15-slot `*INITIAL_STRESS_SOLID` (`NHISV=8, IVEFLG=1`) ASCII import/export.
 - **6-DOF Hughes-Liu Rebar Cage, `CBIS` Coupling & `RZ` Rigid-Plate Frictional Contact**: Corotational 4-fiber circular Hughes-Liu beams (`*INITIAL_STRESS_BEAM` 60-field import and export), immersed Beam-in-Solid (`CBIS`) momentum projection with automatic permanent unbinding upon concrete erosion, 2D-bucketed two-way `SOFT=1` Coulomb frictional contact with `RZ` eccentric plate tilt, global mass damping, physical gravity, selective mass scaling (`DT2MS`), and cross-section force planes.
@@ -386,6 +414,7 @@ See [ROADMAP.md](ROADMAP.md) for details:
 - [x] **M18 / v2.2.0** adds [Abaqus and Gmsh readers and CFL diagnostics](STRUCTURAL.md#m18-mesh-import-and-cfl-diagnostics).
 - [x] **M19 / v2.3.0** adds [arc length and multi-rate subcycling](STRUCTURAL.md#m19-arc-length-and-subcycling).
 - [x] **M20 / v2.5.0** adds [playback, curve comparison, DOE and the Python SDK](STRUCTURAL.md#m20-post-processing-and-automation).
+- [x] **M21 / v2.6.0** adds [five R12 regressions and Metal mixed solids, CSCM and surface loads](STRUCTURAL.md#m21-r12-regression-and-metal-v2).
 - [x] **M17 / v2.1.0** adds [Apple Silicon Metal](STRUCTURAL.md#m17-apple-silicon-metal) for FP32 explicit Hex8 simulations and the Desktop Apple GPU picker.
 
 ---

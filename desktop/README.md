@@ -1,4 +1,4 @@
-# OpenExplicit Desktop 2.5.0
+# OpenExplicit Desktop 2.6.0
 
 [中文主页](../README.md) · [English overview](../README.en.md) · [CLI and deck reference](../STRUCTURAL.md#m16-portable-backend-and-inspection)
 
@@ -49,7 +49,7 @@ The optional selector sends `--subcycle N` to the local CPU solver. A CFL badge 
 
 ## Apple GPU (Metal · FP32)
 
-在 Apple Silicon 上，选中 **Apple GPU (Metal · FP32)** 后精度锁定为 FP32。顶栏的共享显存数值表示 Metal 建议工作集大小，CPU 与 GPU 共用系统内存。预检会同时对照可用内存和建议工作集。Metal 适用于受支持的纯 Hex8 显式模型。含壳、梁、接触或隐式分析的模型请选 CPU。若选项未出现，请在设置中检查求解器路径，并刷新硬件。
+在 Apple Silicon 上，选中 **Apple GPU (Metal · FP32)** 后精度锁定为 FP32。顶栏的共享显存数值表示 Metal 建议工作集大小，CPU 与 GPU 共用系统内存。预检会同时对照可用内存和建议工作集。Metal v2 可运行 Hex8、Tet4 和 Wedge6 混合显式模型，支持 CSCM 和 ConWep。含壳、梁、接触或隐式分析的模型请选 CPU。若选项未出现，请在设置中检查求解器路径，并刷新硬件。
 
 The workbench reads `--detect-hardware --json` from the selected sidecar. Choosing Apple GPU sends `--backend metal --prec fp32`. The badge shows Metal’s recommended working set. The GPU shares the system RAM shown in preflight. Use CPU for FP64, shells, beams, contact and implicit analyses. An unsupported deck selected for Metal produces a solver diagnostic in the console.
 

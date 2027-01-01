@@ -1,0 +1,57 @@
+{
+  "source": "Measured LS-DYNA R12 double precision results supplied with the M21 brief",
+  "solver": "ANSYS v221 lsdyna_mpp_dp_msmpi.exe",
+  "launcher": "mpiexec -n 2",
+  "termination": "Normal termination (all 5 cases)",
+  "units": "SI",
+  "m13_taylor_jc": {
+    "description": "*MAT_015 + *EOS_GRUNEISEN, copper rod impacting a rigid wall at 190 m/s",
+    "t_end": 8.000693661820889e-05,
+    "L_over_L0": 0.6702558938805773,
+    "R_over_R0": 1.8534578198424845,
+    "glstat_kinetic_energy_init": 40.60097093940205,
+    "glstat_kinetic_energy_end": 0.11094967455472463,
+    "glstat_internal_energy_end": 39.69573884617839,
+    "glstat_total_energy_end": 39.80668852073312
+  },
+  "m13_geotech_ssi": {
+    "description": "*MAT_173 Mohr-Coulomb, implicit gravity preload and explicit pile-soil dynamics",
+    "t_end": 0.030013604195017606,
+    "ux_peak_max": 0.005167332382092202,
+    "ux_end_max": 0.0021337646713740638,
+    "uz_peak_min": -0.0009741484913032838,
+    "glstat_kinetic_energy_end": 16.524573442829027,
+    "glstat_internal_energy_end": 152.0139853522714,
+    "glstat_external_work_end": 165.31867653379908
+  },
+  "m14_lrb_rubber": {
+    "description": "*MAT_027 Mooney-Rivlin + *MAT_077_O Ogden + *MAT_024 lead-rubber bearing",
+    "t_end": 0.05,
+    "L_over_L0": 0.9981481481481481,
+    "ux_peak_max": 0.009999999999999986,
+    "glstat_internal_energy_end": 377.5355168649048,
+    "glstat_external_work_end": 377.56006590108836
+  },
+  "m14_cfrp_impact": {
+    "description": "Four-ply *PART_COMPOSITE *MAT_054 plate struck at 150 m/s",
+    "note": "R12 default TFAIL=0 retains degraded shells (64/64 alive). OpenExplicit deletes four failed central shells (60/64 alive). Compare striker vz_end and dz_end.",
+    "t_end": 0.00012073620584982837,
+    "rbdout_global_vz_init": -150.0,
+    "rbdout_global_vz_end": -143.34227617065744,
+    "rbdout_global_dz_end": -0.017434711920456446,
+    "rcforc_fz_abs_max": 661054.1141786115,
+    "glstat_kinetic_energy_init": 12717.0,
+    "glstat_kinetic_energy_end": 11922.365163714878
+  },
+  "m15_thermal_bar": {
+    "description": "Two-way thermal-structural coupling, 300 K initially and 400 K at both ends",
+    "t_end": 20.0,
+    "z5_end": 0.5003007005088423,
+    "z9_end": 1.0006014010176847,
+    "dz9_end": 0.0006014010176846885,
+    "dx2_end": 6.0140101768468845e-05,
+    "T_end_min": 300.2033717600094,
+    "T_end_max": 400.0,
+    "glstat_internal_energy_end": -3.601410108696781e-17
+  }
+}

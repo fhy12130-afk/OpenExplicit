@@ -19,4 +19,5 @@ endfunction()
 
 openexplicit_extract_m17_shader(materials)
 openexplicit_extract_m17_shader(kernels)
+openexplicit_extract_m17_shader(loads)
 target_include_directories(test_m17_metal_gpu PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

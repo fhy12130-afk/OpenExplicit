@@ -1,4 +1,4 @@
-*KEYWORD
+*KEYWORD LONG=S
 *TITLE
 M13 OFHC Cu Taylor impact - quarter rod, 32.4 x 6.4 mm, 190 m/s (SI)
 $ x=0 and y=0 symmetry, z=0 frictionless axial support.
@@ -13,6 +13,7 @@ $ The first plane is initially at rest at the wall.
 1,8960,4.77e10,0,0,0,0,0
 9.e7,2.92e8,.31,.025,1.09,1356,293,1
 383,0,0,0,0,0,0,0
+0,0,0,0,0
 *EOS_GRUNEISEN
 4,3940,1.489,0,0,2.02,.47,0
 1

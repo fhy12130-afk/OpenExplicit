@@ -1,6 +1,8 @@
 # OpenExplicit structural solver
 
-The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit Hex8 subset](#m17-apple-silicon-metal). The CLI uses the structural solver for `--rc-column` and `--deck`.
+The C++17 library entry points are [solve_structural_cpu](src/cpu/structural_cpu.hpp) and [solve_structural_gpu](src/gpu/structural_gpu.hpp). Both accept [StructuralModel<T>](src/common/structural_model.hpp) with `T = float` or `double`. Link `fhy_cpu` or `fhy_gpu` as appropriate. On macOS, `fhy_metal` provides [solve_metal_structural_fp32](src/gpu/metal_backend.hpp) for the [explicit solid subset](#m21-r12-regression-and-metal-v2). The CLI uses the structural solver for `--rc-column` and `--deck`.
+
+See [M21 R12 regression and Metal v2](#m21-r12-regression-and-metal-v2) for the five reference decks and the Apple GPU capability matrix.
 
 See [M20 post-processing and automation](#m20-post-processing-and-automation) for binary layouts, visual scales, metrics and sweeps.
 
@@ -8,7 +10,7 @@ See [M19 continuation and multi-rate integration](#m19-arc-length-and-subcycling
 
 See [M18 mesh import and CFL diagnostics](#m18-mesh-import-and-cfl-diagnostics) for Abaqus, Gmsh and pre-solve inspection.
 
-## v2.5.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
+## v2.6.0 Supported LS-DYNA Keyword & Element Formulation Reference Matrix
 
 This reference covers the structural `--deck` reader. It lists the base keyword spellings in the [classifier](src/io/k_preprocessor.hpp), the fields consumed by the [card reader](src/io/k_reader.hpp) and the formulations available at model assembly. Use consistent units throughout a deck. The examples and output labels assume SI. Material generation and blast calculations have their own unit selectors.
 
@@ -32,7 +34,7 @@ The **`CompatIgnored` list** below is exhaustive. Preflight counts these cards a
 
 | Group | Names or prefixes |
 |---|---|
-| Database metadata | `*DATABASE_TRHIST`, `*DATABASE_TRACER`, `*DATABASE_EXTENT_BINARY` |
+| Database metadata | `*DATABASE_TPRINT`, `*DATABASE_TRHIST`, `*DATABASE_TRACER`, `*DATABASE_EXTENT_BINARY` |
 | Binary output | All names beginning with `*DATABASE_BINARY_` except `*DATABASE_BINARY_D3PLOT`, which supplies a plot interval |
 | Controls | `*CONTROL_ENERGY`, `*CONTROL_OUTPUT`, `*CONTROL_PARALLEL`, `*CONTROL_ACCURACY`, `*CONTROL_SOLID`, `*CONTROL_CONTACT` and all names beginning with `*CONTROL_MPP_` |
 
@@ -44,7 +46,7 @@ Use commas to preserve empty columns or supply fixed-width fields. Most numeric 
 
 | Supported keyword | Card convention and scope |
 |---|---|
-| `*KEYWORD`, `*TITLE`, `*END` | Start the deck, read a title line, close the current file. An included file may end at EOF. |
+| `*KEYWORD`, `*TITLE`, `*END` | Start the deck, read a title line, close the current file. Options such as `LONG=S` and `MEMORY=100M` on the opening line are accepted and ignored. An included file may end at EOF. |
 | `*INCLUDE`, `*INCLUDE_PATH`, `*INCLUDE_PATH_RELATIVE` | One path per line, optionally quoted. Search the including directory first, then added paths in order. A relative `*INCLUDE_PATH` in a child also adds the path relative to the top-level directory. Active include cycles fail. |
 | `*PARAMETER`, `*PARAMETER_LOCAL` | Pairs of typed name and value, e.g. `I PID,3,R stroke,1.2D-3`. Integer assignment truncates. Substitute `&name` or `&-name` after slicing the receiving field. |
 | `*PARAMETER_EXPRESSION`, `*PARAMETER_EXPRESSION_LOCAL` | One typed assignment per line. Operators `+ - * / ** ^`, parentheses, `sin cos tan asin acos atan atan2 sqrt abs exp log min max`. Powers associate to the right. |
@@ -321,7 +323,7 @@ Run `ctest --test-dir build -R test_m14_hyper_foam_composite -V`. The [suite](te
 * The [bearing](examples/m14_lrb_rubber.k) has two 25 mm rubber layers, a 4 mm steel shim and a 40 mm square MAT_024 lead core. The cap shortens the bearing by 0.1 mm, holds the shortening and cycles through ±10 mm. Both faces of the shim follow half the cap displacement horizontally. The measured generalized reaction includes half of both guide reactions. On AppleClang CPU, implicit and explicit work were approximately 371.58 and 371.65 J and secant stiffness was 1.710 MN/m. Full integration eliminates hourglass modes. The dissipation comes from the lead core. Rubber alone is conservative.
 * The [impact deck](examples/m14_cfrp_impact.k) uses a guided 150 m/s striker, clamped edges and a 0/90/90/0 plate. The tests check loss of transverse stress, partial failure and full-ply erosion for both criteria. The cylindrical bending test measures $D_{11}$ with prescribed rotations and independently with applied couples. When $D_{16}$ couples bending and twisting, a second unit-load solution determines the side reactions needed to suppress twist. For the 4 mm plates, quadrilateral and triangular shells give 724.83, 640.94 and 229.35 N m for the unidirectional, symmetric cross-ply and symmetric angle-ply layups. These agree with classical lamination theory to within 0.001% on the AppleClang CPU build. Other cases check foam loading and unloading to 50% compression, crack energy and closure, and byte-for-byte continuation of rubber and impact checkpoints.
 
-These small models exercise the numerical implementation. They have no experimental calibration or external solver validation.
+The [M21 regressions](#m21-r12-regression-and-metal-v2) compare bearing energies and striker motion with R12. These small models have no experimental calibration.
 
 ## M13 materials and equations of state
 
@@ -389,7 +391,7 @@ The numerator includes irreversible deviatoric work, $qd(V^n+V^{n+1})/2$ for Joh
 
 **Soil and Foam.** Supply 2–10 points inline or by LCUR. Either consistent sign of compressive strain is accepted. The solver interpolates nonnegative pressures against absolute table strain. For VCR=0 the maximum of $-\ln J$ anchors the unloading/reloading line of slope KUN. VCR=1 follows the loading curve in compression. PC≤0 bounds the tensile pressure. The deviatoric return enforces $J_2\le\max(0,A_0+A_1p+A_2p^2)$. REF is reserved.
 
-**Mohr–Coulomb.** Ordered principal stresses satisfy $\sigma_1\ge\sigma_2\ge\sigma_3$. The yield function is $(\sigma_1-\sigma_3)+(\sigma_1+\sigma_3)\sin\varphi-2c\cos\varphi$. The flow direction uses $\psi$. The return selects the main plane, either repeated-principal-stress edge or the tensile apex $c\cot\varphi$, then rotates back to global axes. Optional TVAL adds a maximum-principal-stress cutoff. A blank TVAL leaves the natural apex. ET is the cohesion slope against equivalent plastic strain.
+**Mohr–Coulomb.** Ordered principal stresses satisfy $\sigma_1\ge\sigma_2\ge\sigma_3$. The yield function is $(\sigma_1-\sigma_3)+(\sigma_1+\sigma_3)\sin\varphi-2c\cos\varphi$. The flow direction uses $\psi$. The return selects the main plane, either repeated-principal-stress edge or the tensile apex $c\cot\varphi$, then rotates back to global axes. Optional TVAL adds a maximum-principal-stress cutoff. A blank TVAL leaves the natural apex. A complete eight-zero R12 Card 2 also preserves that default and may be followed by the default Card 3 (`0,0,0,0,0,0,0,1`). A compact `0,0` still sets TVAL to zero. ET is the cohesion slope against equivalent plastic strain.
 
 **Drucker–Prager convention.** For this MAT_193 subset the pressure argument is the mean compressive stress. The input angle PHIC is $\varphi$. The smooth return and the apex use
 
@@ -423,7 +425,7 @@ In C++ use `cfg.extended().jc`, `.geo` or `.eos` for optional parameters. Read a
 
 ### M13 verification
 
-Run `ctest --test-dir build -R test_m13_eos_jc_geotech -V`. The [test executable](tests/test_m13_eos_jc_geotech.cpp) runs the examples and a programmatically constructed perforation case. Local AppleClang Release CPU measurements are shown below. These are numerical regression results for the stated meshes and boundary conditions. They do not establish mesh convergence or agreement with experiments or an external solver.
+Run `ctest --test-dir build -R test_m13_eos_jc_geotech -V`. The [test executable](tests/test_m13_eos_jc_geotech.cpp) runs the examples and a programmatically constructed perforation case. Local AppleClang Release CPU measurements are shown below. The [M21 regressions](#m21-r12-regression-and-metal-v2) compare selected Taylor and pile–soil results with R12. Neither set of checks establishes mesh convergence or agreement with experiments.
 
 | Quantity | FP64 | FP32 | Acceptance |
 |---|---:|---:|---|
@@ -1190,7 +1192,7 @@ ctest --test-dir portable -C Release -R test_m16_hardware_plugin --output-on-fai
 ./portable/openexplicit --peek-lines examples/m9_impact.k:42:2
 ```
 
-Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. Without the toolkit, dynamic builds for Linux and Windows can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. CTest registers 22 base tests, plus `cuda_smoke` on CUDA builds or `test_m17_metal_gpu` on Metal builds. Run the entire CUDA suite only with a usable device.
+Use `portable/Release/openexplicit.exe` with a multi-configuration Windows generator. A machine with the toolkit and no GPU needs an explicit architecture such as `-DCMAKE_CUDA_ARCHITECTURES=89`. Without the toolkit, dynamic builds for Linux and Windows can still discover a separately staged matching plugin. The default option is OFF. The original CUDA test executables continue to link `fhy_gpu` directly. CTest registers 23 base tests, plus `cuda_smoke` on CUDA builds or `test_m17_metal_gpu` on Metal builds. Run the entire CUDA suite only with a usable device.
 
 ### Loader and inventory
 
@@ -1261,7 +1263,7 @@ The [M17 cantilever](examples/m17_hex8.k) uses 40 eight-point Hex8 elements and 
 The [C++17 API](src/gpu/metal_backend.hpp) exposes `probe_metal_gpus()`, `metal_gpu_available()`, `solve_metal_bar_fp32` and `solve_metal_structural_fp32`. Call `metal_supports_structural(model, &reason)` on the assembled model to check compatibility. General `--check-deck` success alone cannot establish backend support.
 
 - Explicit Hex8 solids support reduced integration with stiffness hourglass control (`ELFORM=1`, `IHQ=4`) and eight-point integration (`ELFORM=2`). Materials include elastic `MAT_001`, J2 `MAT_003` and `MAT_024` with piecewise and rate options, and K&C `MAT_072R3`. J2 failure strain, native K&C erosion and `MAT_ADD_EROSION` are supported, including partial failure at individual integration points.
-- Supported inputs include SPCs, prescribed motion, nodal and body loads, and global damping. Metal rejects non-Hex8 elements, point masses, rigid bodies, contact, CBIS, segment pressure, blast, non-reflecting boundaries, extended material histories, implicit and modal analysis, and multiphysics. This excludes the built-in RC column presets.
+- Supported inputs include SPCs, prescribed motion, nodal and body loads, and global damping. See [M21](#m21-r12-regression-and-metal-v2) for mixed solids, CSCM, surface loads and current exclusions. This excludes the built-in RC column presets.
 - `MTLResourceStorageModeShared` buffers hold nodal and element fields and histories. Gather uses a fixed CSR corner order. Atomic uses a compare-and-swap loop for FP32 force additions and can vary in the last bits. Command batches run up to 64 steps, limited by CFL updates, sampling and outputs.
 - The host advances the clock in FP64. GPU fields use FP32 with compensated energy accumulation. Reference coordinates and displacements stay separate. The output writer forms `X0 + u` once at physical scale.
 - CPU and Metal use the same FP32 checkpoint format. Keep the mesh and physical inputs unchanged and raise the cumulative step or time target. Split at a step boundary for direct comparisons. Clipping a step at an intermediate end time can change the subsequent grid. The existing `--ipc-jsonl`, `--control-file`, VTU/PVD, d3plot and binout paths use the common output interfaces.
@@ -1272,7 +1274,7 @@ The [C++17 API](src/gpu/metal_backend.hpp) exposes `probe_metal_gpus()`, `metal_
 
 When no device is visible, the test prints `METAL_DEVICE_UNAVAILABLE_SKIP`. The test runs the embedded shader bodies with a serial AppleClang harness. It also uses `xcrun metal` if installed. Otherwise it checks pointer address spaces and atomic signatures through AppleClang’s OpenCL C++ frontend. The host checks cannot establish native Metal compilation, GPU numerical agreement or throughput. Set `OPENEXPLICIT_REQUIRE_METAL=1` for hardware acceptance so a missing device fails the test.
 
-**Apple M5 live hardware measurements** (`OPENEXPLICIT_REQUIRE_METAL=1`, 10-core Apple M5, 16 GB unified memory, `12,124 MiB` recommended Metal working set, `100,000` Hex8 × `500` steps = `50,000,000` zone-cycles, `FP32`, solver wall time including setup):
+**M17 / v2.1.0 Apple M5 live hardware measurements** (`OPENEXPLICIT_REQUIRE_METAL=1`, 10-core Apple M5, 16 GB unified memory, `12,124 MiB` recommended Metal working set, `100,000` Hex8 × `500` steps = `50,000,000` zone-cycles, `FP32`, solver wall time including setup):
 
 | Case | 10-Thread CPU wall / ns·zc⁻¹ | Apple M5 Metal wall / ns·zc⁻¹ | Speedup |
 |---|---:|---:|---:|
@@ -1281,7 +1283,7 @@ When no device is visible, the test prints `METAL_DEVICE_UNAVAILABLE_SKIP`. The 
 | J2 Plasticity · Gather | `1.748 s` / `34.97 ns` | `0.399 s` / `7.97 ns` | `4.39×` |
 | J2 Plasticity · Atomic | `1.841 s` / `36.82 ns` | `0.366 s` / `7.32 ns` | `5.03×` |
 
-All live accuracy checks pass on Apple M5: M1 Elastic Gather (`+3 m` and `+100 m` exact checkpoint byte identity), M2 mixed-hardening J2 (`< 1e-4` full stress/epsp/backstress L2 error; bit-identical Metal→Metal restart; seamless Metal↔CPU FP32 exchange), M3a K&C concrete softening (`< 1e-3`), and mixed `ELFORM=1/2` + `NUMFIP` partial deletion structural decks.
+The M17 checks passed on Apple M5 for M1 Elastic Gather (`+3 m` and `+100 m` exact checkpoint byte identity), M2 mixed-hardening J2 (`< 1e-4` full stress/epsp/backstress L2 error; bit-identical Metal→Metal restart; seamless Metal↔CPU FP32 exchange), M3a K&C concrete softening (`< 1e-3`), and mixed `ELFORM=1/2` + `NUMFIP` partial deletion structural decks.
 
 ## M18 Mesh import and CFL diagnostics
 
@@ -1487,3 +1489,50 @@ An integral has the units of the signal times the abscissa. Only force integrate
 The [Desktop generator](desktop/src-tauri/src/doe.rs) scans main-deck numeric literals in LS-DYNA `*PARAMETER` and `*PARAMETER_LOCAL`, or Abaqus `*PARAMETER`. Select one or two distinct names without the LS-DYNA type prefix. Integer axes require integral samples. The last axis varies fastest. The Cartesian product is limited to 100 cases. Generated decks keep the source directory available to relative includes. Each job has its own preflight result, working directory and terminal status. See [Desktop usage](desktop/README.md) for the summary columns.
 
 The [Python SDK](python/README.md) supports ordered concurrent sweeps and indexed LSDA histories. Its optional NPZ and HDF5 exports preserve geometry, identifiers, original coordinates, displacement, fields and masks for graph construction. HDF5 writes one state at a time. Neither export applies a display transform.
+
+## M21 R12 regression and Metal v2
+
+### Five measured LS-DYNA R12 cases
+
+The [reference file](tests/data/r12_m13_m15_refs.json) preserves the supplied double-precision MPP measurements from ANSYS v221 `lsdyna_mpp_dp_msmpi.exe`, launched with `mpiexec -n 2`. All five reference runs reported normal termination. The [regression](tests/m21_r12.hpp) runs the installed build's CLI preflight and solves each example on CPU in FP64. OpenExplicit stops at the specified deck time. R12 end times in the JSON include any last-step overshoot. Values below are rounded for display. Checks use the full reference precision.
+
+| Case | Metric (SI) | R12 | OpenExplicit FP64 | Absolute relative error | Limit |
+|---|---|---:|---:|---:|---:|
+| [Taylor](examples/m13_taylor_jc.k) | Final L/L₀ | 0.670255894 | 0.660161831 | 1.5060% | 2% |
+| | Final IE (J) | 39.69573885 | 40.11018320 | 1.0441% | 2% |
+| | Initial KE (J) | 40.60097094 | 40.60097094 | <1e−10% | 0.1% |
+| [Pile–soil SSI](examples/m13_geotech_ssi.k) | Maximum ux over all nodes and cycles (m) | 0.00516733238 | 0.00513501732 | 0.6254% | 1.5% |
+| | Final KE (J) | 16.52457344 | 16.19249788 | 2.0096% | 3% |
+| [Lead-rubber bearing](examples/m14_lrb_rubber.k) | Final IE (J) | 377.535517 | 377.696724 | 0.04270% | 0.2% |
+| | External work (J) | 377.560066 | 377.696594 | 0.03616% | 0.2% |
+| [CFRP](examples/m14_cfrp_impact.k) | Striker vz (m/s) | −143.342276 | −145.180025 | 1.2821% | 2% |
+| | Striker dz (m) | −0.017434712 | −0.017592433 | 0.9046% | 1.5% |
+| [Thermal bar](examples/m15_thermal_bar.k) | Minimum temperature (K) | 300.20337176 | 300.20360372 | 0.0000773% | 0.01% |
+| | Node 9 dz (m) | 0.000601401018 | 0.000601402410 | 0.000232% | 0.1% |
+| | Final IE (J) | −3.60141e−17 | 2.60453e−20 | Absolute IE only | <1e−6 J |
+
+R12 retains 64 of 64 degraded shells at default `TFAIL=0`. OpenExplicit deletes four central shells, leaving 60 of 64. The impact check therefore uses striker velocity and displacement. Other recorded quantities, including the Taylor radius ratio and peak contact force, are available for inspection without acceptance limits.
+
+The Taylor deck keeps the original coordinates. The bearing uses the [R12 direct Ogden coefficient rows](https://lsdyna.ansys.com/wp-content/uploads/2025/02/LS-DYNA_Manual_Volume_II_R12.pdf#page=583) with `N=0`. The thermal example models a 1 m long steel bar with a 0.1 m square section, two Hex8 cells and 1 s steps. Its initial temperature is 300 K and both ends are held at 400 K for 20 s. `*DATABASE_TPRINT` is accepted as metadata. OpenExplicit checks temperatures from the computed field. The test uses the supplied R12 results and does not launch a licensed solver.
+
+### Apple Silicon Metal GPU v2 capability matrix
+
+| Component | Supported behavior |
+|---|---|
+| Explicit solids | Mixed Hex8 (ELFORM 1/2), Tet4 (10/13) and Wedge6 (15). The selective Hex8 and wedge rules store eight and two integration points respectively. |
+| Materials | MAT_001, MAT_003/024, MAT_072R3 and MAT_159 on all five forms. CSCM accepts FHWA generation or direct parameters, Rubin Lode dependence, cap return, IRATE 0/1, Gft/Gfc/Gfs softening, ERODE, RECOV and NH/CH. |
+| Applied loads | Point histories, body forces, `*LOAD_SEGMENT[_SET]`, `*LOAD_BLAST_ENHANCED` with `*LOAD_BLAST_SEGMENT[_SET]` and `*BOUNDARY_NON_REFLECTING`. Face traction follows the deformed area and is removed once all owners have eroded. |
+| Integration | Gather or Atomic, CFL, mass scaling, prescribed motions, damping, section and energy output, CPU ↔ Metal FP32 checkpoints. |
+| Outside this backend | FP64, independent EOS and extended material histories, beams, shells, discrete elements, point masses, CBIS, contact, rigid bodies, implicit/modal/buckling solves, multiphysics and subcycling. |
+
+The [driver](src/gpu/metal_driver.hpp) packs the CPU pressure and load topology once. For ELFORM 13, `pressure_project` collects current and reference volumes and velocity divergence. `pressure_finish` reduces them for each (node, material) pair. Both dispatches precede the solid update in the same serial command encoder. The [material kernel](src/gpu/metal_materials.hpp) uses a separate 28-float CSCM history per point and cell summary. A model without CSCM uses a single 16-byte placeholder and a specialized pipeline.
+
+The CPU evaluates [Kingery–Bulmash data](src/common/conwep_blast.hpp) once on the reference geometry. Before each half-kick, [applied_loads](src/gpu/metal_loads.hpp) combines incident and reflected pulses, interpolates point and pressure histories, and evaluates impedance at the current velocity. It processes one active node per thread. Split time values preserve arrival and start offsets. Force evaluation requires no intermediate host readback. Sampling, output and CFL boundaries still end batches.
+
+```sh
+./build/openexplicit --backend metal --deck examples/m21_cscm_conwep.k \
+  --d3plot d3plot --binout binout0000 --vtu panel.vtu
+OPENEXPLICIT_REQUIRE_METAL=1 ctest --test-dir build -R 'test_m(17|21)_' -V
+```
+
+The [M21 test](tests/test_m21_metal_v2_r12.cpp) runs the five CPU regressions on all platforms. Metal builds also execute the embedded shader bodies through ShaderHost. A visible Apple GPU adds native checks and a CLI run that reads back the panel's d3plot, binout and VTU outputs. The M17 test reports the 100,000-cell benchmark. Require a live device for performance measurements. ShaderHost timings cannot establish GPU throughput.

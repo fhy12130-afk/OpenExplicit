@@ -1,4 +1,4 @@
-# pyopenexplicit 2.5.0
+# pyopenexplicit 2.6.0
 
 Use the OpenExplicit CLI from Python 3.9+ or read existing results without the solver. The core package uses only the standard library. Install from the repository root with `python -m pip install ./python`. For an uninstalled checkout, add `python/` to `PYTHONPATH`.
 

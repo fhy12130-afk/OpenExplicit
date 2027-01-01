@@ -152,7 +152,7 @@ void select_backend(Options& o) {
         }
         o.backend = "metal";
         o.precision = "fp32";
-        if (o.post_modal) return fallback_to_cpu(o,"Metal v1 does not support --post-modal");
+        if (o.post_modal) return fallback_to_cpu(o,"Metal v2 does not support --post-modal");
         // Structural support depends on the assembled model. Validate it
         // before loading checkpoints or opening any output files.
         if (!o.structural()) {

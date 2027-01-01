@@ -1,10 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
-project(OpenExplicit VERSION 2.5.0 LANGUAGES CXX)
+project(OpenExplicit VERSION 2.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 enable_testing()
+option(FHY_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+if(FHY_WARNINGS_AS_ERRORS)
+    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+endif()
 set(OPENEXPLICIT_TEST_TIMEOUT 180 CACHE STRING "Per-test timeout in seconds (raise for sanitizer builds)")
 
 include(CheckLanguage)
@@ -89,7 +93,7 @@ set(fhy_tests test_hex8_unit test_m1_bar_5k test_m2_j2_restart test_m3a_concrete
               test_m9_vtu_databases_dynain test_m10_v1_validation test_m11_lsdyna_io_restart
               test_m12_implicit_modal_state test_m13_eos_jc_geotech
               test_m14_hyper_foam_composite test_m15_multiphysics test_m16_hardware_plugin
-              test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit)
+              test_m18_abaqus_gmsh_quality test_m19_riks_subcycling_audit test_m21_metal_v2_r12)
 if(APPLE AND OPENEXPLICIT_ENABLE_METAL)
     enable_language(OBJCXX)
     add_library(fhy_metal STATIC src/gpu/metal_backend.mm)
@@ -108,16 +112,23 @@ foreach(test IN LISTS fhy_tests)
 endforeach()
 
 if(TARGET fhy_metal)
-    foreach(target IN ITEMS openexplicit fhy_gpufem_bench test_m17_metal_gpu)
+    foreach(target IN ITEMS openexplicit fhy_gpufem_bench test_m17_metal_gpu test_m21_metal_v2_r12)
         target_link_libraries(${target} PRIVATE fhy_metal)
     endforeach()
     add_dependencies(test_m17_metal_gpu openexplicit)
     include(tests/m17_shader_host.cmake)
+    target_compile_definitions(test_m21_metal_v2_r12 PRIVATE FHY_ENABLE_METAL=1)
+    target_include_directories(test_m21_metal_v2_r12 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
     target_compile_definitions(test_m17_metal_gpu PRIVATE
         M17_CLI="$<TARGET_FILE:openexplicit>" M17_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")
     set_tests_properties(test_m17_metal_gpu PROPERTIES TIMEOUT 1500)
 endif()
 
+add_dependencies(test_m21_metal_v2_r12 openexplicit)
+target_compile_definitions(test_m21_metal_v2_r12 PRIVATE
+    M21_CLI="$<TARGET_FILE:openexplicit>" M21_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples"
+    M21_REFS="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/r12_m13_m15_refs.json")
+set_tests_properties(test_m21_metal_v2_r12 PROPERTIES TIMEOUT 1500)
 add_dependencies(test_m19_riks_subcycling_audit openexplicit)
 target_compile_definitions(test_m19_riks_subcycling_audit PRIVATE
     M19_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/examples")

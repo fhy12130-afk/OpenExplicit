@@ -6,7 +6,7 @@ M14 normally incident rigid striker on a clamped CFRP plate (SI)
 *CONTROL_TIMESTEP
 0,.55
 *MAT_054
-1,1600,135e9,10e9,0,.02222222222222222
+1,1600,135e9,10e9,0,0.0222222
 5e9,3.8e9,5e9
 0
 0,0,0,0,0,0,0,0
@@ -14,7 +14,7 @@ M14 normally incident rigid striker on a clamped CFRP plate (SI)
 1.1e9,1.5e9,200e6,45e6,80e6,0,0
 *PART_COMPOSITE
 Cross-ply laminate
-1,2,.8333333333333333
+1,2,0.8333333
 1,.0006,0
 1,.0006,90
 1,.0006,90
@@ -24,6 +24,7 @@ Cross-ply laminate
 *MAT_RIGID
 2,7850,2e11,.30
 1,4,7
+0,0,0,0,0,0
 *PART
 Guided striker
 2,2,2

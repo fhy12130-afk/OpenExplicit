@@ -33,7 +33,9 @@ $ Gravity is held through the transition. The pulse acts only in the explicit ph
 *SECTION_SOLID
 1,2
 *MAT_MOHR_COULOMB
-1,1800,2.5e7,.3,,.5235987755982988,3.e4,.17453292519943295
+1,1800,2.5e7,.3,,0.5235988,3.e4,0.1745329
+0,0,0,0,0,0,0,0
+0,0,0,0,0,0,0,1
 *MAT_ELASTIC
 2,2450,3.e10,.2
 *PART

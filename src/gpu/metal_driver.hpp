@@ -27,11 +27,29 @@ inline void unpack_modes(const Modes& h,State<float>& s) {
     for (int k=0;k<4;++k) s.Q[k]=vec(h.q[k]);
 }
 
+inline bool uses_cscm(const SolverConfig& cfg,const std::vector<SolverConfig>& table) {
+    auto cap=[](const auto& law) { return law.material==MaterialModel::CSCM; };
+    return table.empty() ? cap(cfg) : std::any_of(table.begin(),table.end(),cap);
+}
+
+inline float load_scalar(double value) {
+    if (!std::isfinite(value) || std::abs(value)>std::numeric_limits<float>::max() ||
+        (value!=0 && float(value)==0))
+        throw std::invalid_argument("Metal load parameter outside FP32 range");
+    return float(value);
+}
+
+inline MetalTime split_time(double time) {
+    const float hi=load_scalar(time);
+    return {hi,float(time-double(hi))};
+}
+
 // Commands on one serial compute encoder share the same field bindings.
 // No host access to evolving data between dispatches. The driver also runs
 // against the test-only host compiler for device-less macOS CI.
 template<class Backend>
 struct Fields {
+    const bool has_cscm;
     Backend gpu;
     Params p{};
     int nn;
@@ -39,6 +57,9 @@ struct Fields {
     Triple *u,*v,*force,*corner;
     Cell* cells;
     MetalPoint* points;
+    MetalCSCMState* cap=nullptr;
+    Triple* applied_force=nullptr;
+    int ntet=0, ndof=0;
     Modes* modes;
     Motion* motions;
     Diagnostic* db;
@@ -56,7 +77,11 @@ struct Fields {
 
     Fields(const Mesh<float>& mesh,const SolverConfig& cfg,bool corners,bool database,
            const std::vector<SolverConfig>& table={},std::size_t extra=0,std::size_t active=0)
-        :nn(mesh.node_count()) {
+        :has_cscm(uses_cscm(cfg,table)),
+         gpu(has_cscm,std::any_of(mesh.forms.begin(),mesh.forms.end(),
+                                  [](SolidForm form){ return solid_corners(form)!=8; })),
+         nn(mesh.node_count()) {
+        p.nn=nn;
         p.ne=mesh.element_count();
         p.scatter=cfg.assembly==AssemblyMode::Atomic;
         p.corners=corners;
@@ -79,6 +104,14 @@ struct Fields {
         else for (const auto& c:table) materials.push_back(pack_material(c,curves));
         upload(12,materials);
         upload(13,curves);
+        if (has_cscm) {
+            cap=buffer<MetalCSCMState>(16,p.ne+extra);
+            auto* laws=buffer<MetalCSCM>(17,materials.size());
+            for (std::size_t i=0;i<materials.size();++i) {
+                const auto& law=table.empty() ? cfg : table[i];
+                if (law.material==MaterialModel::CSCM) laws[i]=pack_cscm_material(law);
+            }
+        } else gpu.allocate(16,16);
         // Bound scratch for densely prescribed models independently of mesh size.
         if (active) batch_size=std::min(batch_size,std::max(1,int((64u<<20)/(active*sizeof(Motion)))));
         motions=buffer<Motion>(14,active*batch_size);
@@ -89,6 +122,69 @@ struct Fields {
                       {mesh.load_x.empty()?0.f:mesh.load_x[i],mesh.load_y.empty()?0.f:mesh.load_y[i],
                        mesh.load_z.empty()?0.f:mesh.load_z[i]},0,0,mesh.bc[i],-1};
         }
+    }
+
+    void import_point(std::size_t i,const State<float>& h) {
+        points[i]=pack_point(h);
+        if (cap) cap[i]=pack_cscm(h);
+    }
+    void export_point(std::size_t i,State<float>& h) const {
+        unpack_point(points[i],h);
+        if (cap) unpack_cscm(cap[i],h);
+    }
+
+    void setup_pressure(const structural_detail::PressureWorkspace& w) {
+        if (w.tet.empty()) return;
+        ntet=int(w.tet.size());
+        ndof=int(w.nodal.size());
+        upload(18,w.tet);
+        upload(19,w.dof);
+        upload(20,w.ptr);
+        upload(21,w.idx);
+        std::copy(w.reference.begin(),w.reference.end(),buffer<float>(22,ntet));
+        auto* scratch=buffer<Triple>(23,p.scatter ? ndof : ntet);
+        if (p.scatter) std::fill_n(scratch,ndof,Triple{});
+        buffer<Triple>(24,ndof);
+    }
+
+    void setup_loads(const structural_detail::LoadWorkspace& w,const std::vector<BlastPulse>& pulses,
+                     const std::vector<TimePoint>& curves) {
+        if (w.active.empty()) return;
+        p.applied=int(w.active.size());
+        // Workspace::curves also contains prescribed motions and material
+        // tables. Send just the interval referenced by the applied loads.
+        int first=int(curves.size()),end=0;
+        auto include=[&](structural_detail::Curve c) {
+            if (c.begin==c.end) return;
+            first=std::min(first,c.begin);
+            end=std::max(end,c.end);
+        };
+        for (const auto& f:w.faces) include(f.pressure.curve);
+        for (const auto& e:w.entries) include(e.curve);
+        if (!end) first=0;
+        auto* faces=buffer<MetalSurface>(25,w.faces.size());
+        for (const auto& f:w.faces) {
+            const auto& law=f.pressure;
+            *faces++={{f.node[0],f.node[1],f.node[2],f.node[3]},f.count,f.first,f.end,
+                      law.curve.begin-first,law.curve.end-first,law.pulse,split_time(law.start),
+                      load_scalar(law.scale),load_scalar(f.zp),load_scalar(f.zs)};
+        }
+        auto* waves=buffer<MetalBlastPulse>(26,pulses.size());
+        for (const auto& b:pulses)
+            *waves++={split_time(b.arrival),split_time(b.death),load_scalar(b.duration),
+                      load_scalar(b.pr),load_scalar(b.ps),load_scalar(b.br),load_scalar(b.bs),load_scalar(b.cosine)};
+        // One CSR binding holds active nodes, nn+1 offsets and owner indices.
+        auto* next=buffer<int>(27,w.active.size()+w.ptr.size()+w.owners.size());
+        for (const auto* list:{&w.active,&w.ptr,&w.owners})
+            next=std::copy(list->begin(),list->end(),next);
+        auto* data=buffer<MetalTimePoint>(28,end-first);
+        for (int i=first;i<end;++i)
+            *data++={split_time(curves[i].time),load_scalar(curves[i].value)};
+        auto* entries=buffer<MetalLoadEntry>(29,w.entries.size());
+        for (const auto& e:w.entries)
+            *entries++={e.face,e.axis,e.curve.begin-first,e.curve.end-first,load_scalar(e.scale)};
+        applied_force=buffer<Triple>(30,nn);
+        std::fill_n(applied_force,nn,Triple{});
     }
 
     // Read only cell lengths and wave speeds on CFL boundaries. Preserve
@@ -117,10 +213,23 @@ struct Fields {
         if (!(p.dt>0 && std::isfinite(p.dt)))
             throw std::runtime_error("Metal time increment outside FP32 range");
     }
-    void elements() { gpu.dispatch(true,p,p.ne); }
+    void elements() {
+        if (ntet) {
+            gpu.dispatch(Kernel::Project,p,ntet);
+            gpu.dispatch(Kernel::Finish,p,ndof);
+        }
+        gpu.dispatch(Kernel::Solid,p,p.ne);
+    }
+    void loads(double time) {
+        if (!p.applied) return;
+        const auto t=split_time(time);
+        p.load_hi=t.hi;
+        p.load_low=t.low;
+        gpu.dispatch(Kernel::Loads,p,p.applied);
+    }
     void advance(int second) {
         p.second=second;
-        gpu.dispatch(false,p,nn);
+        gpu.dispatch(Kernel::Nodes,p,nn);
     }
 };
 
@@ -142,7 +251,7 @@ void transfer_bar(Fields<Backend>& a,Checkpoint<float>& s,const fhy::Fields<floa
     for (int e=0;e<ne;++e) {
         State<float> h{};
         if constexpr (!Import) {
-            unpack_point(a.points[e],h);
+            a.export_point(e,h);
             unpack_modes(a.modes[e],h);
         }
         auto value=[](auto& field,auto& local) {
@@ -162,6 +271,7 @@ void transfer_bar(Fields<Backend>& a,Checkpoint<float>& s,const fhy::Fields<floa
         value(s.ie[e],h.ie);
         value(s.hg[e],h.hg);
         if (!s.epsp.empty()) value(s.epsp[e],h.epsp);
+        if (!s.cscm.empty()) value(s.cscm[e],h.cscm);
         if (!s.kc_V0.empty()) {
             value(s.kc_lam[e],h.kc.lam);
             value(s.kc_ev_min[e],h.kc.ev_min);
@@ -172,8 +282,8 @@ void transfer_bar(Fields<Backend>& a,Checkpoint<float>& s,const fhy::Fields<floa
             value(s.kc_eta_slope[e],h.kc.eta_slope);
         }
         if constexpr (Import) {
-            a.cells[e]={0,-1,s.alive.empty() || s.alive[e],0,0,0,0,1};
-            a.points[e]=pack_point(h);
+            a.cells[e]={0,-1,s.alive.empty() || s.alive[e],0,1,0,0,0,1};
+            a.import_point(e,h);
             a.modes[e]=pack_modes(h);
         } else if (!s.alive.empty()) s.alive[e]=static_cast<unsigned char>(a.cells[e].live);
     }
@@ -223,8 +333,9 @@ Result bar(const Mesh<float>& m,const SolverConfig& cfg,const Checkpoint<float>*
         state.resize(nn,ne,cfg.deletable());
     }
     double stable;
-    const auto mass=lump_mass(m,Material<float>(cfg),stable,
-                              initial || state.kc_V0.empty() ? nullptr : state.kc_V0.data());
+    std::vector<float> reference(initial ? 0 : state.cscm.size());
+    auto* volumes=!reference.empty() ? reference.data() : state.kc_V0.empty() ? nullptr : state.kc_V0.data();
+    const auto mass=lump_mass(m,Material<float>(cfg),stable,initial ? nullptr : volumes);
     if (!initial) step.stable_dt=stable;
     const double start_step=step.step;
     const auto schedule=output ? output->schedule : OutputSchedule{};
@@ -234,6 +345,8 @@ Result bar(const Mesh<float>& m,const SolverConfig& cfg,const Checkpoint<float>*
     Fields<Backend> a(m,cfg,gather,free_work);
     for (int n=0;n<nn;++n) a.nodes[n].mass=mass[n];
     const auto host=state.host_fields(m,mass.data());
+    if (!reference.empty())
+        for (int e=0;e<ne;++e) host.initialize_cap(e,cfg.cscm,reference[e]);
     transfer_bar<true>(a,state,host);
     if (final_state || output) state.stamp(m,cfg);
     Result result;
@@ -332,7 +445,6 @@ struct HostMap {
 inline void prepare_motion(const structural_detail::View<float>& view,
                            const std::vector<int>& active,Motion* out) {
     const auto& c=*view.clock;
-    for (int j=0;j<view.applied.count;++j) view.run<structural_detail::Phase::LoadsFirst>(j);
     for (std::size_t k=0;k<active.size();++k) {
         const int n=active[k];
         auto& m=out[k];
@@ -347,11 +459,7 @@ inline void prepare_motion(const structural_detail::View<float>& view,
                                                     : f.value(view.curves,c.step.time));
         }
         m.u={pos[0],pos[1],pos[2]};
-        if (view.applied.loads) m.first=triple(view.applied.loads[n].force);
     }
-    for (int j=0;j<view.applied.count;++j) view.run<structural_detail::Phase::LoadsSecond>(j);
-    if (view.applied.loads)
-        for (std::size_t k=0;k<active.size();++k) out[k].second=triple(view.applied.loads[active[k]].force);
 }
 
 template<class Backend>
@@ -359,7 +467,7 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
                                    const StructuralState<float>* initial,StructuralOutput<float>* output) {
     using namespace structural_detail;
     if (initial && initial->unified.phase!=UnifiedState::Phase::Explicit)
-        throw std::invalid_argument("Metal v1 requires an explicit structural checkpoint");
+        throw std::invalid_argument("Metal v2 requires an explicit structural checkpoint");
     Workspace<float> w(m,initial,1);
     HostMap map;
     const auto view=w.view(map);
@@ -372,7 +480,7 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
     std::vector<int> active;
     for (int n=0;n<view.ns;++n) {
         const auto& bc=w.sbc[n];
-        bool use=view.applied.count && view.applied.ptr[n]!=view.applied.ptr[n+1];
+        bool use=false;
         for (int j=0;j<3;++j) use|=bc.curve[j].begin!=bc.curve[j].end;
         if (use) active.push_back(n);
     }
@@ -381,6 +489,8 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
     auto& p=a.p;
     p.structural=1;
     p.floor_dt=float(view.floor_dt);
+    a.setup_pressure(w.pressure);
+    a.setup_loads(w.applied,s.blast_pulses,w.curves);
     w.result.device_bytes=a.gpu.bytes;
     for (int n=0;n<view.ns;++n) {
         view.assemble(n,false,true);
@@ -393,14 +503,14 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
     }
     for (std::size_t j=0;j<active.size();++j) a.nodes[active[j]].motion=int(j);
     for (int e=0;e<view.es;++e) {
-        const int ip=view.form(e)==SolidForm::Hex8_8Pt ? view.es+view.ip_offset[e] : -1;
-        a.cells[e]={view.material_id ? view.material_id[e] : 0,ip,s.solid_alive[e],0,0,0,
-                    w.solid_part[e],float(s.solid_scale[e])};
-        a.points[e]=pack_point(s.solid_state[e]);
+        const int ip=solid_extra_ips(view.form(e)) ? view.es+view.ip_offset[e] : -1;
+        a.cells[e]={view.material_id ? view.material_id[e] : 0,ip,s.solid_alive[e],0,
+                    static_cast<unsigned char>(view.form(e)),0,0,w.solid_part[e],float(s.solid_scale[e])};
+        a.import_point(e,s.solid_state[e]);
         a.modes[e]=pack_modes(s.solid_state[e]);
     }
     for (std::size_t i=0;i<s.solid_ip_state.size();++i)
-        a.points[view.es+i]=pack_point(s.solid_ip_state[i]);
+        a.import_point(view.es+i,s.solid_ip_state[i]);
 
     bool dirty=false;
     auto sync=[&] {
@@ -419,34 +529,36 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
             }
         }
         for (int e=0;e<view.es;++e) {
-            unpack_point(a.points[e],s.solid_state[e]);
+            a.export_point(e,s.solid_state[e]);
             unpack_modes(a.modes[e],s.solid_state[e]);
             s.solid_alive[e]=static_cast<unsigned char>(a.cells[e].live);
             if (p.floor_dt>0) s.solid_scale[e]=a.cells[e].scale;
         }
         for (std::size_t i=0;i<s.solid_ip_state.size();++i)
-            unpack_point(a.points[view.es+i],s.solid_ip_state[i]);
+            a.export_point(view.es+i,s.solid_ip_state[i]);
         if (view.nplanes) for (std::size_t j=0;j<w.corner_force.size();++j)
             w.corner_force[j]=vec(a.corner[j]);
         dirty=false;
     };
     auto record=[&] {
+        for (int n:w.applied.active) w.applied.loads[n].force=wide(a.applied_force[n]);
         for (int i=0;i<std::max(1,view.nplanes);++i) view.record(i);
     };
+    const bool diagnostics=(first&OutputSchedule::databases) || (!initial && output && output->plot_energy);
     if (!initial) {
         // Zero-duration force reconstruction also establishes the first
         // wave speed, lumped mass scaling and admissible viscous stresses.
         a.gpu.begin();
         a.elements();
         a.advance(2);
+        if (diagnostics) a.loads(step.time);
         a.complete(step,true);
         dirty=true;
     }
-    if ((first&OutputSchedule::databases) || (!initial && output && output->plot_energy)) {
+    if (diagnostics) {
         sync();
-        for (int j=0;j<view.applied.count;++j) view.run<Phase::LoadsSecond>(j);
-        for (int n=0;n<view.ns;++n) view.run<Phase::Reactions>(n);
         record();
+        for (int n=0;n<view.ns;++n) view.run<Phase::Reactions>(n);
     }
     if (first) { sync(); w.output(*output,first); }
     const auto start=Clock::now();
@@ -470,6 +582,7 @@ StructuralResult<float> structural(const StructuralModel<float>& m,
             p.decay_change=float(k.decay-1.);
             p.impulse_change=float(.5*step.dt-k.impulse);
             p.gravity=triple(k.gravity);
+            a.loads(second ? step.time : c.start);
             a.advance(second);
         };
         for (int j=0;j<a.batch_size;++j) {

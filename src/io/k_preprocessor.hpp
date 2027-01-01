@@ -147,7 +147,7 @@ struct Keyword {
             "*DATABASE_HISTORY_SHELL","*DATABASE_HISTORY_SHELL_SET",
         };
         static constexpr Text ignored[] = {
-            "*DATABASE_TRHIST","*DATABASE_TRACER","*DATABASE_EXTENT_BINARY",
+            "*DATABASE_TRHIST","*DATABASE_TRACER","*DATABASE_EXTENT_BINARY","*DATABASE_TPRINT",
             "*CONTROL_ENERGY","*CONTROL_OUTPUT",
             "*CONTROL_PARALLEL","*CONTROL_ACCURACY","*CONTROL_SOLID","*CONTROL_CONTACT"
         };

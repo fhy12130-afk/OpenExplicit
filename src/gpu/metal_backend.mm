@@ -30,9 +30,9 @@ static std::runtime_error failure(const char* operation, NSError* error) {
 // solves. Each concurrent solve has its own queue, encoder and shared memory.
 struct Pipelines {
     id<MTLDevice> device=select_device();
-    id<MTLComputePipelineState> hex, node;
+    id<MTLComputePipelineState> pipeline[int(Kernel::Count)]{};
 
-    Pipelines() {
+    Pipelines(bool cscm,bool mixed) {
         if (!device) throw std::runtime_error("No Apple Silicon Metal GPU is available");
         MTLCompileOptions* options=[MTLCompileOptions new];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
@@ -48,11 +48,16 @@ struct Pipelines {
 #pragma clang diagnostic pop
         }
         NSError* error=nil;
-        NSString* source=[NSString stringWithUTF8String:shader_source().c_str()];
+        NSString* source=[NSString stringWithUTF8String:shader_source(cscm,mixed).c_str()];
         id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:&error];
         if (!library) throw failure("MSL compilation",error);
-        hex=compile(library,@"hex8");
-        node=compile(library,@"advance_nodes");
+        pipeline[int(Kernel::Solid)]=compile(library,@"hex8");
+        pipeline[int(Kernel::Nodes)]=compile(library,@"advance_nodes");
+        if (mixed) {
+            pipeline[int(Kernel::Project)]=compile(library,@"pressure_project");
+            pipeline[int(Kernel::Finish)]=compile(library,@"pressure_finish");
+        }
+        pipeline[int(Kernel::Loads)]=compile(library,@"applied_loads");
     }
 
     id<MTLComputePipelineState> compile(id<MTLLibrary> library, NSString* name) const {
@@ -65,24 +70,30 @@ struct Pipelines {
     }
 };
 
+// Specialize the hot Hex8 path at MSL compile time. A model without CSCM
+// never pays its register cost. Each variant is built only on first use.
+template<bool CSCM,bool Mixed>
 static const Pipelines& pipelines() {
-    static const Pipelines compiled;
+    static const Pipelines compiled(CSCM,Mixed);
     return compiled;
 }
 
 struct Metal {
-    const Pipelines& gpu=pipelines();
+    const Pipelines& gpu;
     id<MTLCommandQueue> queue=[gpu.device newCommandQueue];
-    id<MTLBuffer> bindings[16]{};
+    id<MTLBuffer> bindings[buffer_slots]{};
     id<MTLCommandBuffer> commands=nil;
     id<MTLComputeCommandEncoder> encoder=nil;
     std::size_t bytes=0;
 
-    Metal() {
+    Metal(bool cscm,bool mixed)
+        :gpu(cscm ? (mixed ? pipelines<true,true>() : pipelines<true,false>())
+                  : (mixed ? pipelines<false,true>() : pipelines<false,false>())) {
         if (!queue) throw failure("command queue",nil);
     }
 
     void* allocate(int slot,std::size_t size) {
+        if (slot<1 || slot>=buffer_slots) throw std::out_of_range("Metal buffer index");
         size=std::max<std::size_t>(size,16);
         if (size>gpu.device.maxBufferLength)
             throw std::length_error("Metal buffer exceeds maxBufferLength");
@@ -97,12 +108,15 @@ struct Metal {
             commands=[queue commandBuffer];
             encoder=[commands computeCommandEncoder];
             if (!encoder) throw failure("command encoding",nil);
-            for (int i=1;i<=15;++i) [encoder setBuffer:bindings[i] offset:0 atIndex:i];
+            // Unused optional pointers share a bound placeholder. Their
+            // branches are absent or unreachable for this solve.
+            for (int i=1;i<buffer_slots;++i)
+                [encoder setBuffer:(bindings[i] ? bindings[i] : bindings[16]) offset:0 atIndex:i];
         }
     }
 
-    void dispatch(bool elements,const Params& p,int count) {
-        auto pipeline=elements ? gpu.hex : gpu.node;
+    void dispatch(Kernel kernel,const Params& p,int count) {
+        auto pipeline=gpu.pipeline[int(kernel)];
         [encoder setComputePipelineState:pipeline];
         [encoder setBytes:&p length:sizeof(p) atIndex:0];
         const NSUInteger width=std::min<NSUInteger>(128,pipeline.maxTotalThreadsPerThreadgroup);
@@ -151,16 +165,17 @@ bool metal_supports_bar(const SolverConfig& cfg,std::string* reason) {
     if (reason) reason->clear();
     const char* feature=nullptr;
     if (cfg.material!=MaterialModel::Elastic && cfg.material!=MaterialModel::J2Plastic &&
-        cfg.material!=MaterialModel::KCConcrete)
-        feature="this material (supported: MAT_001, MAT_003/024 and MAT_072R3)";
+        cfg.material!=MaterialModel::KCConcrete && cfg.material!=MaterialModel::CSCM)
+        feature="this material (supported: MAT_001, MAT_003/024, MAT_072R3 and MAT_159)";
+    else if (cfg.subcycle_max_ratio>1) feature="multi-rate subcycling";
     else if (cfg.history_size()) feature="extended material history or EOS";
-    if (feature && reason) *reason=std::string("Metal v1 does not support ")+feature;
+    if (feature && reason) *reason=std::string("Metal v2 does not support ")+feature;
     return !feature;
 }
 
 bool metal_supports_structural(const StructuralModel<float>& m,std::string* reason) {
     auto reject=[&](const char* feature) {
-        if (reason) *reason=std::string("Metal v1 does not support ")+feature;
+        if (reason) *reason=std::string("Metal v2 does not support ")+feature;
         return false;
     };
     if (m.cfg.subcycle_max_ratio>1) return reject("multi-rate subcycling");
@@ -174,12 +189,9 @@ bool metal_supports_structural(const StructuralModel<float>& m,std::string* reas
     if (!m.discrete.empty() || !m.point_masses.empty()) return reject("discrete elements or point masses");
     if (!m.rigid_bodies.empty()) return reject("rigid bodies");
     if (!m.beam_x.empty() || !m.shared_nodes.empty()) return reject("six-DOF beam nodes");
-    if (!m.applied.faces.empty() || !m.applied.blasts.empty())
-        return reject("surface pressure, blast or non-reflecting boundaries");
-    if (m.solid.nodes.empty()) return reject("a model without Hex8 solids");
+    if (m.solid.nodes.empty()) return reject("a model without solids");
     for (const auto form:m.solid.forms)
-        if (form!=SolidForm::Hex8_1Pt && form!=SolidForm::Hex8_8Pt)
-            return reject("non-Hex8 solids (use ELFORM=1 or 2)");
+        if (!solid_corners(form)) return reject("this solid formulation (use ELFORM=1/2/10/13/15)");
     if (m.solid_materials.empty()) return metal_supports_bar(m.cfg,reason);
     for (const auto& cfg:m.solid_materials) if (!metal_supports_bar(cfg,reason)) return false;
     return true;

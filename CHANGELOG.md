@@ -2,6 +2,15 @@
 
 All notable changes to **OpenExplicit** are documented in this file.
 
+## [2.6.0] - 2027-01-01
+
+### M21
+
+- [Five measured R12 references](tests/data/r12_m13_m15_refs.json) cover Taylor impact, pile–soil interaction, a lead-rubber bearing, composite impact and thermal expansion. [CTest](tests/test_m21_metal_v2_r12.cpp) preflights the five decks and checks twelve CPU FP64 results on every platform.
+- Updated the M13 and M14 input cards for R12, added the [thermal bar](examples/m15_thermal_bar.k) and classified `*DATABASE_TPRINT` as compatibility metadata.
+- [Metal GPU v2](STRUCTURAL.md#m21-r12-regression-and-metal-v2) adds CSCM, mixed Hex8/Tet4/Wedge6 solids, nodal pressure projection and resident surface loads. The [CSCM panel](examples/m21_cscm_conwep.k) exercises oblique ConWep loading and structural output.
+- AppleClang can run the embedded kernels without a device. Set `OPENEXPLICIT_REQUIRE_METAL=1` for native GPU acceptance. The M17 performance figures below describe v2.1.0.
+
 ## [2.5.0] - 2027-01-01
 
 ### Added
